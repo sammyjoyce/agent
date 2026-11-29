@@ -29,6 +29,7 @@ struct Peer {
     browser: bool,
     browser_user_tabs: bool,
     browser_screenshots: bool,
+    browser_profiles: bool,
 }
 struct Effect {
     command: HostCommand,
@@ -192,6 +193,10 @@ impl Broker {
                     .capabilities
                     .as_ref()
                     .is_some_and(|capabilities| capabilities.browser_screenshots),
+                browser_profiles: node
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|capabilities| capabilities.browser_profiles),
             },
         );
         if let Err(error) = control(
@@ -248,9 +253,17 @@ impl Broker {
                 peer.browser,
                 peer.browser_user_tabs,
                 peer.browser_screenshots,
+                peer.browser_profiles,
             )
         });
-        let Some((sender, resume_agent, browser, browser_user_tabs, browser_screenshots)) = sender
+        let Some((
+            sender,
+            resume_agent,
+            browser,
+            browser_user_tabs,
+            browser_screenshots,
+            browser_profiles,
+        )) = sender
         else {
             return not_started();
         };
@@ -259,6 +272,9 @@ impl Broker {
                 _ if !browser => {
                     Some("Update Beep Boop on this host before using its Chrome browser tools.")
                 }
+                _ if request.profile.is_some() && !browser_profiles => Some(
+                    "Update Beep Boop on this host before choosing a named Chrome profile. Nothing was sent, so its default profile was not used instead.",
+                ),
                 crate::browser::BrowserAction::ListUserTabs
                 | crate::browser::BrowserAction::ClaimUserTab { .. }
                     if !browser_user_tabs =>
@@ -863,6 +879,7 @@ mod tests {
                     action: crate::browser::BrowserAction::Open {
                         url: "https://example.com/".into(),
                     },
+                    profile: None,
                 },
             })
             .await;
@@ -970,6 +987,7 @@ mod tests {
                 session_id,
                 operation_id: Uuid::new_v4().to_string(),
                 action,
+                profile: None,
             },
         };
         for action in [
@@ -998,6 +1016,20 @@ mod tests {
                 if actual == session_id && message.contains("Update"))
             );
         }
+        let mut named = browser(crate::browser::BrowserAction::Open {
+            url: "https://example.com/".into(),
+        });
+        if let HostCommand::Browser { request, .. } = &mut named {
+            request.profile = Some("personal".into());
+        }
+        let refused = timeout(TEST_HANG_LIMIT, broker.execute(named))
+            .await
+            .expect("A named profile must fail before an old worker opens its default profile");
+        assert!(
+            matches!(&refused, HostResult::Browser { response: crate::browser::BrowserResponse::Failed { session_id: actual, message } }
+                if *actual == session_id && message.contains("named Chrome profile")),
+            "{refused:?}"
+        );
         for command in [
             browser(crate::browser::BrowserAction::Open {
                 url: "https://example.com/".into(),
@@ -1078,6 +1110,7 @@ mod tests {
                 browser: true,
                 browser_user_tabs: true,
                 browser_screenshots: false,
+                browser_profiles: false,
             }),
         )
         .await;
@@ -1104,6 +1137,7 @@ mod tests {
                                 session_id,
                                 operation_id: Uuid::new_v4().to_string(),
                                 action,
+                                profile: None,
                             },
                         })
                         .await
@@ -1186,6 +1220,7 @@ mod tests {
                 browser: true,
                 browser_user_tabs: true,
                 browser_screenshots: true,
+                browser_profiles: true,
             }),
         )
         .await;
@@ -1200,6 +1235,7 @@ mod tests {
                     tab_id: 1,
                     full_page: false,
                 },
+                profile: None,
             },
         };
         let refused = timeout(TEST_HANG_LIMIT, broker.execute(screenshot(legacy)))

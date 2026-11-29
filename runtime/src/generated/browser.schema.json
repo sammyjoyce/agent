@@ -384,6 +384,13 @@
         "owner_id": {
           "type": "string"
         },
+        "profile": {
+          "description": "The named Chrome profile of this request's connection. Omitted selects\nthe host's default profile. Every call of a connection carries the\nprofile it opened with, and a mismatch is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "session_id": {
           "type": "string",
           "format": "uuid"

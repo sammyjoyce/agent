@@ -13,7 +13,7 @@ import { test, type TestContext } from "node:test";
 import { inspect, promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { Browser, Page } from "playwright-core";
-import { BrowserHost } from "../src/browser-host.js";
+import { BrowserHost, takePairingTokens } from "../src/browser-host.js";
 import type { BrowserAction } from "../src/generated/BrowserAction.js";
 import type { BrowserRequest } from "../src/generated/BrowserRequest.js";
 import type { BrowserReply } from "../src/generated/BrowserReply.js";
@@ -947,6 +947,44 @@ test("run_code uses the real Page API for dialogs, frames and owned tab lifecycl
   assert.equal(pages.some(page => page.url === `${f.origin}/done?phase=run-code` || page.url === successor.url), false);
   assert.ok(pages.some(page => page.url === `${f.origin}/unrelated`));
   await f.assertUnrelatedGroup(); assert.equal(f.browser.exitCode, null);
+});
+
+test("the helper takes every configured pairing token out of its environment and keeps its own", () => {
+  const own = "o".repeat(43), other = "d".repeat(43), listed = "l".repeat(43);
+  const environment: NodeJS.ProcessEnv = { PATH: "/example/bin", EXAMPLE_TOKEN_PERSONAL: "EXAMPLE_TOKEN_PERSONAL=" + own,
+    PLAYWRIGHT_MCP_EXTENSION_TOKEN: other, EXAMPLE_TOKEN_WORK: listed,
+    BEEP_BOOP_BROWSER_TOKEN_ENVS: "EXAMPLE_TOKEN_PERSONAL,EXAMPLE_TOKEN_WORK,PLAYWRIGHT_MCP_EXTENSION_TOKEN" };
+  const taken = takePairingTokens(environment, "EXAMPLE_TOKEN_PERSONAL");
+  assert.equal(taken.token, own);
+  assert.deepEqual([...taken.foreign].sort(), [listed, other].sort());
+  assert.deepEqual(environment, { PATH: "/example/bin" }, "Scripts in the helper can read no pairing token");
+});
+
+test("redaction covers another profile's token that reached this helper", async () => {
+  const own = "o".repeat(43), foreign = "f".repeat(43);
+  const host = new BrowserHost({ user_data_dir: null, profile_dir_name: "Profile 2", token_env: "EXAMPLE_TOKEN_PERSONAL" },
+    { extensionToken: own, foreignTokens: [foreign], serverArguments: ["--missing-fixture-flag"] });
+  const reply = (await host.execute(requests()({ type: "open", url: "about:blank" }))).response;
+  assert.equal(JSON.stringify(reply).includes(foreign), false);
+  assert.equal(JSON.stringify(reply).includes(own), false);
+  assert.equal((host as unknown as { redact(value: string): string }).redact(`a ${foreign} b ${own}`), "a [redacted] b [redacted]");
+  await host.close();
+});
+
+test("a named profile pairs only from its own token variable, never the default profile's", async () => {
+  const fallback = "x".repeat(43), variable = "AGENT_TEST_NAMED_PROFILE_TOKEN";
+  const saved = process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
+  process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN = fallback; delete process.env[variable];
+  try {
+    const host = new BrowserHost({ user_data_dir: null, profile_dir_name: "Profile 2", token_env: variable });
+    const reply = (await host.execute(requests()({ type: "open", url: "about:blank" }))).response;
+    assert.ok(reply.type === "uncertain", JSON.stringify(reply));
+    assert.match(reply.message, /Connection stage: pairing/, "The default profile's token must not pair another profile");
+    assert.equal(JSON.stringify(reply).includes(fallback), false);
+    await host.close();
+  } finally {
+    if (saved === undefined) delete process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN; else process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN = saved;
+  }
 });
 
 test("unconfigured pairing reports a fixed stage without exposing the supplied credential", async () => {

@@ -339,6 +339,47 @@ must belong to that exact profile. Confirm the website's account before an
 account-specific action. Browser state remains local. Script scope is not a
 process security sandbox; the existing task authorization applies to code.
 
+#### Several Chrome profiles
+
+The `[browser]` section itself is the host's default profile, and a section
+with no `profiles` keeps working unchanged. To let agents use another signed-in
+profile on the same host, install and pair the Playwright extension in that
+profile too, then name it under `[browser.profiles]`:
+
+```toml
+[browser]
+profile_dir_name = "Profile 1"
+credential_command = ["/bin/sh", "-c", ". \"$HOME/.secrets/browser.env\"; export PLAYWRIGHT_MCP_EXTENSION_TOKEN; exec \"$@\"", "browser-env"]
+
+[browser.profiles.personal]
+profile_dir_name = "Profile 2"
+# The variable that holds this profile's own pairing token.
+token_env = "EXAMPLE_PERSONAL_EXTENSION_TOKEN"
+credential_command = ["/bin/sh", "-c", ". \"$HOME/.secrets/browser.env\"; export EXAMPLE_PERSONAL_EXTENSION_TOKEN; exec \"$@\"", "browser-env"]
+```
+
+Each extension install shows its own token, so each named profile needs its
+own `profile_dir_name` and `token_env` (or its own `debugging_port` for native
+CDP). Configuration that reuses another profile's directory or token variable
+is rejected. `token_env` names the variable only; keep its value in the
+credential environment like the default token. The default profile reads
+`PLAYWRIGHT_MCP_EXTENSION_TOKEN` unless the section sets its own `token_env`.
+A named profile inherits only `user_data_dir` and `credential_command` from the
+section. Give it its own `credential_command` when it should receive only its own
+token. Profile names use letters, digits, `-` and `_`. `default` always means
+the section's own profile.
+
+`browser_open` and `browser_user_tabs` take an optional `profile` with one of
+these names. Omitting it selects the default profile. An unknown name fails and
+lists the configured names. Beep Boop never substitutes another profile, because
+each one is signed in to its own account. A connection keeps its profile:
+release it before choosing another one. The coordinator refuses a named profile
+for a worker on an older Beep Boop instead of letting it open its default
+profile. A helper removes every pairing token variable from its own
+environment before running scripts and redacts them all, so a shared
+`credential_command` cannot expose another profile's token. Restart the service after
+changing this configuration.
+
 Scheduled sign-ins use the 1Password CLI from the running agent. Browser
 scripts support standard Node imports, so a script can run the configured
 machine-authenticated CLI, select the saved login for the task, and pass its
@@ -347,7 +388,7 @@ return only the task result. No website-specific Nix entries or browser
 credential mappings are needed. Machine authentication stays with the
 credential provider and does not depend on unlocking the desktop extension.
 
-Ask Beep Boop to use Chrome on a named machine when necessary. With native
+Ask Beep Boop to use Chrome on a named machine, or a named profile on it, when necessary. With native
 Chrome, `browser_user_tabs` discovers existing user web tabs without navigating
 them. `browser_claim_tab` takes the exact returned identity, URL and title to
 borrow a signed-in tab; another conversation cannot claim it concurrently.

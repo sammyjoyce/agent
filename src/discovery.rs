@@ -69,6 +69,7 @@ pub async fn local_node(
             browser: true,
             browser_user_tabs: true,
             browser_screenshots: true,
+            browser_profiles: true,
         }),
         machine: crate::machines::observe(daemon).await.ok(),
     };

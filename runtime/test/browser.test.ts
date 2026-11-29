@@ -429,6 +429,59 @@ test("a real Pi turn automatically releases disposable browser tabs after its fi
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("browser tools carry a named Chrome profile on every call of its connection and refuse to switch it silently", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-browser-profiles-")); const app = await open(directory);
+  try {
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    await root.configure({ model: { provider: "openai", modelId: "fixture" }, extensions: [app.tools] }, BACKGROUND_CONTEXT);
+    const effects: BrowserRequest[] = [];
+    const unbind = app.executions.bind(root.id.toString(), { cwd: host.cwd, hosts: [host], default_host: host,
+      call: async (command) => {
+        const operation = request(command); effects.push(operation);
+        return operation.action.type === "release" ? { type: "browser", response: {
+          type: "closed", session_id: operation.session_id, tabs: [], output: "Released" } } : ready(operation);
+      } });
+    let failure: unknown;
+    const check = (assertion: (context: TranscriptContext) => void, next: ReturnType<typeof fauxAssistantMessage>) => async (context: TranscriptContext) => {
+      try { assertion(context); } catch (error) { failure ??= error; }
+      return next;
+    };
+    const toolResult = (context: TranscriptContext) => {
+      const message = context.messages.findLast(message => message.role === "toolResult");
+      assert.ok(message?.role === "toolResult"); return message;
+    };
+    try {
+      app.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("browser_open", { url: "https://example.com/", profile: "personal" }), { stopReason: "toolUse" }),
+        check(context => {
+          assert.equal(toolResult(context).isError, false);
+          assert.equal(effects[0]?.profile, "personal");
+          assert.equal((lastResult(context) as { profile?: string }).profile, "personal");
+        }, fauxAssistantMessage(fauxToolCall("browser_action", { action: { type: "snapshot", tab_id: 7 } }), { stopReason: "toolUse" })),
+        check(() => {
+          assert.equal(effects[1]?.profile, "personal", "Later calls stay on the connection's profile");
+          assert.equal(effects[1]?.session_id, effects[0]?.session_id);
+        }, fauxAssistantMessage(fauxToolCall("browser_user_tabs", { profile: "default" }), { stopReason: "toolUse" })),
+        check(context => {
+          const message = toolResult(context);
+          assert.ok(message.isError);
+          assert.match(message.content.filter(part => part.type === "text").map(part => part.text).join(""), /uses the personal Chrome profile/);
+          assert.equal(effects.length, 2, "A profile switch never reaches the host");
+        }, fauxAssistantMessage(fauxToolCall("browser_release", {}), { stopReason: "toolUse" })),
+        fauxAssistantMessage(fauxToolCall("browser_open", { url: "https://example.com/", profile: "default" }), { stopReason: "toolUse" }),
+        check(() => {
+          const reopened = effects.at(-1);
+          assert.equal(reopened?.action.type, "open");
+          assert.equal(reopened && "profile" in reopened, false, "The default profile is the unnamed one");
+        }, fauxAssistantMessage("Fixture profiles checked.")),
+      ]);
+      const result = await (await root.submit({ type: "input", content: "Use the personal profile, then the default." }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+      assert.equal(result.status, "done");
+      if (failure !== undefined) throw failure;
+    } finally { unbind(); }
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("main browser tools do not silently use a different connected host when their default host is offline", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-browser-offline-")); const app = await open(directory);
   try {

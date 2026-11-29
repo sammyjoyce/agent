@@ -5978,6 +5978,11 @@
           "type": "boolean",
           "default": false
         },
+        "browser_profiles": {
+          "description": "Selects named Chrome profiles. A worker without it would connect to\nits default profile, which belongs to another account.",
+          "type": "boolean",
+          "default": false
+        },
         "browser_screenshots": {
           "type": "boolean",
           "default": false

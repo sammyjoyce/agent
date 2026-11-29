@@ -115,6 +115,10 @@ pub struct WorkerCapabilities {
     pub browser_user_tabs: bool,
     #[serde(default)]
     pub browser_screenshots: bool,
+    /// Selects named Chrome profiles. A worker without it would connect to
+    /// its default profile, which belongs to another account.
+    #[serde(default)]
+    pub browser_profiles: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]

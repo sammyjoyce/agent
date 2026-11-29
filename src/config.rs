@@ -300,51 +300,8 @@ fn validate(config: &mut ClientConfig) -> Result<()> {
         failover.token_file = context_repository_path(&failover.token_file, home.as_deref())?;
         failover.validate()?;
     }
-    if let Some(browser) = &mut config.browser
-        && let Some(path) = &mut browser.user_data_dir
-    {
-        *path = context_repository_path(path, home.as_deref())?;
-    }
-    if let Some(profile) = config
-        .browser
-        .as_ref()
-        .and_then(|browser| browser.profile_dir_name.as_ref())
-    {
-        ensure!(
-            !profile.is_empty()
-                && profile != "."
-                && profile != ".."
-                && !profile.contains(['/', '\\'])
-                && !profile.chars().any(char::is_control),
-            "Chrome profile must be a directory name such as Default or Profile 1"
-        );
-    }
-    if let Some(port) = config
-        .browser
-        .as_ref()
-        .and_then(|browser| browser.debugging_port)
-    {
-        ensure!(
-            port != 0,
-            "Chrome debugging port must be between 1 and 65535"
-        );
-        ensure!(
-            config.browser.as_ref().is_some_and(|browser| {
-                browser.user_data_dir.is_none() && browser.profile_dir_name.is_none()
-            }),
-            "Chrome native debugging selects the connected browser's current profile; omit user_data_dir and profile_dir_name"
-        );
-    }
-    if let Some(command) = config
-        .browser
-        .as_ref()
-        .and_then(|browser| browser.credential_command.as_ref())
-    {
-        ensure!(
-            command.first().is_some_and(|program| !program.is_empty())
-                && command.iter().all(|argument| !argument.contains('\0')),
-            "Browser credential command requires an executable and valid arguments"
-        );
+    if let Some(browser) = &mut config.browser {
+        validate_browser(browser, home.as_deref())?;
     }
     for repository in &mut config.context_repositories {
         *repository = context_repository_path(repository, home.as_deref())?;
@@ -379,6 +336,141 @@ fn validate(config: &mut ClientConfig) -> Result<()> {
     }
     for source in &config.sources {
         source.validate()?;
+    }
+    Ok(())
+}
+
+/// Checks the default profile and every named profile on their own. A named
+/// profile must select its own Chrome profile and pairing token: inheriting
+/// either from the default would silently connect to another account.
+fn validate_browser(
+    browser: &mut crate::browser::BrowserConfig,
+    home: Option<&Path>,
+) -> Result<()> {
+    validate_browser_profile(
+        crate::browser::DEFAULT_BROWSER_PROFILE,
+        &mut browser.user_data_dir,
+        browser.profile_dir_name.as_deref(),
+        browser.debugging_port,
+        browser.credential_command.as_deref(),
+        browser.token_env.as_deref(),
+        home,
+    )?;
+    // Each profile must reach its own Chrome profile and read its own token.
+    let mut directories = vec![(
+        browser.user_data_dir.clone(),
+        browser.profile_dir_name.clone(),
+    )];
+    let mut tokens = vec![
+        browser
+            .token_env
+            .clone()
+            .unwrap_or_else(|| DEFAULT_TOKEN_ENV.to_owned()),
+    ];
+    let mut ports: Vec<u16> = browser.debugging_port.into_iter().collect();
+    for (name, profile) in &mut browser.profiles {
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 64
+                && name.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                }),
+            "Chrome profile names use letters, digits, - and _, such as personal"
+        );
+        ensure!(
+            name != crate::browser::DEFAULT_BROWSER_PROFILE,
+            "The default Chrome profile is the [browser] section itself; give other profiles other names"
+        );
+        validate_browser_profile(
+            name,
+            &mut profile.user_data_dir,
+            profile.profile_dir_name.as_deref(),
+            profile.debugging_port,
+            profile.credential_command.as_deref(),
+            profile.token_env.as_deref(),
+            home,
+        )?;
+        if let Some(port) = profile.debugging_port {
+            ensure!(
+                !ports.contains(&port),
+                "Chrome profile {name} reuses another profile's debugging_port"
+            );
+            ports.push(port);
+            continue;
+        }
+        let (Some(directory), Some(token)) = (&profile.profile_dir_name, &profile.token_env) else {
+            anyhow::bail!(
+                "Chrome profile {name} needs its own profile_dir_name and token_env (or a debugging_port); each profile has its own account and pairing token"
+            );
+        };
+        let root = profile
+            .user_data_dir
+            .clone()
+            .or_else(|| browser.user_data_dir.clone());
+        ensure!(
+            !directories
+                .iter()
+                .any(|(other_root, other)| *other_root == root && other.as_ref() == Some(directory))
+                && !tokens.contains(token),
+            "Chrome profile {name} reuses another profile's profile_dir_name or token_env"
+        );
+        directories.push((root, Some(directory.clone())));
+        tokens.push(token.clone());
+    }
+    Ok(())
+}
+
+use crate::browser::DEFAULT_TOKEN_ENV;
+
+fn validate_browser_profile(
+    name: &str,
+    user_data_dir: &mut Option<PathBuf>,
+    profile_dir_name: Option<&str>,
+    debugging_port: Option<u16>,
+    credential_command: Option<&[String]>,
+    token_env: Option<&str>,
+    home: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = user_data_dir {
+        *path = context_repository_path(path, home)?;
+    }
+    if let Some(profile) = profile_dir_name {
+        ensure!(
+            !profile.is_empty()
+                && profile != "."
+                && profile != ".."
+                && !profile.contains(['/', '\\'])
+                && !profile.chars().any(char::is_control),
+            "Chrome profile must be a directory name such as Default or Profile 1"
+        );
+    }
+    if let Some(port) = debugging_port {
+        ensure!(
+            port != 0,
+            "Chrome debugging port must be between 1 and 65535"
+        );
+        ensure!(
+            user_data_dir.is_none() && profile_dir_name.is_none(),
+            "Chrome native debugging selects the connected browser's current profile; omit user_data_dir and profile_dir_name"
+        );
+    }
+    if let Some(command) = credential_command {
+        ensure!(
+            command.first().is_some_and(|program| !program.is_empty())
+                && command.iter().all(|argument| !argument.contains('\0')),
+            "Browser credential command requires an executable and valid arguments"
+        );
+    }
+    if let Some(variable) = token_env {
+        ensure!(
+            !variable.is_empty()
+                && variable.len() <= 128
+                && !variable.starts_with(|character: char| character.is_ascii_digit())
+                && variable
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_'),
+            "Chrome profile {name} token_env must be an environment variable name"
+        );
     }
     Ok(())
 }
@@ -818,6 +910,102 @@ mod tests {
         assert_eq!(
             config.path.as_ref().unwrap(),
             &std::fs::canonicalize(&path).unwrap()
+        );
+    }
+
+    #[test]
+    fn browser_profiles_extend_the_unchanged_default_section_and_need_their_own_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let section = r#"[browser]
+profile_dir_name = "Profile 1"
+credential_command = ["/example/with-credentials"]
+"#;
+        std::fs::write(&path, section).unwrap();
+        let single = load(Some(&path)).unwrap().browser.unwrap();
+        assert_eq!(single.profile_dir_name.as_deref(), Some("Profile 1"));
+        assert!(single.profiles.is_empty() && single.token_env.is_none());
+        std::fs::write(
+            &path,
+            format!(
+                "{section}\n[browser.profiles.personal]\nprofile_dir_name = \"Profile 2\"\ntoken_env = \"EXAMPLE_TOKEN_PERSONAL\"\n"
+            ),
+        )
+        .unwrap();
+        let named = load(Some(&path)).unwrap().browser.unwrap();
+        assert_eq!(named.profile_dir_name.as_deref(), Some("Profile 1"));
+        let personal = &named.profiles["personal"];
+        assert_eq!(personal.profile_dir_name.as_deref(), Some("Profile 2"));
+        assert_eq!(
+            personal.token_env.as_deref(),
+            Some("EXAMPLE_TOKEN_PERSONAL")
+        );
+        std::fs::write(
+            &path,
+            format!(
+                "{section}\n[browser.profiles.other-root]\nuser_data_dir = \"/example/other-chrome\"\nprofile_dir_name = \"Profile 1\"\ntoken_env = \"EXAMPLE_TOKEN_OTHER\"\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            load(Some(&path)).is_ok(),
+            "The same directory name under another data root is another profile"
+        );
+        for (profile, expected) in [
+            (
+                "[browser.profiles.personal]\nprofile_dir_name = \"Profile 2\"\n",
+                "own profile_dir_name and token_env",
+            ),
+            (
+                "[browser.profiles.personal]\ntoken_env = \"EXAMPLE_TOKEN_PERSONAL\"\n",
+                "own profile_dir_name and token_env",
+            ),
+            (
+                "[browser.profiles.personal]\nprofile_dir_name = \"Profile 1\"\ntoken_env = \"EXAMPLE_TOKEN_PERSONAL\"\n",
+                "reuses another profile",
+            ),
+            (
+                "[browser.profiles.personal]\nprofile_dir_name = \"Profile 2\"\ntoken_env = \"PLAYWRIGHT_MCP_EXTENSION_TOKEN\"\n",
+                "reuses another profile",
+            ),
+            (
+                "[browser.profiles.default]\nprofile_dir_name = \"Profile 2\"\ntoken_env = \"EXAMPLE_TOKEN_PERSONAL\"\n",
+                "[browser] section itself",
+            ),
+            (
+                "[browser.profiles.\"two words\"]\nprofile_dir_name = \"Profile 2\"\ntoken_env = \"EXAMPLE_TOKEN_PERSONAL\"\n",
+                "letters, digits",
+            ),
+            (
+                "[browser.profiles.personal]\nprofile_dir_name = \"../Profile 2\"\ntoken_env = \"EXAMPLE_TOKEN_PERSONAL\"\n",
+                "directory name",
+            ),
+            (
+                "[browser.profiles.personal]\nprofile_dir_name = \"Profile 2\"\ntoken_env = \"NOT-A-NAME\"\n",
+                "environment variable name",
+            ),
+            (
+                "[browser.profiles.personal]\ndebugging_port = 9222\nprofile_dir_name = \"Profile 2\"\n",
+                "omit user_data_dir and profile_dir_name",
+            ),
+            (
+                "[browser.profiles.one]\ndebugging_port = 9222\n[browser.profiles.two]\ndebugging_port = 9222\n",
+                "reuses another profile's debugging_port",
+            ),
+        ] {
+            std::fs::write(&path, format!("{section}\n{profile}")).unwrap();
+            let error = format!("{:#}", load(Some(&path)).err().expect(profile));
+            assert!(error.contains(expected), "{profile}: {error}");
+        }
+        std::fs::write(
+            &path,
+            "[browser]\ndebugging_port = 9222\n[browser.profiles.personal]\ndebugging_port = 9222\n",
+        )
+        .unwrap();
+        let error = format!("{:#}", load(Some(&path)).err().unwrap());
+        assert!(
+            error.contains("reuses another profile's debugging_port"),
+            "{error}"
         );
     }
 

@@ -25,6 +25,9 @@ const OUTPUT_LIMIT = 64 * 1024;
 const ACTION_TIMEOUT = 30_000;
 const EXTENSION_ID = "mmlmfjhmonkocbjadbfplnigmagldckm";
 const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
+const DEFAULT_TOKEN_ENV = "PLAYWRIGHT_MCP_EXTENSION_TOKEN";
+/** Names of every configured profile's token variable, set by the native broker. */
+const TOKEN_ENVS_ENV = "BEEP_BOOP_BROWSER_TOKEN_ENVS";
 const MAX_PASSWORD_VALUES = 128;
 const MAX_PASSWORD_CHARS = 8192;
 const MAX_PASSWORD_BYTES = 64 * 1024;
@@ -35,6 +38,8 @@ export type BrowserHostOptions = {
   /** Tests target only their disposable Chrome profile and isolated registries. */
   serverArguments?: readonly string[];
   extensionToken?: string;
+  /** Other profiles' pairing tokens that reached this helper; redacted like its own. */
+  foreignTokens?: readonly string[];
   environment?: Record<string, string>;
   nativeControl?: (targetId: string, action: BrowserNativeControlAction) => Promise<boolean>;
 };
@@ -316,8 +321,15 @@ export class BrowserHost {
   private redaction: { token: string | undefined; pattern: RegExp } | undefined;
 
   constructor(private readonly config: Pick<BrowserConfig, "user_data_dir" | "profile_dir_name">
-    & Partial<Pick<BrowserConfig, "debugging_port">>,
+    & Partial<Pick<BrowserConfig, "debugging_port" | "token_env">>,
     private readonly options: BrowserHostOptions = {}) {}
+
+  /** This profile's pairing token, read from its configured variable only. */
+  private pairingToken(): string | undefined {
+    // The extension's Copy button includes the environment assignment.
+    return (this.options.extensionToken ?? process.env[this.config.token_env ?? DEFAULT_TOKEN_ENV])
+      ?.trim().replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "");
+  }
 
   execute(request: BrowserRequest): Promise<BrowserReply> {
     const repeatable = request.action.type === "status" || request.action.type === "snapshot" || request.action.type === "screenshot"
@@ -349,10 +361,9 @@ export class BrowserHost {
 
   private redact(value: string): string {
     if (this.captureFailed) throw new Error("Password capture could not be verified");
-    const token = (this.options.extensionToken ?? process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN)
-      ?.trim().replace(/^PLAYWRIGHT_MCP_EXTENSION_TOKEN=/, "");
+    const token = this.pairingToken();
     if (this.redaction !== undefined && this.redaction.token === token) return value.replace(this.redaction.pattern, "[redacted]");
-    const secrets = [...this.passwords];
+    const secrets = [...this.passwords, ...(this.options.foreignTokens ?? []).filter(foreign => foreign.length > 0)];
     if (token !== undefined && token.length > 0) secrets.push(token);
     const patterns = new Set<string>();
     for (const secret of secrets) {
@@ -508,9 +519,7 @@ export class BrowserHost {
     if (this.config.debugging_port !== undefined && this.config.debugging_port !== null) {
       await this.connectNative(this.config.debugging_port); return undefined;
     }
-    const rawToken = this.options.extensionToken ?? process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
-    // The extension's Copy button includes the environment assignment.
-    const token = rawToken?.trim().replace(/^PLAYWRIGHT_MCP_EXTENSION_TOKEN=/, "");
+    const token = this.pairingToken();
     if (token === undefined || !/^[A-Za-z0-9_-]{32,256}$/.test(token)) throw new ConnectionFailure("pairing");
     if (this.owner === undefined) throw new Error("Browser owner is missing");
     const name = "Beep Boop " + this.owner.session_id;
@@ -974,10 +983,30 @@ export class BrowserHost {
   }
 }
 
+/**
+ * Takes this profile's pairing token, and any other profile's that a shared
+ * credential command exported, out of the helper environment. Scripts run in
+ * this process, so no token stays readable there; all of them stay redacted.
+ */
+export function takePairingTokens(environment: NodeJS.ProcessEnv, tokenEnv: string | undefined): { token: string | undefined; foreign: string[] } {
+  const own = tokenEnv ?? DEFAULT_TOKEN_ENV;
+  const names = new Set([own, DEFAULT_TOKEN_ENV, ...(environment[TOKEN_ENVS_ENV] ?? "").split(",").filter(name => name.length > 0)]);
+  delete environment[TOKEN_ENVS_ENV];
+  const strip = (value: string) => value.trim().replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "");
+  let token: string | undefined; const foreign: string[] = [];
+  for (const name of names) {
+    const value = environment[name]; delete environment[name];
+    if (value === undefined) continue;
+    if (name === own) token = strip(value); else foreign.push(strip(value));
+  }
+  return { token, foreign };
+}
+
 async function main(): Promise<void> {
   const rawConfig: unknown = JSON.parse(process.argv[2] ?? "{}");
   if (!object(rawConfig) || rawConfig.user_data_dir !== null && typeof rawConfig.user_data_dir !== "string"
       || rawConfig.profile_dir_name !== null && typeof rawConfig.profile_dir_name !== "string"
+      || rawConfig.token_env !== undefined && (typeof rawConfig.token_env !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(rawConfig.token_env))
       || rawConfig.debugging_port !== undefined && rawConfig.debugging_port !== null
         && (typeof rawConfig.debugging_port !== "number" || !Number.isInteger(rawConfig.debugging_port)
           || rawConfig.debugging_port < 1 || rawConfig.debugging_port > 65535)) throw new Error("Invalid browser configuration");
@@ -986,8 +1015,11 @@ async function main(): Promise<void> {
     for (const pending of controls.values()) pending.reject(new Error("Native browser broker disconnected"));
     controls.clear();
   };
+  const tokenEnv = typeof rawConfig.token_env === "string" ? rawConfig.token_env : undefined;
+  const pairing = takePairingTokens(process.env, tokenEnv);
   const host = new BrowserHost({ user_data_dir: rawConfig.user_data_dir, profile_dir_name: rawConfig.profile_dir_name,
-    debugging_port: rawConfig.debugging_port ?? null }, {
+    debugging_port: rawConfig.debugging_port ?? null, ...(tokenEnv === undefined ? {} : { token_env: tokenEnv }) }, {
+    ...(pairing.token === undefined ? {} : { extensionToken: pairing.token }), foreignTokens: pairing.foreign,
     nativeControl: (targetId, action) => new Promise<boolean>((resolve, reject) => {
       const request: BrowserNativeControlRequest = { native_control_id: randomUUID(), target_id: targetId, action };
       controls.set(request.native_control_id, { resolve, reject });

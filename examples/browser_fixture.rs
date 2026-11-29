@@ -25,11 +25,18 @@ async fn main() -> Result<()> {
         arguments.next().is_none(),
         "Unexpected browser fixture argument"
     );
-    let config: BrowserConfig = serde_json::from_str(
-        config
-            .to_str()
-            .context("Browser configuration is not UTF-8")?,
-    )?;
+    let config = config
+        .to_str()
+        .context("Browser configuration is not UTF-8")?;
+    // A private TOML file goes through the same loading and validation as the
+    // service's own configuration; anything else is inline helper JSON.
+    let config: BrowserConfig = if config.ends_with(".toml") {
+        agent_cli::config::load(Some(std::path::Path::new(config)))?
+            .browser
+            .context("The configuration has no [browser] section")?
+    } else {
+        serde_json::from_str(config)?
+    };
     let host = Arc::new(BrowserHost::new(&runtime, Some(config)));
     let output = Arc::new(Mutex::new(tokio::io::stdout()));
     let (_cancel, cancelled) = watch::channel(false);

@@ -2,4 +2,8 @@
 import type { BrowserConnectionState } from "./BrowserConnectionState.js";
 import type { BrowserResponse } from "./BrowserResponse.js";
 
-export type BrowserBinding = { owner_id: string, host_id: string, session_id: string, state: BrowserConnectionState, pending_operation: string | null, response: BrowserResponse | null, };
+export type BrowserBinding = { owner_id: string, host_id: string,
+/**
+ * The named Chrome profile of this connection; absent for the default.
+ */
+profile?: string, session_id: string, state: BrowserConnectionState, pending_operation: string | null, response: BrowserResponse | null, };

@@ -1917,6 +1917,7 @@ mod tests {
                 session_id,
                 operation_id: operation.into(),
                 action,
+                profile: None,
             },
         };
         let commands = vec![

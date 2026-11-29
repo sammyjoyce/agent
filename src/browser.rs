@@ -2,7 +2,7 @@
 
 use crate::serialized_spawn::SerializedTokioSpawn;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -26,6 +26,9 @@ use crate::runtime::FrameReader;
 
 /// Selects an existing Chrome connection. Pairing credentials arrive through the
 /// helper environment and never enter these serialized helper arguments.
+///
+/// The section's own fields describe the host's default profile. `profiles`
+/// names further profiles, which a browser request selects by name.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserConfig {
@@ -38,6 +41,97 @@ pub struct BrowserConfig {
     // It wraps only the browser helper, so unavailable browser credentials do
     // not prevent the rest of Agent from starting.
     pub credential_command: Option<Vec<String>>,
+    /// The environment variable that holds this profile's extension pairing
+    /// token. Only its name is configured; the value stays in the credential
+    /// environment. Defaults to `PLAYWRIGHT_MCP_EXTENSION_TOKEN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub token_env: Option<String>,
+    /// Further Chrome profiles on this host, selected by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(as = "Option<BTreeMap<String, BrowserProfile>>", optional)]
+    pub profiles: BTreeMap<String, BrowserProfile>,
+}
+
+/// A named Chrome profile. It must name its own profile (or native debugging
+/// port) and pairing token, because each profile belongs to its own account.
+/// Only `credential_command`, and `user_data_dir` for an extension profile,
+/// fall back to the section's.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserProfile {
+    pub user_data_dir: Option<PathBuf>,
+    pub profile_dir_name: Option<String>,
+    pub debugging_port: Option<u16>,
+    pub credential_command: Option<Vec<String>>,
+    pub token_env: Option<String>,
+}
+
+/// The name that always selects the `[browser]` section's own profile.
+pub const DEFAULT_BROWSER_PROFILE: &str = "default";
+
+/// The token variable a profile reads when it names none.
+pub const DEFAULT_TOKEN_ENV: &str = "PLAYWRIGHT_MCP_EXTENSION_TOKEN";
+
+/// Names (never values) of every profile's token variable, for the helper to
+/// remove from its environment and redact even when another profile's
+/// credential command exported them.
+const TOKEN_ENVS_ENV: &str = "BEEP_BOOP_BROWSER_TOKEN_ENVS";
+
+impl BrowserConfig {
+    /// Every configured token variable name, including the default one.
+    fn token_envs(&self) -> Vec<&str> {
+        let mut names = vec![self.token_env.as_deref().unwrap_or(DEFAULT_TOKEN_ENV)];
+        names.extend(
+            self.profiles
+                .values()
+                .filter_map(|profile| profile.token_env.as_deref()),
+        );
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// The connection settings for one profile. `None` and `"default"` select
+    /// the section's own profile. An unknown name is an error: another profile
+    /// belongs to another account, so nothing is substituted for it.
+    pub fn select(&self, profile: Option<&str>) -> std::result::Result<Self, String> {
+        let Some(name) = profile.filter(|name| *name != DEFAULT_BROWSER_PROFILE) else {
+            return Ok(Self {
+                profiles: BTreeMap::new(),
+                ..self.clone()
+            });
+        };
+        let Some(selected) = self.profiles.get(name) else {
+            let mut known = vec![DEFAULT_BROWSER_PROFILE];
+            known.extend(self.profiles.keys().map(String::as_str));
+            return Err(format!(
+                "Chrome profile \"{name}\" is not configured on this host. Configured profiles: {}. Beep Boop does not substitute another profile, because each belongs to its own account.",
+                known.join(", ")
+            ));
+        };
+        // Native debugging selects the connected browser's current profile, so
+        // a CDP profile never inherits the section's data root.
+        let user_data_dir = if selected.debugging_port.is_some() {
+            selected.user_data_dir.clone()
+        } else {
+            selected
+                .user_data_dir
+                .clone()
+                .or_else(|| self.user_data_dir.clone())
+        };
+        Ok(Self {
+            user_data_dir,
+            profile_dir_name: selected.profile_dir_name.clone(),
+            debugging_port: selected.debugging_port,
+            credential_command: selected
+                .credential_command
+                .clone()
+                .or_else(|| self.credential_command.clone()),
+            token_env: selected.token_env.clone(),
+            profiles: BTreeMap::new(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -47,6 +141,12 @@ pub struct BrowserRequest {
     pub session_id: Uuid,
     pub operation_id: String,
     pub action: BrowserAction,
+    /// The named Chrome profile of this request's connection. Omitted selects
+    /// the host's default profile. Every call of a connection carries the
+    /// profile it opened with, and a mismatch is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -247,6 +347,10 @@ pub enum BrowserConnectionState {
 pub struct BrowserBinding {
     pub owner_id: String,
     pub host_id: String,
+    /// The named Chrome profile of this connection; absent for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub profile: Option<String>,
     pub session_id: Uuid,
     pub state: BrowserConnectionState,
     pub pending_operation: Option<String>,
@@ -260,6 +364,8 @@ enum HelperShutdown {
 
 struct Process {
     session_id: Uuid,
+    /// The named profile this helper connected to; `None` for the default.
+    profile: Option<String>,
     input: Arc<Mutex<Option<ChildStdin>>>,
     replies: mpsc::UnboundedReceiver<Result<BrowserReply>>,
     reader: Option<JoinHandle<()>>,
@@ -273,6 +379,8 @@ impl Process {
         runtime: &Path,
         config: &BrowserConfig,
         session_id: Uuid,
+        profile: Option<String>,
+        token_envs: &[&str],
         claims: Arc<Mutex<HashMap<String, Uuid>>>,
         owner_id: &str,
     ) -> Result<Self> {
@@ -294,6 +402,7 @@ impl Process {
         };
         let mut child = command
             .env(crate::host::ACTOR_CONVERSATION_ENV, owner_id)
+            .env(TOKEN_ENVS_ENV, token_envs.join(","))
             .arg(helper)
             .arg(serde_json::to_string(config)?)
             .stdin(Stdio::piped())
@@ -412,6 +521,7 @@ impl Process {
         });
         Ok(Self {
             session_id,
+            profile,
             input,
             replies,
             reader: Some(reader),
@@ -546,6 +656,10 @@ impl BrowserHost {
                 message: "Browser operation was interrupted before it started.".into(),
             });
         }
+        let profile = request
+            .profile
+            .as_deref()
+            .filter(|name| *name != DEFAULT_BROWSER_PROFILE);
         let opens = matches!(request.action, BrowserAction::Open { .. });
         let discovers = matches!(request.action, BrowserAction::ListUserTabs);
         let starts = opens || discovers && !sessions.contains_key(&request.owner_id);
@@ -558,11 +672,21 @@ impl BrowserHost {
                 return Ok(BrowserResponse::Failed { session_id: request.session_id,
                     message: "Chrome is not configured on this host. Add a [browser] section to its private Beep Boop configuration and configure extension pairing or a native debugging port for its existing Chrome.".into() });
             };
+            let token_envs = config.token_envs();
+            let selected = match config.select(profile) {
+                Ok(config) => config,
+                Err(message) => {
+                    return Ok(BrowserResponse::Failed {
+                        session_id: request.session_id,
+                        message,
+                    });
+                }
+            };
             let runtime = self
                 .runtime
                 .as_deref()
                 .context("Browser runtime is unavailable")?;
-            let process = match Process::start(runtime, config, request.session_id, self.tab_claims.clone(), &request.owner_id) {
+            let process = match Process::start(runtime, &selected, request.session_id, profile.map(str::to_owned), &token_envs, self.tab_claims.clone(), &request.owner_id) {
                 Ok(process) => process,
                 Err(_) => return Ok(BrowserResponse::Failed {
                     session_id: request.session_id,
@@ -580,6 +704,15 @@ impl BrowserHost {
         if live.session_id != request.session_id {
             return Ok(BrowserResponse::Disconnected { session_id: request.session_id,
                 message: "This browser handle belongs to an older connection; inspect the current conversation's browser state.".into() });
+        }
+        if live.profile.as_deref() != profile {
+            return Ok(BrowserResponse::Failed {
+                session_id: request.session_id,
+                message: format!(
+                    "This conversation's browser connection uses the {} Chrome profile. Release it before choosing another profile.",
+                    live.profile.as_deref().unwrap_or(DEFAULT_BROWSER_PROFILE)
+                ),
+            });
         }
         // Helpers share Chrome's native focus. Keep activation and its effect
         // together, including tab creation/navigation and active-tab cleanup.
@@ -720,6 +853,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 const {user_data_dir: directory} = JSON.parse(process.argv[2]);
 writeFileSync(join(directory, 'pid'), String(process.pid));
+writeFileSync(join(directory, 'config'), process.argv[2]);
+writeFileSync(join(directory, 'token-envs'), process.env.BEEP_BOOP_BROWSER_TOKEN_ENVS ?? '');
 writeFileSync(join(directory, 'wrapper'), process.env.AGENT_BROWSER_FIXTURE_WRAPPER ?? '');
 writeFileSync(join(directory, 'actor'), process.env.BEEP_BOOP_ACTOR_CONVERSATION ?? '');
 const input = createInterface({input:process.stdin});
@@ -750,9 +885,7 @@ input.on('close', () => { writeFileSync(join(directory, 'closed'), 'closed'); })
             &directory.join("bridge.js"),
             Some(BrowserConfig {
                 user_data_dir: Some(directory.to_owned()),
-                profile_dir_name: None,
-                debugging_port: None,
-                credential_command: None,
+                ..BrowserConfig::default()
             }),
         )
     }
@@ -768,6 +901,7 @@ input.on('close', () => { writeFileSync(join(directory, 'closed'), 'closed'); })
             session_id: session,
             operation_id: operation.into(),
             action,
+            profile: None,
         }
     }
 
@@ -911,6 +1045,209 @@ input.on('close', () => { writeFileSync(join(directory, 'closed'), 'closed'); })
             .unwrap();
         assert!(effects.contains("reader-status\n") && effects.contains("reader-dialog\n"));
         assert!(!effects.contains("queued\n"));
+    }
+
+    #[test]
+    fn profile_selection_keeps_the_default_and_never_substitutes_an_unknown_name() {
+        use crate::browser::BrowserProfile;
+        let config = BrowserConfig {
+            user_data_dir: Some("/example/chrome".into()),
+            profile_dir_name: Some("Profile 1".into()),
+            credential_command: Some(vec!["/example/with-credentials".into()]),
+            profiles: [(
+                "personal".to_owned(),
+                BrowserProfile {
+                    profile_dir_name: Some("Profile 2".into()),
+                    token_env: Some("EXAMPLE_TOKEN_PERSONAL".into()),
+                    ..BrowserProfile::default()
+                },
+            )]
+            .into(),
+            ..BrowserConfig::default()
+        };
+        for default in [None, Some("default")] {
+            let selected = config.select(default).unwrap();
+            assert_eq!(selected.profile_dir_name.as_deref(), Some("Profile 1"));
+            assert_eq!(selected.token_env, None);
+            assert!(
+                selected.profiles.is_empty(),
+                "The helper receives one profile"
+            );
+        }
+        let personal = config.select(Some("personal")).unwrap();
+        assert_eq!(personal.profile_dir_name.as_deref(), Some("Profile 2"));
+        assert_eq!(
+            personal.token_env.as_deref(),
+            Some("EXAMPLE_TOKEN_PERSONAL")
+        );
+        assert_eq!(personal.user_data_dir, config.user_data_dir);
+        assert_eq!(personal.credential_command, config.credential_command);
+        let mut native = config.clone();
+        native.profiles.insert(
+            "native".into(),
+            BrowserProfile {
+                debugging_port: Some(9333),
+                ..BrowserProfile::default()
+            },
+        );
+        let native = native.select(Some("native")).unwrap();
+        assert_eq!(native.debugging_port, Some(9333));
+        assert_eq!(
+            native.user_data_dir, None,
+            "Native debugging never inherits the section's data root"
+        );
+        assert_eq!(native.profile_dir_name, None);
+        let error = config.select(Some("work")).unwrap_err();
+        assert!(
+            error.contains("\"work\" is not configured")
+                && error.contains("default, personal")
+                && error.contains("does not substitute"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_profile_reaches_only_its_helper_and_an_unknown_one_starts_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = host(directory.path()).await;
+        host.config.as_mut().unwrap().profiles.insert(
+            "personal".into(),
+            crate::browser::BrowserProfile {
+                profile_dir_name: Some("Profile 2".into()),
+                token_env: Some("EXAMPLE_TOKEN_PERSONAL".into()),
+                ..Default::default()
+            },
+        );
+        let (_stop, cancelled) = watch::channel(false);
+        let named = |owner: Uuid, session, operation: &str, profile: &str| BrowserRequest {
+            profile: Some(profile.into()),
+            ..request(
+                owner,
+                session,
+                operation,
+                BrowserAction::Open {
+                    url: "about:blank".into(),
+                },
+            )
+        };
+        let unknown = host
+            .execute(
+                named(Uuid::new_v4(), Uuid::new_v4(), "unknown", "work"),
+                cancelled.clone(),
+            )
+            .await;
+        assert!(
+            matches!(&unknown, BrowserResponse::Failed { message, .. } if message.contains("\"work\" is not configured")),
+            "{unknown:?}"
+        );
+        assert!(
+            !directory.path().join("pid").exists(),
+            "An unknown profile must not start a helper for any other profile"
+        );
+        let owner = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        assert!(matches!(
+            host.execute(named(owner, session, "open", "personal"), cancelled.clone())
+                .await,
+            BrowserResponse::Ready { .. }
+        ));
+        let config: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(directory.path().join("config"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["profile_dir_name"], "Profile 2");
+        assert_eq!(config["token_env"], "EXAMPLE_TOKEN_PERSONAL");
+        assert_eq!(config["user_data_dir"], directory.path().to_str().unwrap());
+        assert!(config.get("profiles").is_none());
+        assert_eq!(
+            fs::read_to_string(directory.path().join("token-envs"))
+                .await
+                .unwrap(),
+            "EXAMPLE_TOKEN_PERSONAL,PLAYWRIGHT_MCP_EXTENSION_TOKEN",
+            "The helper learns every token variable's name so it can remove and redact them"
+        );
+        let switched = host
+            .execute(
+                BrowserRequest {
+                    profile: Some("default".into()),
+                    ..request(owner, session, "switch", BrowserAction::Status)
+                },
+                cancelled.clone(),
+            )
+            .await;
+        assert!(
+            matches!(&switched, BrowserResponse::Failed { message, .. } if message.contains("uses the personal Chrome profile")),
+            "{switched:?}"
+        );
+        let unnamed = host
+            .execute(
+                request(owner, session, "unnamed", BrowserAction::Status),
+                cancelled.clone(),
+            )
+            .await;
+        assert!(
+            matches!(&unnamed, BrowserResponse::Failed { message, .. } if message.contains("uses the personal Chrome profile")),
+            "An omitted profile means the default, never the live named one: {unnamed:?}"
+        );
+        let default_owner = Uuid::new_v4();
+        let default_session = Uuid::new_v4();
+        let default_directory = tempfile::tempdir().unwrap();
+        let default_host = self::host(default_directory.path()).await;
+        assert!(matches!(
+            default_host
+                .execute(
+                    request(
+                        default_owner,
+                        default_session,
+                        "default-open",
+                        BrowserAction::Open {
+                            url: "about:blank".into()
+                        }
+                    ),
+                    cancelled.clone()
+                )
+                .await,
+            BrowserResponse::Ready { .. }
+        ));
+        let named_on_default = default_host
+            .execute(
+                BrowserRequest {
+                    profile: Some("personal".into()),
+                    ..request(
+                        default_owner,
+                        default_session,
+                        "named-on-default",
+                        BrowserAction::Status,
+                    )
+                },
+                cancelled.clone(),
+            )
+            .await;
+        assert!(
+            matches!(&named_on_default, BrowserResponse::Failed { message, .. } if message.contains("uses the default Chrome profile")),
+            "{named_on_default:?}"
+        );
+        drop(default_host);
+        let in_profile = |operation: &str, action| BrowserRequest {
+            profile: Some("personal".into()),
+            ..request(owner, session, operation, action)
+        };
+        assert!(matches!(
+            host.execute(
+                in_profile("status", BrowserAction::Status),
+                cancelled.clone()
+            )
+            .await,
+            BrowserResponse::Ready { .. }
+        ));
+        assert!(matches!(
+            host.execute(in_profile("release", BrowserAction::Release), cancelled)
+                .await,
+            BrowserResponse::Closed { .. }
+        ));
+        wait_for(&directory.path().join("closed")).await;
     }
 
     #[tokio::test]
