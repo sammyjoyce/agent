@@ -59,3 +59,16 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 tempfile = "3"
 vt100 = "0.18.1"
+
+# Debug and test builds keep line tables for this package and no debuginfo for
+# dependencies. Panics and this package's backtrace frames still name file and
+# line. With full debuginfo each checkout's `target/` reached about 9.7 GB after
+# `cargo test --workspace --no-run`, most of it in the test and binary
+# executables. With this profile it is about 4 GB. Release builds, the Nix
+# package and its checks use the release profile and don't change. See
+# docs/builds.md.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

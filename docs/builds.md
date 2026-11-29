@@ -36,3 +36,30 @@ to writing this cache. Only the final publication step receives it. A missing
 credential or failed upload fails the job instead of reporting a publication
 success. Global Nix can update its application pin after both platform jobs and
 the other required checks succeed. This workflow does not activate any host.
+
+## Debug build size
+
+`Cargo.toml` sets the `dev` profile, which `cargo test` also uses, to
+`debug = "line-tables-only"` for this package and `debug = false` for its
+dependencies. Panic messages still give file and line. Backtrace frames give
+file and line for this package and the standard library, but not inside
+dependencies. Each worktree keeps its own `target/`. Measured on Linux with
+`cargo test --workspace --no-run` from an empty `target/`:
+
+| Debuginfo | `target/` after the build | after one edit and rebuild |
+|---|---|---|
+| Cargo default (full) | 9.7 GB | 11.1 GB |
+| This profile | 4.0 GB | 5.3 GB |
+
+Third-party dependencies take about 0.4 GB of a debug `target/`. Most of the
+rest is the package's own test and binary executables and incremental data,
+which differ per commit. Sharing one `CARGO_TARGET_DIR` or `build.build-dir`
+between checkouts saves little of that space, and it is unsafe. Workspace
+crates get the same unit hash in every checkout, so a worktree on one commit can
+run another commit's `beep-boop` and test binaries. Don't point checkouts at a
+shared target directory.
+
+For full debuginfo in one build, pass both
+`--config 'profile.dev.debug=true'` and
+`--config 'profile.dev.package."*".debug=true'`. Those units build under new
+hashes, so `target/` then holds both copies.
