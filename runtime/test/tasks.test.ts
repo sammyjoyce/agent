@@ -746,6 +746,71 @@ test("revoking a child allocation fences late terminal creation without changing
   } finally { release(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("recovering a finished agent whose terminal creation reply was lost lets its task resolve and fences that terminal", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-recovery-")); const app = await open(directory);
+  try {
+    const task = await app.tasks.create({ title: "Parent", outcome: "Finish after review", model: fixtureModel });
+    const parent = await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
+    const child = await app.tasks.createAgent(task.id, { id: "review", title: "Review", outcome: "Review the change", input: "Inspect the evidence.", inputId: "review-input" });
+    app.tasks.useActorExecution({ available: () => true,
+      extensions: (agentId) => [app.tools.host, agentId === undefined ? app.tools.worker : app.tools.agent],
+      call: async (command) => command.type === "resume_worker" ? { type: "written" } : { type: "failed", message: "The fixture received an unsupported host command" },
+      bind: (conversation) => app.executions.bind(conversation.id.toString(), { cwd: host.cwd, hosts: [host],
+        call: async () => { throw new Error("No host effects expected"); } }) });
+    const settled = (agentId?: string) => until(async () => (await app.tasks.ensureActor({ task_id: task.id, ...(agentId === undefined ? {} : { agent_id: agentId }) })).state === "no_work",
+      "The coordinator actor must finish its admitted work");
+    const resolve = fauxAssistantMessage(fauxToolCall("record_task", { summary: "Merged after review",
+      state: { state: "resolved", evidence: "The review passed and the change merged" } }), { stopReason: "toolUse" });
+    app.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("report_result", { summary: "Review passed" }), { stopReason: "toolUse" }), fauxAssistantMessage("Review complete."),
+      resolve, fauxAssistantMessage("The reviewer's terminal is still unconfirmed."),
+    ]);
+    await app.tasks.dispatchAgent(task.id, child.id, async () => { throw new Error("Lost terminal creation reply"); });
+    await settled(child.id); await settled();
+    const stuck = await app.tasks.get(task.id); const finished = stuck.agents[0];
+    assert.equal(app.faux.state.callCount, 4);
+    assert.ok(finished?.worker.state === "uncertain"); assert.equal(finished.worker.session_id, binding.session_id);
+    assert.equal(finished.state.state, "done"); assert.deepEqual(finished.pending, []);
+    assert.equal(stuck.state.state, "open", "An unconfirmed agent terminal still blocks resolution");
+    await app.tasks.revokeAllocation(task.id, finished.worker.allocation_id, child.id);
+    const recovered = await app.tasks.get(task.id);
+    assert.deepEqual(recovered.agents[0]?.worker, { state: "unassigned" }); assert.equal(recovered.agents[0]?.state.state, "done");
+    assert.equal(recovered.agents[0]?.summary, "Review passed");
+    assert.deepEqual(recovered.worker, parent.worker, "The task keeps the session its agent's terminal was created in");
+    await assert.rejects(app.tasks.run({ type: "run_task", task_id: task.id, agent_id: child.id, allocation_id: finished.worker.allocation_id,
+      binding: { ...binding, block_id: "block:88888888-8888-4888-8888-888888888888" }, instructions: "", cwd: host.cwd, model: fixtureModel },
+    () => { throw new Error("A terminal of the revoked allocation must never attach"); }, [],
+    async () => ({ type: "worker_presence", presence: { state: "present", running: true } })), /binding is not confirmed/);
+    app.faux.setResponses([resolve, fauxAssistantMessage("Resolved after recovery.")]);
+    await app.tasks.enqueue(task.id, "The reviewer's terminal allocation was recovered.", "after-recovery");
+    await settled();
+    assert.deepEqual((await app.tasks.get(task.id)).state, { state: "resolved", evidence: "The review passed and the change merged" });
+  } finally { await app.tasks.detachActors(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("revoking an unfinished agent's uncertain terminal creation opens one replacement terminal in its task's session", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-recovery-")); const app = await open(directory);
+  try {
+    const task = await app.tasks.create({ title: "Parent", outcome: "Finish after review", model: fixtureModel });
+    const parent = await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
+    const child = await app.tasks.createAgent(task.id, { id: "review", title: "Review", outcome: "Review the change", input: "Inspect the evidence.", inputId: "review-input" });
+    await app.tasks.dispatchAgent(task.id, child.id, async () => { throw new Error("Lost terminal creation reply"); });
+    const uncertain = (await app.tasks.get(task.id)).agents[0]; assert.ok(uncertain?.worker.state === "uncertain");
+    await assert.rejects(app.tasks.dispatchAgent(task.id, child.id, async () => { throw new Error("No duplicate terminal"); }), /needs reconciliation/);
+    await app.tasks.revokeAllocation(task.id, uncertain.worker.allocation_id, child.id);
+    const replacement = { ...binding, block_id: "block:88888888-8888-4888-8888-888888888888" };
+    const sessions: string[] = [];
+    const current = await app.tasks.dispatchAgent(task.id, child.id, async (command) => {
+      if (command.type !== "spawn_subagent") throw new Error("Expected one agent terminal creation");
+      sessions.push(command.parent.session_id); return { type: "spawned", binding: replacement };
+    });
+    assert.deepEqual(sessions, [binding.session_id]);
+    const agent = current.agents[0]; assert.ok(agent?.worker.state === "bound");
+    assert.deepEqual(agent.worker.binding, replacement); assert.notEqual(agent.worker.allocation_id, uncertain.worker.allocation_id);
+    assert.deepEqual(agent.pending, child.pending); assert.deepEqual(current.worker, parent.worker);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("allocation recovery rejects an attached run before changing its worker or input", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-recovery-")); const app = await open(directory);
   let release: () => void = () => {}; let running: Promise<unknown> | undefined;
