@@ -377,7 +377,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
         return output({ task: await tasks.get(args.task_id), history: includeHistory ? await tasks.history(args.task_id, 120_000, args.agent_id) : undefined });
       } });
   const main = defineExtension({ name: "task-main", tools: [searchTask, readTask,
-    defineTool({ name: "revoke_allocation", description: "Cancel one exact unresolved new allocation with no known Rex session. Preserves input and history; known sessions must be reconciled.",
+    defineTool({ name: "revoke_allocation", description: "Cancel one exact unresolved new allocation. A task's allocation must have no known Rex session; a known session must be reconciled. A task agent's allocation, selected with agent_id, can be cancelled with a known session, because its task keeps that session. Preserves input and history.",
       parameters: Type.Object({ task_id: Type.String(), allocation_id: Type.String(), agent_id: Type.Optional(Type.String()) }),
       async execute(args) { return output(await tasks.revokeAllocation(args.task_id, args.allocation_id, args.agent_id)); } }),
     defineTool({ name: "transfer_task", description: "Transfer an offline host's task to another connected worker host while preserving conversation and resource lineage.",

@@ -1629,10 +1629,11 @@ export class TaskStore {
     let rejected: string | undefined;
     const task = await this.allocation(id, "revoke", (task) => {
       const actor = this.actor(task, agentId);
+      const ownsKnownSession = agentId === undefined && actor.worker.state === "uncertain" && actor.worker.session_id !== null;
       if (this.running.has(this.actorKey(id, agentId))) rejected = "An attached worker must finish before its allocation can be revoked";
       else if ((actor.worker.state !== "allocating" && actor.worker.state !== "uncertain") || actor.worker.allocation_id !== allocationId) {
         rejected = "Only this exact unresolved allocation can be revoked; a known session must be retained";
-      } else if (actor.worker.state === "uncertain" && actor.worker.session_id !== null) rejected = "A known session cannot be discarded by revoking its allocation";
+      } else if (ownsKnownSession) rejected = "A known session cannot be discarded by revoking its allocation";
       if (rejected !== undefined) return { result: { type: "rejected" }, reason: rejected };
       actor.worker = { state: "unassigned" };
       return { result: { type: "written" }, reason: "Revoked an unknown creation while retaining its conversation and pending input" };
