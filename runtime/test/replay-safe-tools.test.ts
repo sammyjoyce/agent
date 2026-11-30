@@ -35,6 +35,9 @@ const SAFE_UNDER_OVERLAP: Readonly<Record<string, string>> = {
   // rex.ts names its read-only operations "rex_" + the upstream name, so the scan sees the prefix.
   rex_: "Every Rex read, mark and wait: it reads the actor's own Rex terminals and changes nothing there. A replayed wait's mark is from the earlier process, so it is refused. Rex splits, writes and closes are not replay-safe.",
   rex_here: `${COMMITS} Clearing needs the uncertain write's id, and adopting a terminal reads the actor's Rex session.`,
+  coding_task_status: "Reads HumanLayer and changes nothing there. Signed out, it asks WorkOS for a sign-in code, which changes nothing until a person confirms it.",
+  coding_task_launch: "Its task, workspace and session IDs are a memo committed before the first request, so a second run sends the same IDs. " +
+    "tasks.v2.create answers already-exists for a task ID it holds, a concurrent insert included, and tasks.update sets the same flag again.",
 };
 
 test("every tool declared replay-safe is listed with the reason a second run beside the first duplicates nothing", async () => {

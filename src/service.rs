@@ -245,7 +245,7 @@ async fn serve_owner(
     let owner = Runtime::start_with_notifications(
         script,
         claim,
-        config.as_ref().and_then(|config| config.apns.as_ref()),
+        crate::runtime::CoordinatorLocal::for_config(config.as_ref()),
         StartRecord::for_config(config.as_ref()),
         rex.sdk_server(),
     )?;

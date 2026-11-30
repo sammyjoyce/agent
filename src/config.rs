@@ -5,11 +5,91 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::models::ModelSelection;
 use crate::protocol::WorkerLaunch;
 use crate::sources::SourceConfig;
+
+/// What a coordinator does with coding work. `full` keeps every upstream
+/// tool. `assistant` hands coding to HumanLayer: it adds the Coding task
+/// tools when a `[humanlayer]` section is present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    #[default]
+    Full,
+    Assistant,
+}
+
+impl Profile {
+    pub fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+
+    /// The value the runtime reads from `AGENT_PROFILE`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+/// `[humanlayer]`: where this coordinator reaches its HumanLayer server.
+/// Coordinator-local, like APNs; a worker never receives it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct HumanLayerConfig {
+    /// Serves `/rpc/api/v1`.
+    pub api_origin: String,
+    /// Serves the synced shapes.
+    pub sync_origin: String,
+    /// Opens a task for a person, the target of deep links.
+    pub app_origin: String,
+    /// The public WorkOS client that signs this coordinator in.
+    pub workos_client_id: String,
+}
+
+impl HumanLayerConfig {
+    pub fn validate(&self) -> Result<()> {
+        for (name, origin) in [
+            ("api_origin", &self.api_origin),
+            ("sync_origin", &self.sync_origin),
+            ("app_origin", &self.app_origin),
+        ] {
+            let path = origin.split_once("://").map_or("", |(_, rest)| rest);
+            ensure!(
+                crate::failover::authority_url_allowed(origin) && !path.contains(['/', '?', '#']),
+                "HumanLayer {name} must be an origin such as https://humanlayer.example.invalid: https, or http on a loopback address, with no path"
+            );
+        }
+        ensure!(
+            !self.workos_client_id.is_empty()
+                && self.workos_client_id.len() <= 128
+                && self
+                    .workos_client_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "HumanLayer workos_client_id must be a WorkOS client ID such as client_01EXAMPLE"
+        );
+        Ok(())
+    }
+}
+
+/// Holds this coordinator's own HumanLayer sign-in, beside its private config
+/// and outside the state directory, so failover never replicates it.
+pub const HUMANLAYER_SESSION_FILE: &str = "humanlayer-session.json";
+
+/// What the runtime receives as `AGENT_HUMANLAYER_CONFIG`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct HumanLayerHandoff {
+    pub section: HumanLayerConfig,
+    pub session_file: PathBuf,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +104,8 @@ pub struct ClientConfig {
     pub context_repositories: Vec<PathBuf>,
     #[serde(default)]
     pub job_directories: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Profile::is_full")]
+    pub profile: Profile,
     pub coordinator: Option<String>,
     pub coordinator_program: Option<String>,
     pub tailscale_socket: Option<PathBuf>,
@@ -38,6 +120,9 @@ pub struct ClientConfig {
     pub apns: Option<crate::notifications::ApnsConfig>,
     /// Local, like APNs.
     pub failover: Option<crate::failover::FailoverConfig>,
+    /// Local, like APNs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humanlayer: Option<HumanLayerConfig>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
     #[serde(default = "default_poll_interval")]
@@ -67,6 +152,17 @@ impl ClientConfig {
             })
             .transpose()
     }
+
+    /// The `[humanlayer]` section and the session file beside this config.
+    /// A config read from no file has nowhere to keep a sign-in.
+    pub fn humanlayer_handoff(&self) -> Option<HumanLayerHandoff> {
+        let section = self.humanlayer.clone()?;
+        let directory = self.path.as_deref()?.parent()?;
+        Some(HumanLayerHandoff {
+            section,
+            session_file: directory.join(HUMANLAYER_SESSION_FILE),
+        })
+    }
 }
 
 impl Default for ClientConfig {
@@ -77,6 +173,7 @@ impl Default for ClientConfig {
             model: ModelSelection::default(),
             context_repositories: Vec::new(),
             job_directories: Vec::new(),
+            profile: Profile::default(),
             coordinator: None,
             coordinator_program: None,
             tailscale_socket: None,
@@ -86,6 +183,7 @@ impl Default for ClientConfig {
             browser: None,
             apns: None,
             failover: None,
+            humanlayer: None,
             sources: Vec::new(),
             poll_interval_seconds: default_poll_interval(),
             observer_release_after_seconds: None,
@@ -112,6 +210,9 @@ pub struct ManagedSettings {
     /// Apply only ownership routing, preserving account selection and other intake.
     pub github_owner_filter: Option<crate::sources::github::GitHubOwnerFilter>,
     pub poll_interval_seconds: Option<u64>,
+    pub profile: Option<Profile>,
+    /// Where HumanLayer lives. The sign-in stays private to the host.
+    pub humanlayer: Option<HumanLayerConfig>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -167,6 +268,12 @@ pub fn apply(path: &Path, settings_path: &Path) -> Result<ApplyResult> {
     }
     if let Some(interval) = managed.poll_interval_seconds {
         config.poll_interval_seconds = interval;
+    }
+    if let Some(profile) = managed.profile {
+        config.profile = profile;
+    }
+    if let Some(humanlayer) = managed.humanlayer {
+        config.humanlayer = Some(humanlayer);
     }
     // Path expansion is a runtime view; retain portable ~/ paths on disk.
     validate(&mut config.clone())?;
@@ -302,6 +409,9 @@ fn validate(config: &mut ClientConfig) -> Result<()> {
     }
     if let Some(browser) = &mut config.browser {
         validate_browser(browser, home.as_deref())?;
+    }
+    if let Some(humanlayer) = &config.humanlayer {
+        humanlayer.validate()?;
     }
     for repository in &mut config.context_repositories {
         *repository = context_repository_path(repository, home.as_deref())?;
@@ -1052,6 +1162,97 @@ credential_command = ["/example/with-credentials"]
         }
         std::fs::write(&path, "").unwrap();
         assert!(load(Some(&path)).unwrap().trusted_user_ids.is_empty());
+    }
+
+    #[test]
+    fn humanlayer_origins_are_https_origins_and_the_sign_in_sits_beside_the_config() {
+        use crate::config::{HUMANLAYER_SESSION_FILE, HumanLayerConfig, Profile};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let section = |api: &str, client: &str| {
+            format!(
+                "profile = 'assistant'\n[humanlayer]\napi_origin = '{api}'\nsync_origin = 'https://humanlayer-sync.example.invalid'\napp_origin = 'https://humanlayer.example.invalid'\nworkos_client_id = '{client}'\n"
+            )
+        };
+        for api in [
+            "https://humanlayer-api.example.invalid",
+            "https://humanlayer-api.example.invalid:8443",
+            "http://127.0.0.1:8700",
+            "http://localhost:8700",
+        ] {
+            std::fs::write(&path, section(api, "client_01EXAMPLE")).unwrap();
+            let config = load(Some(&path)).unwrap();
+            assert_eq!(config.profile, Profile::Assistant);
+            assert_eq!(
+                config
+                    .humanlayer
+                    .as_ref()
+                    .map(|section| section.api_origin.as_str()),
+                Some(api)
+            );
+            let handoff = config.humanlayer_handoff().unwrap();
+            assert_eq!(
+                handoff.session_file,
+                std::fs::canonicalize(directory.path())
+                    .unwrap()
+                    .join(HUMANLAYER_SESSION_FILE)
+            );
+        }
+        for (api, client) in [
+            ("http://humanlayer-api.example.invalid", "client_01EXAMPLE"),
+            (
+                "https://humanlayer-api.example.invalid/rpc",
+                "client_01EXAMPLE",
+            ),
+            (
+                "https://humanlayer-api.example.invalid?x=1",
+                "client_01EXAMPLE",
+            ),
+            (
+                "https://user:secret@humanlayer-api.example.invalid",
+                "client_01EXAMPLE",
+            ),
+            ("humanlayer-api.example.invalid", "client_01EXAMPLE"),
+            ("https://humanlayer-api.example.invalid", ""),
+            ("https://humanlayer-api.example.invalid", "client 01"),
+        ] {
+            std::fs::write(&path, section(api, client)).unwrap();
+            assert!(load(Some(&path)).is_err(), "{api} {client}");
+        }
+        std::fs::write(
+            &path,
+            section("https://humanlayer-api.example.invalid", "client_01EXAMPLE")
+                + "token = 'invented'\n",
+        )
+        .unwrap();
+        assert!(
+            load(Some(&path)).is_err(),
+            "[humanlayer] refuses unknown keys"
+        );
+        std::fs::write(&path, "profile = 'coding'\n").unwrap();
+        assert!(load(Some(&path)).is_err());
+        std::fs::write(&path, "").unwrap();
+        let default = load(Some(&path)).unwrap();
+        assert_eq!(default.profile, Profile::Full);
+        assert!(default.humanlayer.is_none() && default.humanlayer_handoff().is_none());
+        let serialized = toml::to_string(&default).unwrap();
+        assert!(
+            !serialized.contains("profile") && !serialized.contains("humanlayer"),
+            "{serialized}"
+        );
+        let unsaved = super::ClientConfig {
+            humanlayer: Some(HumanLayerConfig {
+                api_origin: "https://humanlayer-api.example.invalid".into(),
+                sync_origin: "https://humanlayer-sync.example.invalid".into(),
+                app_origin: "https://humanlayer.example.invalid".into(),
+                workos_client_id: "client_01EXAMPLE".into(),
+            }),
+            ..super::ClientConfig::default()
+        };
+        assert!(
+            unsaved.humanlayer_handoff().is_none(),
+            "A config read from no file has nowhere to keep a sign-in"
+        );
     }
 
     #[test]

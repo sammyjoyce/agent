@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HumanLayerHandoff",
+  "description": "What the runtime receives as `AGENT_HUMANLAYER_CONFIG`.",
+  "type": "object",
+  "properties": {
+    "section": {
+      "$ref": "#/$defs/HumanLayerConfig"
+    },
+    "session_file": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "section",
+    "session_file"
+  ],
+  "$defs": {
+    "HumanLayerConfig": {
+      "description": "`[humanlayer]`: where this coordinator reaches its HumanLayer server.\nCoordinator-local, like APNs; a worker never receives it.",
+      "type": "object",
+      "properties": {
+        "api_origin": {
+          "description": "Serves `/rpc/api/v1`.",
+          "type": "string"
+        },
+        "app_origin": {
+          "description": "Opens a task for a person, the target of deep links.",
+          "type": "string"
+        },
+        "sync_origin": {
+          "description": "Serves the synced shapes.",
+          "type": "string"
+        },
+        "workos_client_id": {
+          "description": "The public WorkOS client that signs this coordinator in.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "api_origin",
+        "sync_origin",
+        "app_origin",
+        "workos_client_id"
+      ]
+    }
+  }
+}

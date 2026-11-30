@@ -112,6 +112,117 @@ fn real_cli_applies_selected_preferences_preserves_private_fields_and_leaves_rep
     );
 }
 
+const ASSISTANT: &str = r#"
+profile = "assistant"
+
+[humanlayer]
+api_origin = "https://humanlayer-api.example.invalid"
+sync_origin = "https://humanlayer-sync.example.invalid"
+app_origin = "https://humanlayer.example.invalid"
+workos_client_id = "client_01EXAMPLE"
+"#;
+
+#[test]
+fn real_cli_applies_the_assistant_profile_and_humanlayer_section_and_keeps_them_through_other_preferences()
+ {
+    use agent_cli::config::{HUMANLAYER_SESSION_FILE, HumanLayerConfig, Profile};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private.toml");
+    let settings = directory.path().join("managed.toml");
+    fs::write(&path, PRIVATE).unwrap();
+    let before = load(Some(&path)).unwrap();
+    assert_eq!(before.profile, Profile::Full);
+    assert!(before.humanlayer.is_none());
+
+    // An unrelated preference leaves a full coordinator's file free of both keys.
+    fs::write(&settings, "poll_interval_seconds = 90\n").unwrap();
+    assert!(apply(&path, &settings).status.success());
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(
+        !saved.contains("profile") && !saved.contains("humanlayer"),
+        "{saved}"
+    );
+
+    fs::write(&settings, ASSISTANT).unwrap();
+    let output = apply(&path, &settings);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: ApplyResult = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(receipt.changed);
+    let current = load(Some(&path)).unwrap();
+    assert_eq!(current.profile, Profile::Assistant);
+    let expected = HumanLayerConfig {
+        api_origin: "https://humanlayer-api.example.invalid".into(),
+        sync_origin: "https://humanlayer-sync.example.invalid".into(),
+        app_origin: "https://humanlayer.example.invalid".into(),
+        workos_client_id: "client_01EXAMPLE".into(),
+    };
+    assert_eq!(current.humanlayer.as_ref(), Some(&expected));
+    assert_eq!(
+        current.humanlayer_handoff().unwrap().session_file,
+        fs::canonicalize(directory.path())
+            .unwrap()
+            .join(HUMANLAYER_SESSION_FILE)
+    );
+    assert_eq!(current.coordinator, before.coordinator);
+    assert_eq!(current.trusted_nodes, before.trusted_nodes);
+    assert_eq!(current.model, before.model);
+    assert_eq!(current.poll_interval_seconds, 90);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let original = fs::read(&path).unwrap();
+    let output = apply(&path, &settings);
+    let receipt: ApplyResult = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        !receipt.changed,
+        "Applying the same section again is a no-op"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    // Preferences that omit both keys keep what an earlier apply set.
+    fs::write(&settings, "poll_interval_seconds = 120\n").unwrap();
+    assert!(apply(&path, &settings).status.success());
+    let current = load(Some(&path)).unwrap();
+    assert_eq!(current.profile, Profile::Assistant);
+    assert_eq!(current.humanlayer.as_ref(), Some(&expected));
+    assert_eq!(current.poll_interval_seconds, 120);
+}
+
+#[test]
+fn real_cli_refuses_an_unknown_or_invalid_humanlayer_preference_without_replacing_the_private_file()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private.toml");
+    let settings = directory.path().join("managed.toml");
+    fs::write(&path, PRIVATE).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    for invalid in [
+        format!("{ASSISTANT}session_token = 'invented'\n"),
+        ASSISTANT.replace("profile = \"assistant\"", "profile = \"coding\""),
+        ASSISTANT.replace(
+            "https://humanlayer-api.example.invalid",
+            "http://humanlayer-api.example.invalid",
+        ),
+        ASSISTANT.replace(
+            "https://humanlayer-api.example.invalid",
+            "https://humanlayer-api.example.invalid/rpc/api/v1",
+        ),
+        ASSISTANT.replace("workos_client_id = \"client_01EXAMPLE\"\n", ""),
+        format!("humanlayer_session = 'invented'\n{ASSISTANT}"),
+    ] {
+        fs::write(&settings, &invalid).unwrap();
+        assert!(!apply(&path, &settings).status.success(), "{invalid}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), PRIVATE);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), metadata.ino());
+    }
+}
+
 #[test]
 fn real_cli_rejects_invalid_or_machine_settings_without_replacing_the_private_file() {
     let directory = tempfile::tempdir().unwrap();

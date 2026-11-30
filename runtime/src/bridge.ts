@@ -15,7 +15,7 @@ import type { ReplyReference } from "./generated/ReplyReference.js";
 import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError, modelFailureMessage } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
-import { validRequest, validEvent, validApnsConfig, errorEvent, invalidHostReply, protocolLines, ModelTurnError } from "./protocol.js";
+import { validRequest, validEvent, validApnsConfig, validHumanLayerHandoff, errorEvent, invalidHostReply, protocolLines, ModelTurnError } from "./protocol.js";
 import { TaskError, TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
 import { readTaskGraph, watchTaskGraph } from "./task-graph.js";
 import { HistoryStore } from "./history.js";
@@ -57,6 +57,10 @@ import { conversationUsage } from "./usage.js";
 import { StartupDiagnostics } from "./startup-diagnostics.js";
 import { openConversationDatabase } from "./conversation-database.js";
 import { effectGate, exitFenced, openReplicatedOwnership, type Ownership } from "./failover/ownership.js";
+import type { HumanLayerHandoff } from "./generated/HumanLayerHandoff.js";
+import type { Profile } from "./generated/Profile.js";
+import { HumanLayerBridge } from "./humanlayer/bridge.js";
+import { createHumanLayerTools } from "./humanlayer/tools.js";
 
 // Defense-in-depth: never let the runtime or any child it spawns (MCP servers,
 // browser scripts, codemode workers) inherit a terminal's OSC 7577 token.
@@ -71,6 +75,25 @@ function notificationConfig(): ApnsConfig | undefined {
   if (!validApnsConfig(value)) throw new Error("The private notification configuration is invalid");
   return value;
 }
+/** Rust names the profile; a runtime it did not start runs `full`. */
+function runtimeProfile(): Profile {
+  const saved = process.env.AGENT_PROFILE;
+  if (saved === undefined || saved === "full") return "full";
+  if (saved === "assistant") return "assistant";
+  throw new Error("The coordinator profile must be full or assistant");
+}
+/** Only an assistant coordinator with a `[humanlayer]` section reaches HumanLayer. */
+function humanLayerHandoff(profile: Profile): HumanLayerHandoff | undefined {
+  const saved = process.env.AGENT_HUMANLAYER_CONFIG;
+  if (saved === undefined || profile !== "assistant") return undefined;
+  let value: unknown;
+  try { value = JSON.parse(saved); }
+  catch { throw new Error("The private HumanLayer configuration is invalid"); }
+  if (!validHumanLayerHandoff(value)) throw new Error("The private HumanLayer configuration is invalid");
+  return value;
+}
+const profile = runtimeProfile();
+const humanlayerHandoff = humanLayerHandoff(profile);
 
 const VERSION = 1;
 // Rust's FrameReader applies this limit to the complete UTF-8 frame, including LF.
@@ -200,7 +223,8 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
 
 type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; sidechats: SidechatStore; resources: ResourceStore; notifications: Notifications;
   histories: HistoryStore; catalog: ConversationCatalog; attachments: AttachmentStore; feedback: FeedbackStore; repairs: FeedbackDispatcher; background: BackgroundScheduler;
-  telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; discovery: ToolDiscovery; serviceExecution: ActorExecution; goals: GoalStore; rexTools: RexTools | undefined };
+  telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; discovery: ToolDiscovery; serviceExecution: ActorExecution; goals: GoalStore; rexTools: RexTools | undefined;
+  humanlayer: HumanLayerBridge | undefined };
 async function openApplication(): Promise<Application> {
   const storage = await openStorage();
   const registry = createRegistry();
@@ -215,6 +239,7 @@ async function openApplication(): Promise<Application> {
   try { return await startup.run("application_recovery", async () => {
   const sidechats = new SidechatStore(harness);
   const notifications = new Notifications(harness, registry, notificationConfig(), undefined, effectGate(ownership), sidechats);
+  const humanlayer = humanlayerHandoff === undefined ? undefined : new HumanLayerBridge(harness, humanlayerHandoff, { gate: effectGate(ownership) });
   const tasks = new TaskStore(harness, inference);
   tasks.useSidechats(sidechats);
   await startup.run("task_migration", () => tasks.prepare());
@@ -319,8 +344,10 @@ async function openApplication(): Promise<Application> {
   const goals = new GoalStore(harness, tasks, environment);
   const goalTools = createGoalTools(goals, executions); registry.install(goalTools);
   const responsePolicy = createMainResponsePolicy(harness); registry.install(responsePolicy);
-  const { toolsets, installed } = applyToolSurfaces(withActorPolicies(createToolsets({ guidance, tools, sidechatTools, sourceTools, resourceTools, browserTools, jobTools, goalTools, rexTools }),
-    { responsePolicy, inputOrigins }), TOOL_SURFACES, discovery);
+  // Registered on every coordinator so a recovered call resolves; offered only under the assistant profile.
+  const humanlayerTools = createHumanLayerTools(humanlayer, executions); registry.install(humanlayerTools);
+  const { toolsets, installed } = applyToolSurfaces(withActorPolicies(createToolsets({ guidance, tools, sidechatTools, sourceTools, resourceTools, browserTools, jobTools, goalTools, rexTools,
+    profile, humanlayerTools: humanlayer === undefined ? undefined : humanlayerTools }), { responsePolicy, inputOrigins }), TOOL_SURFACES, discovery);
   for (const extension of installed) registry.install(extension);
   const dreams = createDreamsTools(harness, tasks, executions); registry.install(dreams);
   const dreamsToolset = createDreamsToolset({ guidance, inputOrigins, dreams });
@@ -342,7 +369,9 @@ async function openApplication(): Promise<Application> {
   };
   tasks.useActorExecution(serviceExecution);
   if (await notifications.start()) harness.resume();
-  return { ...core, background, toolsets, startup, discovery, serviceExecution, goals, rexTools };
+  // A missing sign-in starts a device sign-in and posts its code in Main; nothing waits for it.
+  void humanlayer?.start().catch(() => console.error("The HumanLayer bridge could not start; its tools report why when used."));
+  return { ...core, background, toolsets, startup, discovery, serviceExecution, goals, rexTools, humanlayer };
   }); } catch (error) {
     await harness.close(BACKGROUND_CONTEXT).catch(() => {}); await discovery.close().catch(() => {}); await telemetry.close(); throw error;
   }
@@ -1429,7 +1458,7 @@ try {
     if (application !== undefined) {
       const opened = await application.catch(() => undefined);
       if (opened !== undefined) {
-        opened.notifications.close(); opened.stopInputDelivery();
+        opened.notifications.close(); opened.humanlayer?.close(); opened.stopInputDelivery();
         try {
           void opened.tasks.detachActors();
           await opened.harness.close(BACKGROUND_CONTEXT);

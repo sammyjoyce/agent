@@ -6,6 +6,7 @@ import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
 import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
 import type { ApnsConfig } from "./generated/ApnsConfig.js";
+import type { HumanLayerHandoff } from "./generated/HumanLayerHandoff.js";
 import type { ModelProvider } from "./generated/ModelProvider.js";
 import { AuthError } from "./auth.js";
 import { ModelsError } from "@earendil-works/pi-ai/utils/models-error";
@@ -47,6 +48,7 @@ export const validRequest = ajv.compile<RuntimeRequest>(await schema("request"))
 export const validEvent = ajv.compile<RuntimeEvent>({ $ref: "event" });
 export const validProvider = ajv.compile<ModelProvider>({ $ref: "event#/$defs/ModelProvider" });
 export const validApnsConfig = ajv.compile<ApnsConfig>(await schema("apns"));
+export const validHumanLayerHandoff = ajv.compile<HumanLayerHandoff>(await schema("humanlayer"));
 
 /** JSON frames end at LF, never Unicode line/paragraph separators inside strings. */
 export async function* protocolLines(input: AsyncIterable<Uint8Array>): AsyncGenerator<string> {

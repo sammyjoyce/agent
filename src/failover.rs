@@ -496,7 +496,9 @@ impl From<AuthorityUrl> for String {
     }
 }
 
-fn authority_url_allowed(value: &str) -> bool {
+/// https, or http on a loopback address, without a user name, password or
+/// escapes. HumanLayer origins follow the same rule.
+pub(crate) fn authority_url_allowed(value: &str) -> bool {
     let (secure, rest) = match (
         value.strip_prefix("https://"),
         value.strip_prefix("http://"),

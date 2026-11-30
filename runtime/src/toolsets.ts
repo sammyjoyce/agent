@@ -8,13 +8,15 @@ import type { createGuidance } from "./guidance.js";
 import type { createResourceTools } from "./resources.js";
 import type { createSourceTools } from "./sources.js";
 import type { createAppTools, createJobTools } from "./tools.js";
+import type { Profile } from "./generated/Profile.js";
 
 export type ToolRole = "main" | "sidechat" | "triage" | "worker" | "agent";
 export type Toolsets = Record<ToolRole, readonly Extension[]>;
 export const TOOL_ROLES: readonly ToolRole[] = ["main", "sidechat", "triage", "worker", "agent"];
 
 /** Compose existing tools by actor ownership; execution guards remain on the tools. */
-export function createToolsets({ guidance, tools, sourceTools, resourceTools, browserTools, jobTools, goalTools, sidechatTools, rexTools }: {
+export function createToolsets({ guidance, tools, sourceTools, resourceTools, browserTools, jobTools, goalTools, sidechatTools, rexTools,
+  profile = "full", humanlayerTools }: {
   guidance: ReturnType<typeof createGuidance>;
   tools: ReturnType<typeof createAppTools>;
   sourceTools: ReturnType<typeof createSourceTools>;
@@ -25,12 +27,16 @@ export function createToolsets({ guidance, tools, sourceTools, resourceTools, br
   sidechatTools?: Extension;
   /** Task workers and their agents only; the tools check the caller's own Rex binding. */
   rexTools?: Extension | undefined;
+  profile?: Profile;
+  /** Coding task tools. The assistant profile offers them to main and side chats; `full` never does. */
+  humanlayerTools?: Extension | undefined;
 }): Toolsets {
   const sidechats = sidechatTools === undefined ? [] : [sidechatTools];
   const rex = rexTools === undefined ? [] : [rexTools];
+  const coding = profile === "assistant" && humanlayerTools !== undefined ? [humanlayerTools] : [];
   return {
-    main: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools],
-    sidechat: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools],
+    main: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools, ...coding],
+    sidechat: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools, ...coding],
     triage: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, browserTools, jobTools],
     worker: [guidance, tools.host, tools.worker, sourceTools.worker, resourceTools.worker, browserTools, goalTools, ...rex],
     agent: [guidance, tools.host, tools.agent, sourceTools.worker, resourceTools.worker, browserTools, ...rex],
