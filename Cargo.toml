@@ -39,6 +39,7 @@ dirs = "7"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
 hex = "0.4"
+html2text = "0.17"
 httparse = "1"
 libc = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }

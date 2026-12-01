@@ -2,9 +2,12 @@
 //! adapters start at seven days; settled windows overlap by two minutes. This
 //! discovers immutable messages, not historical label changes or a full archive.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     protocol::SourceRef,
@@ -63,6 +66,7 @@ struct Message {
     gmail_thread_id: Option<String>,
     subject: Option<String>,
     body_text: Option<String>,
+    body_html: Option<String>,
     #[serde(default)]
     body_truncated: bool,
     from: Option<Sender>,
@@ -72,6 +76,133 @@ struct Message {
 struct Sender {
     email: String,
     name: Option<String>,
+}
+
+/// Switchboard shares this read budget between a message's plain and HTML
+/// alternatives. HTML mail often spends many kilobytes on its head and styles
+/// before the body, so a smaller budget can hold only placeholder plain text.
+const READ_BODY_CHARS: &str = "20000";
+/// At the larger body budget, a full page of four-byte characters and escaped
+/// JSON stays well inside the helper's output limit.
+const PAGE_MESSAGES: &str = "10";
+/// Each admitted alternative is an excerpt of at most this many characters.
+const EXCERPT_CHARS: usize = 4_000;
+const EXCERPT_MARKER: &str = "\n[Excerpt; read the source for the full message.]";
+/// About three words of new text; a run of unspaced script counts per character.
+const NOVEL_CHARACTERS: usize = 16;
+
+/// The admitted text of one message's alternatives. A sender can fill the
+/// plain part with placeholder copy and put the notice only in HTML, and an
+/// HTML-only message can carry just a snippet as plain text. Each part is kept
+/// when it adds words the other lacks; otherwise the plain part stays, so
+/// ordinary multipart mail keeps the text it was admitted with before.
+struct Body {
+    text: String,
+    truncated: bool,
+}
+
+impl Body {
+    fn new(plain: &str, html: Option<&str>) -> Self {
+        let html = html.and_then(render_html).unwrap_or_default();
+        let (plain_words, html_words) = (words(plain), words(&html));
+        if !adds(&html_words, &plain_words) {
+            Self::excerpt(plain)
+        } else if !adds(&plain_words, &html_words) {
+            Self::excerpt(&html)
+        } else {
+            let (plain, html) = (Self::excerpt(plain), Self::excerpt(&html));
+            let marker = if plain.truncated { EXCERPT_MARKER } else { "" };
+            Self {
+                text: format!("{}{marker}\n\n[HTML part]\n{}", plain.text, html.text),
+                truncated: html.truncated,
+            }
+        }
+    }
+
+    fn excerpt(text: &str) -> Self {
+        match text.char_indices().nth(EXCERPT_CHARS) {
+            Some((end, _)) => Self {
+                text: text[..end].to_owned(),
+                truncated: true,
+            },
+            None => Self {
+                text: text.to_owned(),
+                truncated: false,
+            },
+        }
+    }
+}
+
+/// Provider HTML is untrusted, and the renderer panics on some valid tables.
+/// A panic would end the poll and repeat on every retry of the same page, so
+/// such a message keeps its plain text instead.
+fn render_html(html: &str) -> Option<String> {
+    let text = std::panic::catch_unwind(|| {
+        html2text::config::plain_no_decorate()
+            .link_footnotes(false)
+            .raw_mode(true)
+            .string_from_read(html.as_bytes(), usize::from(u16::MAX))
+    })
+    .ok()?
+    .ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Whether `part` has content beyond `other`. Alternatives of one message
+/// differ by a little boilerplate, such as image alt text or a "view online"
+/// line. A number the other part lacks, such as a code, amount or date, or
+/// a few words of new text are content. Losing a fact costs more than
+/// admitting both parts, so the threshold is low.
+fn adds(part: &HashSet<String>, other: &HashSet<String>) -> bool {
+    let mut characters = 0;
+    for word in part.difference(other) {
+        if word.chars().any(|character| character.is_numeric()) {
+            return true;
+        }
+        characters += word.chars().count();
+    }
+    characters >= NOVEL_CHARACTERS
+}
+
+/// Lowercase words, without link targets, which rendered HTML omits, or
+/// character references such as `&#39;`, which Gmail snippets keep.
+fn words(text: &str) -> HashSet<String> {
+    text.split_whitespace()
+        .filter(|token| !token.contains("://") && !token.starts_with("www."))
+        .map(without_character_references)
+        .flat_map(|token| {
+            token
+                .split(|character: char| !character.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn without_character_references(token: &str) -> String {
+    let mut kept = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find('&') {
+        kept.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let name = after.find(';').filter(|&end| {
+            (1..=10).contains(&end)
+                && after[..end]
+                    .chars()
+                    .all(|character| character == '#' || character.is_ascii_alphanumeric())
+        });
+        match name {
+            Some(end) => rest = &after[end + 1..],
+            None => {
+                kept.push('&');
+                rest = after;
+            }
+        }
+    }
+    kept.push_str(rest);
+    kept
 }
 
 impl GoogleSource {
@@ -198,20 +329,31 @@ impl GoogleSource {
                 if let Some(date) = message.date.filter(|date| !date.is_empty()) {
                     text.push_str(&format!("Date: {date}\n"));
                 }
-                text.push_str(&body_text);
-                if message.body_truncated {
-                    text.push_str("\n[Excerpt; read the source for the full message.]");
+                let body = Body::new(&body_text, message.body_html.as_deref());
+                text.push_str(&body.text);
+                if message.body_truncated || body.truncated {
+                    text.push_str(EXCERPT_MARKER);
+                }
+                let title = message.subject.unwrap_or_else(|| "(no subject)".into());
+                // Gmail messages are immutable, but their admitted text depends
+                // on this normalization. Version that text so a normalization
+                // change is a new version, not conflicting content for the same
+                // one. Unchanged text still matches the original message-ID version.
+                let mut digest = Sha256::new();
+                for part in [&thread_id, &text] {
+                    digest.update((part.len() as u64).to_be_bytes());
+                    digest.update(part.as_bytes());
                 }
                 Some(SourceEvent {
                     id: message.gmail_message_id.clone(),
-                    version: message.gmail_message_id,
-                    legacy_version: None,
+                    version: hex::encode(digest.finalize()),
+                    legacy_version: Some(message.gmail_message_id),
                     source: SourceRef {
                         provider: key.provider.clone(),
                         account: key.account.clone(),
                         thread_id,
                     },
-                    title: message.subject.unwrap_or_else(|| "(no subject)".into()),
+                    title,
                     text,
                     occurred_at,
                 })
@@ -287,9 +429,9 @@ impl Source for GoogleSource {
             format!("after:{} before:{} -in:drafts", window.since, window.until),
             "--hydrate".into(),
             "--max".into(),
-            "25".into(),
+            PAGE_MESSAGES.into(),
             "--body-limit".into(),
-            "4000".into(),
+            READ_BODY_CHARS.into(),
         ];
         if let Some(cursor) = &window.cursor {
             args.extend(["--cursor".into(), cursor.clone()]);
@@ -498,6 +640,148 @@ mod tests {
             COMPLETE.replace("Please check R2", "Date: Thu, 01 Jan 1970 00:00:01 +0000");
         let batch = source.normalize(output(&body_date), source.window(None, 800_000).unwrap());
         assert_eq!(batch.events[0].occurred_at, None);
+    }
+
+    fn mail(body_text: &str, body_html: Option<&str>, body_truncated: bool) -> String {
+        serde_json::json!({
+            "status": "executed",
+            "fields": {
+                "status": "ok",
+                "messages": [{
+                    "gmail_message_id": "m1",
+                    "gmail_thread_id": "t1",
+                    "coverage": if body_truncated { "truncated" } else { "complete" },
+                    "subject": "Service notice",
+                    "body_text": body_text,
+                    "body_html": body_html,
+                    "body_truncated": body_truncated,
+                }],
+                "has_more": false,
+                "failures": [],
+            },
+            "coverage": { "status": "complete", "next_cursor": null },
+        })
+        .to_string()
+    }
+
+    fn admitted(body_text: &str, body_html: Option<&str>) -> crate::sources::SourceEvent {
+        let source = GoogleSource::new("google.alpha".into()).unwrap();
+        let batch = source.normalize(
+            output(&mail(body_text, body_html, false)),
+            source.window(None, 800_000).unwrap(),
+        );
+        assert_eq!(batch.coverage, SourceCoverage::Complete);
+        batch.events.into_iter().next().unwrap()
+    }
+
+    const PLACEHOLDER: &str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.";
+    const NOTICE_HTML: &str = r#"<html><head><style>.c{color:#123}</style><script>var x=1;</script></head><body><div style="display:none">Preview</div><table><tr><td><img alt="Example Mobile"></td></tr><tr><td><p>Hi Alex,</p><p>We couldn&rsquo;t charge your card ending in 0000 for your $12 plan. Please <a href="https://example.test/retry">retry the payment</a> by 5&nbsp;January.</p></td></tr></table></body></html>"#;
+
+    #[test]
+    fn html_notice_survives_a_placeholder_plain_alternative() {
+        let event = admitted(PLACEHOLDER, Some(NOTICE_HTML));
+        let (plain, html) = event.text.split_once("\n\n[HTML part]\n").unwrap();
+        assert_eq!(plain, PLACEHOLDER);
+        assert!(html.contains("We couldn’t charge your card ending in 0000 for your $12 plan."));
+        assert!(html.contains("retry the payment] by 5\u{a0}January."));
+        for markup in ["<", "color:#123", "var x", "https://example.test"] {
+            assert!(!html.contains(markup), "{markup} leaked into {html:?}");
+        }
+        // A changed normalization is a new version that still deduplicates
+        // unchanged text against the message-ID version admitted before.
+        assert_eq!(event.legacy_version.as_deref(), Some("m1"));
+        assert_ne!(event.version, "m1");
+    }
+
+    #[test]
+    fn ordinary_alternatives_keep_their_plain_text_and_html_only_mail_uses_its_html() {
+        let plain = "Hi Alex,\n\nWe couldn't charge your card ending in 0000 for your $12 plan. Please retry the payment by 5 January.\n\nRetry: https://example.test/retry";
+        let event = admitted(plain, Some(NOTICE_HTML));
+        assert_eq!(event.text, plain);
+        assert_eq!(admitted(plain, None).text, plain);
+        assert_eq!(admitted(plain, Some("<p></p>")).text, plain);
+
+        // Native HTML-only reads can put Gmail's snippet in body_text.
+        let snippet = "Hi Alex, We couldn&#39;t charge your card ending in 0000";
+        let event = admitted(snippet, Some(NOTICE_HTML));
+        assert!(event.text.contains("retry the payment] by 5\u{a0}January."));
+        assert!(!event.text.contains("&#39;") && !event.text.contains("[HTML part]"));
+        assert!(admitted("", Some(NOTICE_HTML)).text.contains("$12 plan"));
+    }
+
+    #[test]
+    fn small_html_only_facts_and_unspaced_script_are_kept() {
+        let plain = "Hi Alex, use the code below to sign in to Example Mobile.";
+        let html =
+            "<p>Hi Alex, use the code below to sign in to Example Mobile.</p><p><b>482913</b></p>";
+        assert!(admitted(plain, Some(html)).text.contains("482913"));
+
+        let html = "<p>お支払いを完了できませんでした。カードを確認してください。</p>";
+        assert!(
+            admitted(PLACEHOLDER, Some(html))
+                .text
+                .contains("カードを確認してください")
+        );
+
+        // Image alt text alone is boilerplate, not a reason to admit both parts.
+        let plain = "Hi Alex, your Example plan renews next week.";
+        let html = "<img alt=\"Logo\"><p>Hi Alex, your Example plan renews next week.</p>";
+        assert_eq!(admitted(plain, Some(html)).text, plain);
+    }
+
+    #[test]
+    fn html_the_renderer_cannot_handle_keeps_the_plain_text_and_the_poll() {
+        // html2text 0.17 panics on this valid table; the poll must survive it.
+        let table =
+            "<table><tr><td colspan=2>Payment due</td><td rowspan=2>Retry</td></tr></table>";
+        let event = admitted("Payment due today for your Example plan.", Some(table));
+        assert_eq!(event.text, "Payment due today for your Example plan.");
+    }
+
+    #[test]
+    fn identical_normalized_mail_keeps_one_version_and_long_parts_are_excerpts() {
+        let first = admitted(PLACEHOLDER, Some(NOTICE_HTML));
+        let again = admitted(PLACEHOLDER, Some(NOTICE_HTML));
+        assert_eq!(first.version, again.version);
+        assert_ne!(first.version, admitted(PLACEHOLDER, None).version);
+
+        let long = format!(
+            "<p>{}</p>",
+            (0..1_000)
+                .map(|index| format!("w{index} "))
+                .collect::<String>()
+        );
+        let event = admitted(PLACEHOLDER, Some(&long));
+        let (_, html) = event.text.split_once("[HTML part]\n").unwrap();
+        assert!(html.starts_with("w0 w1 w2"));
+        assert!(
+            event
+                .text
+                .ends_with("\n[Excerpt; read the source for the full message.]")
+        );
+        assert_eq!(
+            html.trim_end_matches("\n[Excerpt; read the source for the full message.]")
+                .chars()
+                .count(),
+            4_000
+        );
+
+        let source = GoogleSource::new("google.alpha".into()).unwrap();
+        let long_plain = format!("{PLACEHOLDER} {}", "lorem ".repeat(1_000));
+        let event = admitted(&long_plain, Some(NOTICE_HTML));
+        let (plain, html) = event.text.split_once("\n\n[HTML part]\n").unwrap();
+        assert!(plain.ends_with("\n[Excerpt; read the source for the full message.]"));
+        assert!(!html.contains("[Excerpt"));
+
+        let batch = source.normalize(
+            output(&mail(PLACEHOLDER, Some(NOTICE_HTML), true)),
+            source.window(None, 800_000).unwrap(),
+        );
+        assert!(
+            batch.events[0]
+                .text
+                .ends_with("[Excerpt; read the source for the full message.]")
+        );
     }
 
     #[test]
