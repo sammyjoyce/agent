@@ -164,10 +164,12 @@ test("with no sign-in the bridge posts one notice in Main with the URL and code,
   assert.equal(mock.called("/rpc/api/v1/auth/user/organizations/list").length, 1);
   assert.equal(mock.called(REFRESH).length, 0, "A token already scoped to the active organization is kept");
 
-  // Signed in, the bridge reads HumanLayer with the saved token.
+  // Signed in, the bridge reads HumanLayer with the saved token: on the call, or from the shapes it now follows.
   const report = await bridge.status(undefined);
   assert.deepEqual(report, { status: "found", tasks: [] });
-  assert.equal(mock.called("/rpc/api/v1/sync/v2/tasks")[0]?.authorization, `Bearer ${String(saved.access_token)}`);
+  const reads = mock.requests.filter((request) => request.path === "/rpc/api/v1/sync/v2/tasks" || request.path.startsWith("/v2/tasks?"));
+  assert.ok(reads.length > 0);
+  assert.ok(reads.every((request) => request.authorization === `Bearer ${String(saved.access_token)}`));
   const root = await session.root(BACKGROUND_CONTEXT);
   assert.equal(root.id, ROOT_CONVERSATION_ID);
 });

@@ -3,9 +3,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { HumanLayerHandoff } from "../src/generated/HumanLayerHandoff.js";
 
 /**
- * An in-process stand-in for WorkOS's device sign-in and HumanLayer's
- * `/rpc/api/v1`, speaking the wire format both use: JSON bodies, form bodies
- * for WorkOS, oRPC's refusal shape, and bigint columns as strings. All data is
+ * An in-process stand-in for WorkOS's device sign-in, HumanLayer's
+ * `/rpc/api/v1` and its Electric sync proxy, speaking the wire format each
+ * uses: JSON bodies, form bodies for WorkOS, oRPC's refusal shape, bigint
+ * columns as strings, and Electric's text-encoded rows with an
+ * `electric-schema` header, handles, offsets and long-polls. All data is
  * invented.
  */
 
@@ -34,8 +36,24 @@ export const PROJECTS = [
   project("01a00000-0000-7000-8000-00000000000d", "retired", [repository("example", "retired", true)], true),
 ];
 
-export type MockRequest = { path: string; authorization: string | undefined; body: Record<string, unknown> };
-type Reply = { status: number; body: unknown };
+/** `at` is when the mock received it. */
+export type MockRequest = { path: string; authorization: string | undefined; body: Record<string, unknown>; at: number };
+type Reply = { status: number; body: unknown; headers?: Record<string, string> };
+type Row = Record<string, unknown>;
+/** The tables the bridge follows, by their Electric path. */
+export type MockTable = "tasks" | "sessions" | "approvals" | "artifacts" | "task_user_settings";
+const SHAPE_PATHS: Record<string, MockTable | "hosts"> = { "/v2/tasks": "tasks", "/v2/sessions": "sessions", "/v2/approvals": "approvals",
+  "/v2/artifacts/metadata": "artifacts", "/v2/task-user-settings": "task_user_settings", "/v3/hosts": "hosts" };
+/** Each column's Postgres type, as Electric's `electric-schema` header names it; the mock's tables share column names. */
+const COLUMN_TYPES: Record<string, string> = Object.fromEntries([
+  ...["created_at", "updated_at", "last_seen", "last_updated_at", "responded_at", "file_size_bytes"].map((column) => [column, "int8"]),
+  ...["archived", "is_draft", "slack_notifications_muted", "is_deleted"].map((column) => [column, "bool"]),
+  ...["tool_input", "frontmatter", "capabilities"].map((column) => [column, "jsonb"]),
+]);
+type LogEntry = { operation: "insert" | "update" | "delete"; key: string; value: Row };
+type Shape = { handle: string; log: LogEntry[] };
+/** Statuses `sessions.v2.continue` queues behind instead of resuming. */
+const ACTIVE_SESSION = new Set(["launching", "running", "needs_approval", "waiting_for_usage_limit", "resuming"]);
 type Route = (request: MockRequest) => Reply | undefined;
 
 export function accessToken(expiresAt: number): string {
@@ -52,8 +70,33 @@ export class HumanLayerMock {
   /** Access tokens HumanLayer still accepts, and the identity each refresh token belongs to. */
   readonly accessTokens = new Set<string>();
   readonly refreshTokens = new Map<string, { organization_id: string }>();
-  readonly tasks = new Map<string, Record<string, unknown>>();
-  readonly sessions = new Map<string, Record<string, unknown>>();
+  readonly tasks = new Map<string, Row>();
+  readonly sessions = new Map<string, Row>();
+  readonly approvals = new Map<string, Row>();
+  readonly artifacts = new Map<string, Row>();
+  readonly task_user_settings = new Map<string, Row>();
+  /** Artifact text by `<task id>/<file name>`; a name in `objectStorage` answers with a download link instead. */
+  readonly artifactContent = new Map<string, string>();
+  readonly objectStorage = new Set<string>();
+  /**
+   * `queued_messages`: words waiting for a session's turn to end, or, flagged
+   * `deliver_on_interrupt`, for its interrupt to land. `daemonReports` drains
+   * them as `daemon.sessions.update` does.
+   */
+  readonly queuedMessages: { session_id: string; content: string; deliver_on_interrupt: boolean; status: "pending" | "delivered" }[] = [];
+  /** Seconds a device sign-in code stays valid. */
+  deviceCodeSeconds = 300;
+  /** `listPullRequestBranches` replies by task ID; a task without one has no branches. */
+  readonly pullRequests = new Map<string, unknown>();
+  /** Electric answers every shape request with 503 while set. */
+  electricDown = false;
+  /** The `sync.v2.*` procedures answer 503 while set. */
+  syncDown = false;
+  /** How long a live shape request waits for a change before it answers up-to-date. */
+  liveWaitMs = 50;
+  private readonly shapes = new Map<string, Shape>();
+  private readonly waiting = new Set<() => void>();
+  private closed = false;
   projects: unknown[] = PROJECTS;
   /** `seen_ago_ms` becomes `last_seen` when the hosts are read, as a live heartbeat would. */
   hosts: { host_id: string; user_id: string; host_name: string | null; status: string; seen_ago_ms: number }[] = [
@@ -106,8 +149,66 @@ export class HumanLayerMock {
   called(path: string): MockRequest[] { return this.requests.filter((request) => request.path === path); }
 
   close(): Promise<void> {
+    this.closed = true;
+    for (const wake of this.waiting) wake();
     this.server.closeAllConnections();
     return new Promise((resolve) => this.server.close(() => resolve()));
+  }
+
+  /** Inserts or replaces a whole row, and logs it for Electric as an insert or an update. */
+  put(table: MockTable, row: Row): void {
+    const rows = this[table], key = String(row.id), known = rows.has(key);
+    rows.set(key, row);
+    this.log(table, { operation: known ? "update" : "insert", key, value: row });
+  }
+
+  /** Changes some columns of a row, logged as Electric does: the primary key and the changed columns only. */
+  patch(table: MockTable, id: string, changes: Row): void {
+    const row = this[table].get(id);
+    if (row === undefined) throw new Error(`The mock has no ${table} row ${id}`);
+    this[table].set(id, { ...row, ...changes });
+    this.log(table, { operation: "update", key: id, value: { id, ...changes } });
+  }
+
+  remove(table: MockTable, id: string): void {
+    if (!this[table].delete(id)) return;
+    this.log(table, { operation: "delete", key: id, value: { id } });
+  }
+
+  /**
+   * The session's daemon reporting a status, as `daemon.sessions.update`
+   * does: `interrupted` delivers the messages flagged to deliver on an
+   * interrupt, `ready_for_input` the first one waiting, and either resumes
+   * the session with them as its prompt. Otherwise the status stands.
+   */
+  daemonReports(sessionId: string, status: string): void {
+    const mode = status === "interrupted" ? "interrupt" : status === "ready_for_input" ? "completion" : undefined;
+    const pending = mode === undefined ? [] : this.queuedMessages.filter((message) => message.session_id === sessionId && message.status === "pending"
+      && (mode === "completion" || message.deliver_on_interrupt)).slice(0, mode === "completion" ? 1 : undefined);
+    for (const message of pending) message.status = "delivered";
+    this.patch("sessions", sessionId, pending.length === 0 ? { status } : { status: "resuming", prompt: pending.map((message) => message.content).join("\n\n") });
+  }
+
+  /** Changes a shape's handle, as Electric does when it rotates one; a reader with the old handle gets a 409. */
+  rotate(table: MockTable): void { this.shape(table).handle = `handle-${randomUUID()}`; }
+
+  /** Removes a row without telling Electric's log, as a row that went away while a shape was rotated. */
+  forget(table: MockTable, id: string): void { this[table].delete(id); }
+
+  private shape(name: MockTable | "hosts"): Shape {
+    let shape = this.shapes.get(name);
+    if (shape === undefined) this.shapes.set(name, shape = { handle: `handle-${randomUUID()}`, log: [] });
+    return shape;
+  }
+
+  private log(table: MockTable, entry: LogEntry): void {
+    this.shape(table).log.push(entry);
+    for (const wake of this.waiting) wake();
+  }
+
+  private hostRows(): Row[] {
+    return this.hosts.map(({ seen_ago_ms, ...host }) => ({ ...host, last_seen: String(Date.now() - seen_ago_ms), organization_id: ORGANIZATION_ID,
+      daemon_version: "0.0.0", capabilities: [], distribution: "cli" }));
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -115,18 +216,55 @@ export class HumanLayerMock {
     for await (const chunk of request) text += String(chunk);
     const form = request.headers["content-type"] === "application/x-www-form-urlencoded";
     const body = text.length === 0 ? {} : form ? Object.fromEntries(new URLSearchParams(text)) : JSON.parse(text) as Record<string, unknown>;
-    const recorded: MockRequest = { path: request.url ?? "", authorization: request.headers.authorization, body };
+    const url = new URL(request.url ?? "/", this.origin);
+    const recorded: MockRequest = { path: request.method === "GET" ? url.pathname + url.search : url.pathname, authorization: request.headers.authorization, body,
+      at: Date.now() };
     this.requests.push(recorded);
-    const reply = this.queued.get(recorded.path)?.shift() ?? this.route(recorded);
-    response.writeHead(reply.status, { "content-type": "application/json" });
+    const shape = request.method === "GET" ? SHAPE_PATHS[url.pathname] : undefined;
+    const reply = this.queued.get(url.pathname)?.shift() ?? (shape === undefined ? this.route(recorded) : await this.serveShape(shape, url, recorded.authorization));
+    response.writeHead(reply.status, { "content-type": "application/json", ...reply.headers });
     response.end(reply.body === undefined ? "" : JSON.stringify(reply.body));
+  }
+
+  /** Requests to one shape, by its Electric path. */
+  shapeRequests(path: string): MockRequest[] { return this.requests.filter((request) => request.path.startsWith(path + "?")); }
+
+  /**
+   * Electric's shape protocol as HumanLayer's proxy serves it: `offset=-1` is
+   * a snapshot; the offset it returns reads the log after it; `live=true`
+   * waits for a change; a stale handle is a 409 that names the new one.
+   */
+  private async serveShape(name: MockTable | "hosts", url: URL, authorization: string | undefined): Promise<Reply> {
+    if (this.electricDown) return { status: 503, body: { error: "Unable to connect to Electric" } };
+    const token = authorization?.replace(/^Bearer /, "");
+    if (token === undefined || !this.accessTokens.has(token)) return { status: 401, body: { error: "Unauthorized" } };
+    const shape = this.shape(name), handle = url.searchParams.get("handle"), offset = url.searchParams.get("offset") ?? "-1";
+    if (handle !== null && handle !== shape.handle) return { status: 409, headers: { "electric-handle": shape.handle }, body: [{ headers: { control: "must-refetch" } }] };
+    if (offset === "-1") {
+      const rows = name === "hosts" ? this.hostRows() : [...this[name].values()];
+      return { status: 200, headers: { "electric-handle": shape.handle, "electric-offset": `snap_${shape.log.length}`, "electric-schema": JSON.stringify(SCHEMA) },
+        body: [...rows.map((row) => ({ key: `"public"."${name}"/"${String(row.id ?? row.host_id)}"`, value: encoded(row), headers: { operation: "insert" } })),
+          { headers: { control: "snapshot-end" } }] };
+    }
+    const from = Number(offset.replace(/^(snap|log)_/, ""));
+    if (url.searchParams.get("live") === "true" && shape.log.length <= from && !this.closed) {
+      await new Promise<void>((resolve) => {
+        const wake = () => { this.waiting.delete(wake); clearTimeout(timer); resolve(); };
+        const timer = setTimeout(wake, this.liveWaitMs);
+        this.waiting.add(wake);
+      });
+    }
+    const entries = shape.log.slice(from);
+    return { status: 200, headers: { "electric-handle": shape.handle, "electric-offset": `log_${shape.log.length}`, "electric-cursor": String(shape.log.length) },
+      body: [...entries.map((entry) => ({ key: `"public"."${name}"/"${entry.key}"`, value: encoded(entry.value), headers: { operation: entry.operation } })),
+        { headers: { control: "up-to-date" } }] };
   }
 
   private route(request: MockRequest): Reply {
     const unauthenticated: Record<string, Route> = {
       "/user_management/authorize/device": () => ({ status: 200, body: { device_code: "device-" + randomUUID(), user_code: USER_CODE,
         verification_uri: "https://auth.example.invalid/activate", verification_uri_complete: `https://auth.example.invalid/activate?user_code=${USER_CODE}`,
-        interval: 0, expires_in: 300 } }),
+        interval: 0, expires_in: this.deviceCodeSeconds } }),
       "/user_management/authenticate": () => {
         if (this.pendingPolls > 0) { this.pendingPolls -= 1; return { status: 400, body: { error: "authorization_pending" } }; }
         const tokens = this.issue();
@@ -148,27 +286,69 @@ export class HumanLayerMock {
       "/rpc/api/v1/auth/user/organizations/list": () => ({ status: 200, body: { organizations: this.organizations.map((organization) => ({
         ...organization, role: "admin", signInUrl: "https://auth.example.invalid/sign-in", domains: [] })), activeOrganizationId: this.activeOrganizationId } }),
       "/rpc/api/v1/projects/v2/list": () => ({ status: 200, body: { projects: this.projects } }),
-      "/rpc/api/v1/sync/v2/onlineHosts": () => ({ status: 200, body: { rows: this.hosts.map(({ seen_ago_ms, ...host }) => ({ ...host,
-        last_seen: String(Date.now() - seen_ago_ms), organization_id: ORGANIZATION_ID, daemon_version: "0.0.0", capabilities: [], distribution: "cli" })) } }),
+      "/rpc/api/v1/sync/v2/onlineHosts": () => this.syncDown ? refusal(503, "SERVICE_UNAVAILABLE", "Unavailable") : { status: 200, body: { rows: this.hostRows() } },
       "/rpc/api/v1/projects/v2/repositorySources/get": ({ body }) => this.sources(body, false),
       "/rpc/api/v1/projects/v2/repositorySources/upsert": ({ body }) => this.sources(body, true),
       "/rpc/api/v1/tasks/v2/create": ({ body }) => this.createTask(body),
       "/rpc/api/v1/tasks/update": ({ body }) => {
         const task = this.tasks.get(String(body.taskId));
         if (task === undefined) return refusal(404, "NOT_FOUND", "Task not found");
-        if (typeof body.slackNotificationsMuted === "boolean") task.slack_notifications_muted = body.slackNotificationsMuted;
+        if (typeof body.slackNotificationsMuted === "boolean") this.patch("tasks", String(body.taskId), { slack_notifications_muted: body.slackNotificationsMuted });
         return { status: 200, body: { transactionId: "tx-" + randomUUID(), success: true } };
       },
-      "/rpc/api/v1/sync/v2/tasks": ({ body }) => this.sync(this.tasks, body.where),
-      "/rpc/api/v1/sync/v2/sessions": ({ body }) => this.sync(this.sessions, body.where),
+      "/rpc/api/v1/sync/v2/tasks": ({ body }) => this.sync(this.tasks, body),
+      "/rpc/api/v1/sync/v2/sessions": ({ body }) => this.sync(this.sessions, body),
+      "/rpc/api/v1/sync/v2/approvals": ({ body }) => this.sync(this.approvals, body),
+      "/rpc/api/v1/sync/v2/artifactsMetadata": ({ body }) => this.sync(this.artifacts, body),
+      "/rpc/api/v1/sync/v2/taskUserSettings": ({ body }) => this.sync(this.task_user_settings, body),
+      "/rpc/api/v1/sessions/v2/continue": ({ body }) => {
+        const sessionId = String(body.sessionId), session = this.sessions.get(sessionId);
+        if (session === undefined) return { status: 200, body: { kind: "rejected", reason: "not_found" } };
+        const transactionId = "tx-" + randomUUID(), active = ACTIVE_SESSION.has(String(session.status)), content = String(body.text);
+        if (body.intent !== "interrupt_and_send" && active) {
+          this.queuedMessages.push({ session_id: sessionId, content, deliver_on_interrupt: false, status: "pending" });
+          return { status: 200, body: { kind: "queued", transactionId } };
+        }
+        if (active) this.queuedMessages.push({ session_id: sessionId, content, deliver_on_interrupt: true, status: "pending" });
+        this.patch("sessions", sessionId, active ? { status: "interrupt_requested" } : { status: "resuming", prompt: content });
+        return { status: 200, body: { kind: "continued", transactionId } };
+      },
+      // sessions/interrupt.ts: only an active session, and a `message` is queued to deliver once the interrupt lands.
+      "/rpc/api/v1/sessions/interrupt": ({ body }) => {
+        const sessionId = String(body.sessionId), session = this.sessions.get(sessionId);
+        if (session === undefined) return refusal(404, "NOT_FOUND", "Session not found");
+        if (!ACTIVE_SESSION.has(String(session.status))) return refusal(400, "BAD_REQUEST", "Bad Request");
+        if (typeof body.message === "string") this.queuedMessages.push({ session_id: sessionId, content: body.message, deliver_on_interrupt: true, status: "pending" });
+        this.patch("sessions", sessionId, { status: "interrupt_requested" });
+        return { status: 200, body: { transactionId: "tx-" + randomUUID(), success: true } };
+      },
+      "/rpc/api/v1/artifacts/get": ({ body }) => {
+        const key = `${String(body.taskId)}/${String(body.fileName)}`, content = this.artifactContent.get(key);
+        if (content === undefined) return refusal(404, "NOT_FOUND", "Artifact not found");
+        return { status: 200, body: this.objectStorage.has(key) ? { storageType: "s3", contentHash: "hash", downloadUrl: "https://s3.example.invalid/object" }
+          : { storageType: "postgres", content, contentHash: "hash" } };
+      },
+      "/rpc/api/v1/artifacts/upsert": ({ body }) => {
+        const taskId = String(body.taskId), fileName = String(body.fileName), key = `${taskId}/${fileName}`;
+        const existing = [...this.artifacts.values()].find((row) => row.task_id === taskId && row.file_name === fileName);
+        const id = String(existing?.id ?? body.id ?? randomUUID());
+        this.artifactContent.set(key, String(body.content));
+        this.put("artifacts", { id, task_id: taskId, file_name: fileName, content_hash: "hash", frontmatter: {}, is_deleted: false,
+          last_updated_at: String(Date.now()), organization_id: ORGANIZATION_ID });
+        return { status: 200, body: { artifactId: id, transactionId: "tx-" + randomUUID(), created: existing === undefined } };
+      },
+      "/rpc/api/v1/integrations/github/pullRequests/listPullRequestBranches": ({ body }) =>
+        ({ status: 200, body: this.pullRequests.get(String(body.taskId)) ?? { branches: [] } }),
     };
     return authenticated[request.path]?.(request) ?? refusal(404, "NOT_FOUND", "Not found");
   }
 
   /** Postgres casts an ID filter to uuid, so a malformed one is a 500, as on the real server. */
-  private sync(rows: Map<string, Record<string, unknown>>, where: unknown): Reply {
-    if (!uuidFilters(where)) return refusal(500, "INTERNAL_SERVER_ERROR", "Internal server error");
-    return { status: 200, body: { rows: [...rows.values()].filter((row) => matches(row, where)) } };
+  private sync(rows: Map<string, Row>, body: Record<string, unknown>): Reply {
+    if (this.syncDown) return refusal(503, "SERVICE_UNAVAILABLE", "Unavailable");
+    if (!uuidFilters(body.where)) return refusal(500, "INTERNAL_SERVER_ERROR", "Internal server error");
+    const offset = typeof body.offset === "number" ? body.offset : 0, limit = typeof body.limit === "number" ? body.limit : 1000;
+    return { status: 200, body: { rows: [...rows.values()].filter((row) => matches(row, body.where)).slice(offset, offset + limit) } };
   }
 
   /** `projects.v2.repositorySources.get` and `.upsert`: every repository of the project, `unknown` where the host saved none. */
@@ -204,14 +384,22 @@ export class HumanLayerMock {
         data: { projectId: body.projectId, workspaceId: body.workspaceId, hostId: first.hostId, missingRepositoryIdentities: missing } } };
     }
     const now = String(Date.now());
-    this.tasks.set(taskId, { id: taskId, name: body.name, slug: body.slug, project_id: body.projectId, workspace_id: body.workspaceId,
+    this.put("tasks", { id: taskId, name: body.name, slug: body.slug, project_id: body.projectId, workspace_id: body.workspaceId,
       workflow_type: body.workflowType, archived: false, is_draft: false, resource_owner_user_id: USER_ID, slack_notifications_muted: false,
       organization_id: ORGANIZATION_ID, created_at: now, updated_at: now });
-    this.sessions.set(String(first.id), { id: first.id, task_id: taskId, host_id: first.hostId, status: "ready_for_launch", title: first.title,
-      permissions_mode: first.permissionsMode, error_message: null, coding_agent: first.codingAgent, updated_at: now });
+    this.put("sessions", { id: first.id, task_id: taskId, host_id: first.hostId, status: "ready_for_launch", title: first.title,
+      permissions_mode: first.permissionsMode, error_message: null, coding_agent: first.codingAgent, archived: false, created_at: now, updated_at: now });
     return { status: 200, body: { result: "created", transactionId: "tx-" + randomUUID(), taskId, workspaceId: String(body.workspaceId), sessionId: String(first.id) } };
   }
 }
+
+/** Electric sends every value as text: booleans as `true`/`false`, numbers in decimal, JSON as its text. */
+function encoded(row: Row): Row {
+  return Object.fromEntries(Object.entries(row).map(([column, value]) => [column, value === null ? null
+    : typeof value === "object" ? JSON.stringify(value) : String(value)]));
+}
+/** Every column not named in `COLUMN_TYPES` is text. */
+const SCHEMA = Object.fromEntries(Object.entries(COLUMN_TYPES).map(([column, type]) => [column, { type }]));
 
 type Where = { type: "comparison"; field: string[]; operator: string; value: unknown } | { type: "and"; conditions: Where[] };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

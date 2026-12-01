@@ -480,15 +480,15 @@ async function interrupt(id: number): Promise<void> {
 function observeTaskGraph(
   id: number,
   observer: Observation,
-  tasks: TaskStore,
-  sidechats: SidechatStore,
+  application: Pick<Application, "tasks" | "sidechats" | "humanlayer">,
   errorMessage: string,
 ): Promise<() => Promise<void>> {
   return watchTaskGraph(
-    tasks,
+    application.tasks,
     (graph) => observer.publish({ type: "task_graph", graph }),
     () => failure(id, "internal", errorMessage),
-    sidechats,
+    application.sidechats,
+    application.humanlayer,
   );
 }
 
@@ -1104,7 +1104,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "list_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.list() }); break;
       case "read_task_graph": {
         const application = await app();
-        emit(id, { type: "task_graph", graph: await readTaskGraph(application.tasks, application.sidechats) }); break;
+        emit(id, { type: "task_graph", graph: await readTaskGraph(application.tasks, application.sidechats, application.humanlayer) }); break;
       }
       case "watch_task_graph": {
         const observer = new Observation((event) => writeEvent(id, event));
@@ -1116,8 +1116,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
           stopGraph = await observeTaskGraph(
             id,
             observer,
-            application.tasks,
-            application.sidechats,
+            application,
             "Active work updates could not be read; run `tasks graph` to inspect current work.",
           );
           if (!observer.open()) break;
@@ -1266,8 +1265,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
             stopTaskGraph = await observeTaskGraph(
               id,
               observer,
-              application.tasks,
-              application.sidechats,
+              application,
               "Active work updates could not be read; inspect current work.",
             );
           }

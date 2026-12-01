@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { AssistantEntry, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { buildActiveWork } from "../src/active-work.js";
+import { buildActiveWork, type ExternalWork } from "../src/active-work.js";
 import type { ActiveWorkItem } from "../src/generated/ActiveWorkItem.js";
 import type { TaskAgentRecord } from "../src/generated/TaskAgentRecord.js";
 import type { TaskGraphActor } from "../src/generated/TaskGraphActor.js";
@@ -17,7 +17,7 @@ import type { TaskGraphSnapshot } from "../src/generated/TaskGraphSnapshot.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import { Notifications } from "../src/notifications.js";
 import { watchConversationWorking } from "../src/main_observation.js";
-import { readTaskGraph } from "../src/task-graph.js";
+import { readTaskGraph, watchTaskGraph } from "../src/task-graph.js";
 import { openBridgeHarness } from "./bridge-harness.js";
 import { heldCall, host, open, type App } from "./delegation.js";
 import { until } from "./fixtures/until.js";
@@ -318,5 +318,53 @@ test("observe_main emits conversation_state working:true before output and prese
   } finally {
     await bridge.close();
     await rm(gateDir, { recursive: true, force: true });
+  }
+});
+
+function humanlayerRow(taskId: string, title: string, status: ActiveWorkItem["status"], startedAt: number): ActiveWorkItem {
+  return { id: `humanlayer:${taskId}`, conversation_id: `humanlayer:${taskId}`, title, status, is_job: false, host: "desktop", started_at: startedAt,
+    source: { type: "humanlayer", task_id: taskId, deep_link: `https://humanlayer.example.invalid/tasks/${taskId}`, workflow: "freeform" } };
+}
+
+test("assistant and HumanLayer rows share one list, ordered running, needs-you, waiting, then by start, with Main first among running", () => {
+  const running = taskRecord("task-running", "11", "Index the docs", { state: { state: "open" } });
+  const owner = taskRecord("task-owner", "12", "Confirm the trip", { state: { state: "waiting", target: "owner", actor: "", next_check: null } });
+  const nodes = [turnNode(1, MAIN), turnNode(2, "11", streaming)];
+  const external = [humanlayerRow("hl-b", "Fix the README", "running", 500), humanlayerRow("hl-a", "Approve the build", "waiting_owner", 400),
+    humanlayerRow("hl-c", "Idle design", "waiting_external", 100)];
+  const work = buildActiveWork(nodes, [running, owner], actors, undefined, external);
+  assert.deepEqual(work.map((item) => [item.title, item.status, item.source?.type ?? "assistant"]), [
+    ["Main", "running", "assistant"],
+    ["Fix the README", "running", "humanlayer"],
+    ["Index the docs", "running", "assistant"],
+    ["Approve the build", "waiting_owner", "humanlayer"],
+    ["Confirm the trip", "waiting_owner", "assistant"],
+    ["Idle design", "waiting_external", "humanlayer"],
+  ]);
+  assert.equal(work.filter((item) => item.source === undefined).length, 3, "Beep Boop's own rows carry no source, as older clients expect");
+});
+
+test("a watched task graph sends a new snapshot when external work changes, and stops asking it once detached", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-external-work-"));
+  await chmod(directory, 0o700);
+  const app = await open(directory);
+  let rows: ActiveWorkItem[] = [];
+  const listeners = new Set<() => void>();
+  const external: ExternalWork = { activeWork: () => rows, watch(changed) { listeners.add(changed); return () => { listeners.delete(changed); }; } };
+  const graphs: TaskGraphSnapshot[] = [];
+  try {
+    const stop = await watchTaskGraph(app.tasks, (graph) => graphs.push(graph), (error) => { throw error; }, undefined, external);
+    assert.deepEqual(graphs.map((graph) => graph.work), [[]]);
+    assert.equal(listeners.size, 1);
+    rows = [humanlayerRow("hl-a", "Fix the README", "running", 500)];
+    for (const changed of listeners) changed();
+    await until(() => graphs.length === 2, "A change in external work must send a snapshot");
+    assert.deepEqual(graphs[1]?.work.map((item) => item.title), ["Fix the README"]);
+    assert.deepEqual((await readTaskGraph(app.tasks, undefined, external)).work.map((item) => item.id), ["humanlayer:hl-a"]);
+    await stop();
+    assert.equal(listeners.size, 0, "Detaching stops watching external work");
+  } finally {
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
   }
 });

@@ -11,11 +11,15 @@ public struct WorkResponseReference: Codable, Sendable, Equatable {
   public let isJob: Bool
   public let title: String
   public let detail: String?
+  /// The HumanLayer task a HumanLayer row stands for, which the coordinator steers by this ID.
+  /// Absent from drafts saved before HumanLayer rows existed.
+  public let humanLayerTaskID: String?
   public var conflictsWithLeadingTags: Bool = false
 
   public init(
     lane: ProfileID, coordinator: String, itemID: String, conversationID: String, taskID: TaskId?,
-    agentID: String?, sidechatSlug: String?, isJob: Bool, title: String, detail: String?
+    agentID: String?, sidechatSlug: String?, isJob: Bool, title: String, detail: String?,
+    humanLayerTaskID: String? = nil
   ) {
     self.lane = lane
     self.coordinator = coordinator
@@ -27,6 +31,7 @@ public struct WorkResponseReference: Codable, Sendable, Equatable {
     self.isJob = isJob
     self.title = title
     self.detail = detail
+    self.humanLayerTaskID = humanLayerTaskID
   }
 
   public func identifiesSameItem(as other: Self) -> Bool {

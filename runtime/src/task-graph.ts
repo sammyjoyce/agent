@@ -9,7 +9,7 @@ import type { TaskGraphNode } from "./generated/TaskGraphNode.js";
 import type { TaskGraphSidechat } from "./generated/TaskGraphSidechat.js";
 import type { TaskGraphSnapshot } from "./generated/TaskGraphSnapshot.js";
 import type { TaskGraphState } from "./generated/TaskGraphState.js";
-import { buildActiveWork } from "./active-work.js";
+import { buildActiveWork, type ExternalWork } from "./active-work.js";
 import { firstMeaningfulLine, piToolPresentation, toolPresentationSummary } from "./message-presentation.js";
 import type { SidechatStore } from "./sidechats.js";
 import { TaskError, type TaskStore } from "./tasks.js";
@@ -149,7 +149,7 @@ async function currentActors(
   return { actors, sidechatActors };
 }
 
-export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore): Promise<TaskGraphSnapshot> {
+export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore, external?: ExternalWork): Promise<TaskGraphSnapshot> {
   const live = await liveFrame(tasks);
   const listed = shallowestFirst(live, TASK_GRAPH_NODE_LIMIT);
   const [liveDocs, inspected, { actors, sidechatActors }, records] = await Promise.all([
@@ -183,7 +183,7 @@ export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore)
         return { conversation_id, actor, ...(sidechat === undefined ? {} : { sidechat }) };
       }),
     omitted: live.length - listed.length,
-    work: buildActiveWork(nodes, records, actors, sidechatActors),
+    work: buildActiveWork(nodes, records, actors, sidechatActors, external?.activeWork()),
   };
   if (Buffer.byteLength(JSON.stringify(snapshot)) > TASK_GRAPH_BYTE_LIMIT) {
     throw new TaskError("The task graph is too large to send; read one task with tasks read");
@@ -200,9 +200,10 @@ export async function watchTaskGraph(
   emit: (graph: TaskGraphSnapshot) => void,
   failed: (error: unknown) => void,
   sidechats?: SidechatStore,
+  external?: ExternalWork,
 ): Promise<() => Promise<void>> {
   return watchDerived({
-    read: () => readTaskGraph(tasks, sidechats),
+    read: () => readTaskGraph(tasks, sidechats, external),
     identity: shownToWatchers,
     subscribe: async (schedule) => {
       const graphObs = await tasks.session.observeTaskGraph({
@@ -227,7 +228,9 @@ export async function watchTaskGraph(
         },
         end() {},
       });
+      const unwatch = external?.watch(schedule);
       return () => {
+        unwatch?.();
         commits.detach();
         graphObs.detach();
       };

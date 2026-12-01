@@ -399,6 +399,13 @@ public struct MainChatView: View {
                     target: ScopedEntityID(profile: lane, item: conversationID),
                     request: UUID(), initial: nil)))
             },
+            summarize: { target in
+              Task {
+                guard await model.summarize(inChatTo: target), case .activeWork? = presentedSheet
+                else { return }
+                presentedSheet = nil
+              }
+            },
             respond: { target in
               Task {
                 guard await model.respond(inChatTo: target), case .activeWork? = presentedSheet

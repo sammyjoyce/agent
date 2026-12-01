@@ -424,6 +424,23 @@ final class ChatModel {
     pendingContext = .work(.init(reference: reference, laneEpoch: target.laneEpoch))
     return await saveDraft()
   }
+  /// The request "Summarize here" sends, quoted with its work item like any response.
+  static let summarizeRequest = "Summarize this HumanLayer task's latest artifact here."
+
+  /// Sends the work item's coordinator a request to summarize its latest artifact, through the
+  /// same quoted path as a typed response. Only from an empty composer, so no draft is replaced.
+  /// False when nothing was sent; a refused Send leaves the request in the composer.
+  @discardableResult
+  func summarize(inChatTo target: WorkResponseTarget) async -> Bool {
+    guard composerIsEmpty, workResponseTarget == nil, await respond(inChatTo: target) else {
+      return false
+    }
+    draft = Self.summarizeRequest
+    guard let sending = startSend() else { return false }
+    await sending.value
+    return true
+  }
+
   func reply(to row: RowModel) {
     guard !selectingWorkResponse, !producingWorkResponse, let entryID = row.row.entryID else {
       return

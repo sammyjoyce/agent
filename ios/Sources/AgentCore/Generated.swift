@@ -37,12 +37,13 @@ public struct ActiveWorkItem: Codable, Sendable, Equatable {
     public var `id`: String
     public var `isJob`: Bool
     public var `sidechatSlug`: String?
+    public var `source`: ActiveWorkSource?
     public var `startedAt`: Int?
     public var `status`: ActiveWorkStatus
     public var `taskId`: TaskId?
     public var `title`: String
     public var `tools`: [String]?
-    public init(`children`: [ActiveWorkChild]? = nil, `conversationId`: String, `detail`: String? = nil, `host`: String? = nil, `id`: String, `isJob`: Bool, `sidechatSlug`: String? = nil, `startedAt`: Int? = nil, `status`: ActiveWorkStatus, `taskId`: TaskId? = nil, `title`: String, `tools`: [String]? = nil) {
+    public init(`children`: [ActiveWorkChild]? = nil, `conversationId`: String, `detail`: String? = nil, `host`: String? = nil, `id`: String, `isJob`: Bool, `sidechatSlug`: String? = nil, `source`: ActiveWorkSource? = nil, `startedAt`: Int? = nil, `status`: ActiveWorkStatus, `taskId`: TaskId? = nil, `title`: String, `tools`: [String]? = nil) {
         self.`children` = `children`
         self.`conversationId` = `conversationId`
         self.`detail` = `detail`
@@ -50,6 +51,7 @@ public struct ActiveWorkItem: Codable, Sendable, Equatable {
         self.`id` = `id`
         self.`isJob` = `isJob`
         self.`sidechatSlug` = `sidechatSlug`
+        self.`source` = `source`
         self.`startedAt` = `startedAt`
         self.`status` = `status`
         self.`taskId` = `taskId`
@@ -64,11 +66,76 @@ public struct ActiveWorkItem: Codable, Sendable, Equatable {
         case `id` = "id"
         case `isJob` = "is_job"
         case `sidechatSlug` = "sidechat_slug"
+        case `source` = "source"
         case `startedAt` = "started_at"
         case `status` = "status"
         case `taskId` = "task_id"
         case `title` = "title"
         case `tools` = "tools"
+    }
+}
+
+public struct ActiveWorkSourceHumanlayer: Codable, Sendable, Equatable {
+    public var `deepLink`: String
+    public var `pendingApprovalId`: String?
+    public var `projectName`: String?
+    public var `queuedReason`: String?
+    public var `taskId`: String
+    public var `workflow`: String
+    public init(`deepLink`: String, `pendingApprovalId`: String? = nil, `projectName`: String? = nil, `queuedReason`: String? = nil, `taskId`: String, `workflow`: String) {
+        self.`deepLink` = `deepLink`
+        self.`pendingApprovalId` = `pendingApprovalId`
+        self.`projectName` = `projectName`
+        self.`queuedReason` = `queuedReason`
+        self.`taskId` = `taskId`
+        self.`workflow` = `workflow`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `deepLink` = "deep_link"
+        case `pendingApprovalId` = "pending_approval_id"
+        case `projectName` = "project_name"
+        case `queuedReason` = "queued_reason"
+        case `taskId` = "task_id"
+        case `workflow` = "workflow"
+    }
+}
+
+public struct ActiveWorkSourceSystemAlert: Codable, Sendable, Equatable {
+    public var `kind`: String
+    public init(`kind`: String) {
+        self.`kind` = `kind`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `kind` = "kind"
+    }
+}
+
+public enum ActiveWorkSource: Codable, Sendable, Equatable {
+    case `assistant`
+    case `humanlayer`(ActiveWorkSourceHumanlayer)
+    case `systemAlert`(ActiveWorkSourceSystemAlert)
+    enum CodingKeys: String, CodingKey { case type }
+    public init(from decoder: any Decoder) throws {
+        let tag = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .type)
+        switch tag {
+        case "assistant": self = .`assistant`
+        case "humanlayer": self = .`humanlayer`(try ActiveWorkSourceHumanlayer(from: decoder))
+        case "system_alert": self = .`systemAlert`(try ActiveWorkSourceSystemAlert(from: decoder))
+        default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unsupported protocol event: \(tag)"))
+        }
+    }
+    public func encode(to encoder: any Encoder) throws {
+        var tag = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .`assistant`:
+            try tag.encode("assistant", forKey: .type)
+        case .`humanlayer`(let value):
+            try tag.encode("humanlayer", forKey: .type)
+            try value.encode(to: encoder)
+        case .`systemAlert`(let value):
+            try tag.encode("system_alert", forKey: .type)
+            try value.encode(to: encoder)
+        }
     }
 }
 

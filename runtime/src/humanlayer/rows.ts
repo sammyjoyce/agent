@@ -92,7 +92,7 @@ export type RepositorySource = Static<typeof RepositorySource>;
 /** `projects.v2.repositorySources.get` and `.upsert`, keyed by repository identity. */
 export const RepositorySourcesReply = Type.Object({ projectId: Text, hostId: Text, sources: Type.Record(Type.String(), RepositorySource) });
 
-/** `sync.v2.onlineHosts`. The shape is organization-wide, and a host may have no name. */
+/** `sync.v2.onlineHosts` and `/v3/hosts`. The shape is organization-wide, and a host may have no name. */
 export const HostRow = Type.Object({ host_id: Text, host_name: Nullable(Type.String()), user_id: Text, status: Type.String(), last_seen: BigIntColumn });
 export type HostRow = Static<typeof HostRow>;
 export const HostRows = Type.Object({ rows: Type.Array(HostRow) });
@@ -109,7 +109,7 @@ export const CreateTaskReply = Type.Object({
 /** `tasks.update` */
 export const UpdateTaskReply = Type.Object({ transactionId: Type.String(), success: Type.Boolean() });
 
-/** `sync.v2.tasks` */
+/** `sync.v2.tasks` and `/v2/tasks` */
 export const TaskRow = Type.Object({
   id: Text,
   name: Type.String(),
@@ -120,12 +120,13 @@ export const TaskRow = Type.Object({
   is_draft: Type.Boolean(),
   resource_owner_user_id: Type.String(),
   slack_notifications_muted: Type.Boolean(),
+  created_at: BigIntColumn,
   updated_at: BigIntColumn,
 });
 export type TaskRow = Static<typeof TaskRow>;
 export const TaskRows = Type.Object({ rows: Type.Array(TaskRow) });
 
-/** `sync.v2.sessions` */
+/** `sync.v2.sessions` and `/v2/sessions` */
 export const SessionRow = Type.Object({
   id: Text,
   task_id: Nullable(Type.String()),
@@ -134,10 +135,78 @@ export const SessionRow = Type.Object({
   title: Nullable(Type.String()),
   permissions_mode: Type.String(),
   error_message: Nullable(Type.String()),
+  archived: Type.Boolean(),
+  created_at: BigIntColumn,
   updated_at: BigIntColumn,
 });
 export type SessionRow = Static<typeof SessionRow>;
 export const SessionRows = Type.Object({ rows: Type.Array(SessionRow) });
+
+/** `sync.v2.approvals` and `/v2/approvals`: a tool call waiting on a person, or how one was answered. */
+export const ApprovalRow = Type.Object({
+  id: Text,
+  session_id: Text,
+  task_id: Nullable(Type.String()),
+  status: Text,
+  tool_name: Type.String(),
+  /** The tool's own arguments; a shell tool carries `command`. */
+  tool_input: Type.Unknown(),
+  created_at: BigIntColumn,
+});
+export type ApprovalRow = Static<typeof ApprovalRow>;
+export const ApprovalRows = Type.Object({ rows: Type.Array(ApprovalRow) });
+
+/** `sync.v2.artifactsMetadata` and `/v2/artifacts/metadata`: every artifact column but its content. */
+export const ArtifactRow = Type.Object({
+  id: Text,
+  task_id: Text,
+  file_name: Type.String(),
+  content_hash: Type.String(),
+  /** The artifact's YAML frontmatter; RPI documents name their kind in `type`. */
+  frontmatter: Nullable(Type.Record(Type.String(), Type.Unknown())),
+  is_deleted: Type.Boolean(),
+  last_updated_at: BigIntColumn,
+});
+export type ArtifactRow = Static<typeof ArtifactRow>;
+export const ArtifactRows = Type.Object({ rows: Type.Array(ArtifactRow) });
+
+/** `sync.v2.taskUserSettings` and `/v2/task-user-settings`: one member's settings for one task. */
+export const TaskUserSettingsRow = Type.Object({ id: Text, task_id: Text, user_id: Text });
+export type TaskUserSettingsRow = Static<typeof TaskUserSettingsRow>;
+export const TaskUserSettingsRows = Type.Object({ rows: Type.Array(TaskUserSettingsRow) });
+
+/** `sessions.v2.continue` */
+export const ContinueReply = Type.Union([
+  Type.Object({ kind: Type.Union([Type.Literal("queued"), Type.Literal("continued")]), transactionId: Type.String() }),
+  Type.Object({ kind: Type.Literal("rejected"), reason: Type.String() }),
+]);
+
+/** `sessions.interrupt` */
+export const InterruptReply = Type.Object({ transactionId: Type.String(), success: Type.Boolean() });
+
+/** `artifacts.list` */
+export const ArtifactListReply = Type.Object({ artifacts: Type.Array(Type.Object({
+  fileName: Type.String(), contentHash: Type.String(), storageType: Type.String(), fileSizeBytes: Nullable(Type.Number()) })) });
+
+/** `artifacts.get`: inline text, or a download link for a file kept in object storage. */
+export const ArtifactReply = Type.Union([
+  Type.Object({ storageType: Type.Literal("postgres"), content: Type.String(), contentHash: Type.String() }),
+  Type.Object({ storageType: Type.Literal("s3"), contentHash: Type.String(), downloadUrl: Type.String() }),
+]);
+
+/** `artifacts.upsert` */
+export const ArtifactUpsertReply = Type.Object({ artifactId: Text, transactionId: Type.String(), created: Type.Boolean() });
+
+/** One recorded pull request, as `integrations.github.pullRequests.listPullRequestBranches` reports it. */
+const PullRequest = Type.Object({ number: Type.Integer(), url: Type.String(), state: Type.String() });
+/** `integrations.github.pullRequests.listPullRequestBranches` */
+export const PullRequestBranchesReply = Type.Object({ branches: Type.Array(Type.Object({
+  repoFullName: Type.String(),
+  branch: Type.String(),
+  pullRequest: Nullable(PullRequest),
+  earlierPullRequests: Type.Optional(Type.Array(PullRequest)),
+})) });
+export type PullRequestBranchesReply = Static<typeof PullRequestBranchesReply>;
 
 /** Every refusal from `/rpc/api/v1`, as oRPC's OpenAPI handler writes it. */
 export const ApiRefusal = Type.Object({ code: Type.String(), message: Type.String() });

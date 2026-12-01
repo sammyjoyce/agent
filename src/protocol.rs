@@ -1078,6 +1078,46 @@ pub struct ActiveWorkItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub children: Option<Vec<ActiveWorkChild>>,
+    /// Where the row comes from. Absent means Beep Boop's own work, so a client
+    /// that predates the field still renders every row from its title and status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<ActiveWorkSource>,
+}
+
+/// Who owns an active work row. A row from outside Beep Boop has no Beep Boop
+/// conversation: its `conversation_id` only names the row, and opening it means
+/// following `deep_link`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ActiveWorkSource {
+    /// A Beep Boop task, job, side chat or Main.
+    Assistant,
+    /// A HumanLayer Coding task, as the coordinator's HumanLayer bridge last saw it.
+    #[serde(rename = "humanlayer")]
+    HumanLayer {
+        /// HumanLayer's task ID, which the Coding task tools take.
+        task_id: String,
+        /// The HumanLayer project; a task created outside any project has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_name: Option<String>,
+        /// Opens the task in HumanLayer.
+        deep_link: String,
+        /// HumanLayer's `workflow_type`, such as `freeform` or `outline_only`.
+        workflow: String,
+        /// The newest approval waiting on the owner, when one is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pending_approval_id: Option<String>,
+        /// Why the task waits in Beep Boop before reaching HumanLayer, when it does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        queued_reason: Option<String>,
+    },
+    /// A condition of the coordinator itself the owner must act on, such as
+    /// `humanlayer_auth_expired`.
+    SystemAlert { kind: String },
 }
 
 /// The coordinator's live Pi tasks at one moment, with the Beep Boop actor of each conversation.

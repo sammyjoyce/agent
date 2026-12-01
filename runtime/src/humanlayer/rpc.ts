@@ -7,12 +7,21 @@ import type { Credentials } from "./session.js";
 
 /** The `/rpc/api/v1` procedures this bridge calls, by their contract-router path. */
 export type Procedure =
+  | "artifacts.get"
+  | "artifacts.list"
+  | "artifacts.upsert"
   | "auth.user.organizations.list"
+  | "integrations.github.pullRequests.listPullRequestBranches"
   | "projects.v2.list"
   | "projects.v2.repositorySources.get"
   | "projects.v2.repositorySources.upsert"
+  | "sessions.interrupt"
+  | "sessions.v2.continue"
+  | "sync.v2.approvals"
+  | "sync.v2.artifactsMetadata"
   | "sync.v2.onlineHosts"
   | "sync.v2.sessions"
+  | "sync.v2.taskUserSettings"
   | "sync.v2.tasks"
   | "tasks.update"
   | "tasks.v2.create";
@@ -99,11 +108,16 @@ export type RpcOptions = {
 export class HumanLayerRpc {
   constructor(private readonly apiOrigin: string, private readonly credentials: CredentialSource, private readonly options: RpcOptions = {}) {}
 
-  async call<S extends TSchema>(procedure: Procedure, input: unknown, output: S, signal: AbortSignal): Promise<Static<S>> {
+  /**
+   * `follow` marks a read that only follows HumanLayer's rows, as a polling
+   * feed does every few seconds. It changes nothing there, so it does not
+   * wait at the owner gate, which would cost the authority a round per poll.
+   */
+  async call<S extends TSchema>(procedure: Procedure, input: unknown, output: S, signal: AbortSignal, options: { follow?: boolean } = {}): Promise<Static<S>> {
     const url = this.apiOrigin + procedurePath(procedure);
     let refreshed = false;
     for (let retries = 0; ;) {
-      await this.admitted(signal);
+      if (options.follow === true) signal.throwIfAborted(); else await this.admitted(signal);
       const { token } = await this.credentials.accessToken(signal);
       let reply: HttpReply;
       try {

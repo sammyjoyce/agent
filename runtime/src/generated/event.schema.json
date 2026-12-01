@@ -132,6 +132,17 @@
             "null"
           ]
         },
+        "source": {
+          "description": "Where the row comes from. Absent means Beep Boop's own work, so a client\nthat predates the field still renders every row from its title and status.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActiveWorkSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "started_at": {
           "type": [
             "integer",
@@ -172,6 +183,90 @@
         "title",
         "status",
         "is_job"
+      ]
+    },
+    "ActiveWorkSource": {
+      "description": "Who owns an active work row. A row from outside Beep Boop has no Beep Boop\nconversation: its `conversation_id` only names the row, and opening it means\nfollowing `deep_link`.",
+      "oneOf": [
+        {
+          "description": "A Beep Boop task, job, side chat or Main.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assistant"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A HumanLayer Coding task, as the coordinator's HumanLayer bridge last saw it.",
+          "type": "object",
+          "properties": {
+            "deep_link": {
+              "description": "Opens the task in HumanLayer.",
+              "type": "string"
+            },
+            "pending_approval_id": {
+              "description": "The newest approval waiting on the owner, when one is.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_name": {
+              "description": "The HumanLayer project; a task created outside any project has none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "queued_reason": {
+              "description": "Why the task waits in Beep Boop before reaching HumanLayer, when it does.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "task_id": {
+              "description": "HumanLayer's task ID, which the Coding task tools take.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "humanlayer"
+            },
+            "workflow": {
+              "description": "HumanLayer's `workflow_type`, such as `freeform` or `outline_only`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "deep_link",
+            "workflow"
+          ]
+        },
+        {
+          "description": "A condition of the coordinator itself the owner must act on, such as\n`humanlayer_auth_expired`.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "system_alert"
+            }
+          },
+          "required": [
+            "type",
+            "kind"
+          ]
+        }
       ]
     },
     "ActiveWorkStatus": {

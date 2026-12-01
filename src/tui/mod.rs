@@ -6981,6 +6981,7 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
+                source: None,
             }],
         }
     }
@@ -7067,6 +7068,7 @@ mod tests {
                         started_at: None,
                         tools: Some(vec!["exec: rg --files".into()]),
                         children: None,
+                        source: None,
                     },
                     crate::protocol::ActiveWorkItem {
                         id: "task:2".into(),
@@ -7081,6 +7083,7 @@ mod tests {
                         started_at: None,
                         tools: None,
                         children: None,
+                        source: None,
                     },
                 ],
             },
@@ -7135,6 +7138,7 @@ mod tests {
                     started_at: None,
                     tools: Some(vec!["exec: rg".into()]),
                     children: None,
+                    source: None,
                 }],
             },
         });
@@ -7196,6 +7200,7 @@ mod tests {
                     started_at: None,
                     tools: Some(vec!["exec: rg".into()]),
                     children: None,
+                    source: None,
                 }],
             },
         });

@@ -859,6 +859,67 @@ private func replies(_ prefix: String, _ count: Int, next: String? = nil) -> Nat
   }
 
   @MainActor @Test(.timeLimit(.minutes(1)))
+  func humanLayerRowsTakeResponsesInAnyStateAndSummarizeSendsOneQuotedRequest() async throws {
+    try await withLab { lab, coordinators in
+      let (work, _) = try await addWorkAndPersonal(coordinators)
+      let chat = coordinators.chat
+      var snapshot = try #require(chat.snapshots[work])
+      snapshot.activeWorkSupported = true
+      let task = "01a00000-0000-7000-8000-0000000000a1"
+      snapshot.taskGraph = .init(
+        conversations: [], nodes: [], omitted: 0,
+        work: [
+          .init(
+            conversationId: "humanlayer:\(task)", host: "desktop", id: "humanlayer:\(task)",
+            isJob: false,
+            source: .humanlayer(
+              .init(
+                deepLink: "https://humanlayer.example.invalid/tasks/\(task)",
+                projectName: "web-app", taskId: task, workflow: "freeform")),
+            status: .running, title: "Fix the README"),
+          .init(
+            conversationId: "humanlayer:sign-in", detail: "Open the invented link",
+            id: "humanlayer:sign-in", isJob: false,
+            source: .systemAlert(.init(kind: "humanlayer_auth_expired")), status: .waitingOwner,
+            title: "HumanLayer sign-in expired"),
+        ])
+      chat.apply(snapshot, lane: work)
+      let rows = chat.activeWorkSummary.items
+      let alert = try #require(rows.first { $0.isSystemAlert })
+      #expect(alert.responseTarget() == nil, "An alert takes no response")
+      let row = try #require(rows.first { $0.humanLayer != nil })
+      let target = try #require(row.responseTarget(), "A running HumanLayer task takes one")
+
+      chat.draft = "An unrelated draft"
+      #expect(await chat.summarize(inChatTo: target) == false, "A draft in the composer stays")
+      #expect(chat.draft == "An unrelated draft" && chat.workResponseTarget == nil)
+      chat.draft = ""
+
+      #expect(await chat.summarize(inChatTo: target))
+      try await eventually("Work received the summarize request") {
+        await submitted(lab.workFixture).count == 1
+      }
+      let received = await lab.workFixture.received().compactMap {
+        if case .submit(let request) = $0 { request } else { nil }
+      }
+      let sent = try #require(received.first)
+      #expect(
+        sent.text == """
+          Quoted work item context for reference:
+          Coordinator: "Work"
+          Work item ID: "humanlayer:\(task)"
+          Conversation ID: "humanlayer:\(task)"
+          HumanLayer task ID: "\(task)"
+          Title: "Fix the README"
+
+          My response:
+          \(ChatModel.summarizeRequest)
+          """)
+      #expect(chat.draft.isEmpty && chat.workResponseTarget == nil)
+    }
+  }
+
+  @MainActor @Test(.timeLimit(.minutes(1)))
   func workResponseRefusalReturnsCleanDraftAndRetiredTargetCannotSendAgain() async throws {
     try await withLab { lab, coordinators in
       let (work, _) = try await addWorkAndPersonal(coordinators)
