@@ -56,7 +56,7 @@ test("coordinator startup fails fast when the authority database is full, and re
   const serving = owner.serve();
   const outcome = await Promise.race([
     serving.done,
-    delay(15_000).then(() => "hung" as const),
+    delay(15_000, "hung" as const, { ref: false }),
   ]);
   if (outcome === "hung") {
     if (serving.child.pid !== undefined) try { process.kill(-serving.child.pid, "SIGKILL"); } catch { /* Ended. */ }
