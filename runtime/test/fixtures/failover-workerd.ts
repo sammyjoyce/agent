@@ -82,6 +82,7 @@ export async function startAuthority(options: {
   readonly context: { after(hook: () => Promise<void>): void };
   readonly grants: readonly AuthorityGrant[];
   readonly maxDatabaseBytes?: number;
+  readonly trimBatchRows?: number;
 }): Promise<LocalAuthority> {
   const directory = await mkdtemp(join(tmpdir(), "beep-boop-authority-"));
   const home = join(directory, "home");
@@ -103,6 +104,7 @@ export async function startAuthority(options: {
   async function launch(): Promise<void> {
     const vars = [`AUTHORITY_CREDENTIALS:${secret}`];
     if (options.maxDatabaseBytes !== undefined) vars.push(`AUTHORITY_MAX_DATABASE_BYTES:${options.maxDatabaseBytes}`);
+    if (options.trimBatchRows !== undefined) vars.push(`AUTHORITY_TRIM_BATCH_ROWS:${options.trimBatchRows}`);
     const started = spawn("bash", ["-c", GROUP_WITH_WATCHER, "wrangler", "dev", "--local", "--config", join(directory, "wrangler.json"),
       "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()),
       "--persist-to", join(directory, "state"), "--show-interactive-dev-session=false", "--log-level", "warn",
