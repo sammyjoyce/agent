@@ -1,4 +1,5 @@
-import { AuthorityUnreachable, type AuthorityLink } from "./authority-link.js";
+import { AuthorityStorageFull, AuthorityUnreachable, type AuthorityLink } from "./authority-link.js";
+export { AuthorityStorageFull } from "./authority-link.js";
 import { parseAuthorityRecord, parseAuthorityReply, parseLogPage } from "./authority-wire.js";
 import type { AuthorityCommand } from "../generated/AuthorityCommand.js";
 import type { AuthorityRecord } from "../generated/AuthorityRecord.js";
@@ -105,6 +106,7 @@ export class AuthorityClient implements AuthorityLink {
     }
     if (status < 300) return bytes;
     const sentence = errorSentence(bytes) ?? `The authority answered ${request} with HTTP ${status}.`;
+    if (status === 507) throw new AuthorityStorageFull(sentence);
     if (status >= 500) throw new AuthorityUnreachable(sentence);
     if (status === 401 || status === 403) throw new AuthorityDenied(status, sentence);
     throw new AuthorityRejected(status, sentence);

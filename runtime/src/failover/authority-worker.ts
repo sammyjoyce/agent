@@ -12,7 +12,10 @@ interface SqlCursor extends Iterable<Record<string, SqlValue>> {
 }
 interface DurableObjectState {
   readonly storage: {
-    readonly sql: { exec(query: string, ...bindings: SqlValue[]): SqlCursor };
+    readonly sql: {
+      exec(query: string, ...bindings: SqlValue[]): SqlCursor;
+      readonly databaseSize?: number;
+    };
     transactionSync<T>(closure: () => T): T;
   };
 }
@@ -37,10 +40,25 @@ export interface AuthorityEnv {
   readonly BLOBS: AppendOnlyBucket;
   /** A JSON array that `parseAuthorityCredentials` accepts. */
   readonly AUTHORITY_CREDENTIALS: string;
+  readonly AUTHORITY_MAX_DATABASE_BYTES?: string;
 }
 
 const PAGE_ENTRIES = 64;
 const PAGE_ENTRY_JSON = 4 * 1024 * 1024;
+const STORAGE_FULL_MESSAGE = "The failover authority database is full. Run `beep-boop failover checkpoint` to trim the replication log.";
+const DATABASE_FULL_PATTERN = /exceeded the maximum database size|sqlite_full|database or disk is full/i;
+
+function isDatabaseFullError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let depth = 0, current: unknown = error; depth < 6 && current !== null && typeof current === "object" && !seen.has(current); depth += 1) {
+    seen.add(current);
+    const record = current as { readonly message?: unknown; readonly errcode?: unknown; readonly cause?: unknown };
+    if (typeof record.errcode === "number" && Number.isInteger(record.errcode) && (record.errcode & 0xff) === 13) return true;
+    if (typeof record.message === "string" && DATABASE_FULL_PATTERN.test(record.message)) return true;
+    current = record.cause;
+  }
+  return typeof error === "string" && DATABASE_FULL_PATTERN.test(error);
+}
 
 type Endpoint =
   | { readonly name: "command" }
@@ -210,30 +228,44 @@ export default {
   },
 };
 
+function parseMaxDatabaseBytes(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const value = /^\d{1,16}$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`AUTHORITY_MAX_DATABASE_BYTES must be a positive whole number, not ${raw}.`);
+  return value;
+}
+
 export class CoordinatorAuthority {
   private readonly storage: DurableObjectState["storage"];
   private readonly blobs: AppendOnlyBucket;
+  private readonly maxDatabaseBytes: number | undefined;
 
   constructor(ctx: DurableObjectState, env: AuthorityEnv) {
     this.storage = ctx.storage;
     this.blobs = env.BLOBS;
+    this.maxDatabaseBytes = parseMaxDatabaseBytes(env.AUTHORITY_MAX_DATABASE_BYTES);
     this.rows("CREATE TABLE IF NOT EXISTS record (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), json TEXT NOT NULL)");
     this.rows("CREATE TABLE IF NOT EXISTS log (at INTEGER PRIMARY KEY, digest TEXT NOT NULL, entry TEXT NOT NULL)");
   }
 
   async fetch(request: Request): Promise<Response> {
-    const message = await request.json() as AuthorizedObjectRequest;
-    switch (message.name) {
-      case "command":
-        return Response.json(await this.command(message.coordinator, message.command));
-      case "record": {
-        const record = this.recordJson();
-        return record === undefined ? notEnrolled() : jsonResponse(record);
+    try {
+      const message = await request.json() as AuthorizedObjectRequest;
+      switch (message.name) {
+        case "command":
+          return Response.json(await this.command(message.coordinator, message.command));
+        case "record": {
+          const record = this.recordJson();
+          return record === undefined ? notEnrolled() : jsonResponse(record);
+        }
+        case "log":
+          return this.log(message.after, message.limit);
+        default:
+          return message satisfies never;
       }
-      case "log":
-        return this.log(message.after, message.limit);
-      default:
-        return message satisfies never;
+    } catch (error) {
+      if (isDatabaseFullError(error)) return failure(507, STORAGE_FULL_MESSAGE);
+      throw error;
     }
   }
 
@@ -257,11 +289,13 @@ export class CoordinatorAuthority {
         const [row] = this.rows("SELECT digest FROM log WHERE at = ?", at).toArray();
         return typeof row?.digest === "string" ? row.digest : undefined;
       });
+      // Free log pages before updating `record` so checkpoint recovery succeeds on a full SQLite database.
+      if (decision.write?.type === "checkpoint") this.apply(decision.write);
       const next = decision.record === undefined ? undefined : JSON.stringify(decision.record);
       if (next !== undefined && next !== stored) {
         this.rows("INSERT INTO record (singleton, json) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET json = excluded.json", next).toArray();
       }
-      if (decision.write !== undefined) this.apply(decision.write);
+      if (decision.write !== undefined && decision.write.type !== "checkpoint") this.apply(decision.write);
       return decision.reply;
     });
   }
@@ -275,6 +309,9 @@ export class CoordinatorAuthority {
     switch (write.type) {
       case "append":
         this.rows("INSERT INTO log (at, digest, entry) VALUES (?, ?, ?)", write.entry.at, write.entry.digest, JSON.stringify(write.entry)).toArray();
+        if (this.maxDatabaseBytes !== undefined && (this.storage.sql.databaseSize ?? 0) > this.maxDatabaseBytes) {
+          throw new Error("Exceeded the maximum database size.");
+        }
         return;
       case "checkpoint":
         this.rows("DELETE FROM log WHERE at <= ?", write.record.through).toArray();
