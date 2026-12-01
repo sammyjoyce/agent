@@ -2,17 +2,22 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, type Harness } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type ConversationId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { ActionLedger, proposalKey, type LedgerRecord, type NoticeRef } from "../actions/ledger.js";
+import { approvalCommand, CARPLAY_MERGE_REFUSAL, carPlayPermissionsRefusal, carPlayRefusal, deviceOf, firstHumanInputAfter } from "../actions/policy.js";
 import type { ExternalWork } from "../active-work.js";
 import type { OwnerGate } from "../failover/owner-gate.js";
 import type { ActiveWorkItem } from "../generated/ActiveWorkItem.js";
 import type { HumanLayerConfig } from "../generated/HumanLayerConfig.js";
 import type { HumanLayerHandoff } from "../generated/HumanLayerHandoff.js";
+import type { InputOrigin } from "../generated/InputOrigin.js";
+import { nativeConversationId } from "../tasks.js";
 import { UserNoticeEntry, type UserNoticeData } from "../transcript.js";
 import { hostLabel, launchCodingTask, type LaunchIds, type LaunchOutcome, type LaunchRequest } from "./launches.js";
-import { HumanLayerProjection, pullRequestOpened, REVIEWABLE_ARTIFACTS, type TaskState } from "./projection.js";
-import { ArtifactReply, ArtifactRows, ArtifactUpsertReply, ContinueReply, HostRows, InterruptReply, ProjectsReply,
-  PullRequestBranchesReply, SessionRows, TaskRows, type ArtifactRow, type SessionRow, type TaskRow } from "./rows.js";
+import { HumanLayerProjection, pullRequestOpened, REVIEWABLE_ARTIFACTS, type AnnounceScope, type TaskState, type Transition } from "./projection.js";
+import { ApprovalRows, ArtifactReply, ArtifactRows, ArtifactUpsertReply, ContinueReply, HostRows, InterruptReply, MergeBranchesReply, MutatePullRequestReply,
+  ProjectsReply, PullRequestBranchesReply, ResolveApprovalReply, SessionRows, TaskRows, UpdateSessionReply, type ApprovalRow, type ArtifactRow,
+  type MergeablePullRequest, type MergeMethod, type SessionRow, type TaskRow } from "./rows.js";
 import { HumanLayerError, HumanLayerRpc, type Fetch } from "./rpc.js";
 import { HumanLayerSession, type DeviceSignIn, type Identity } from "./session.js";
 import { SHAPE_NAMES, ShapeFeed, type FeedHealth, type FeedTiming, type ShapeName } from "./shapes.js";
@@ -28,7 +33,9 @@ export type BridgeOptions = { gate?: OwnerGate | undefined; workosOrigin?: strin
   /** Where a Coding task runs when the request names no host; HumanLayer names a daemon's host by its hostname. */
   defaultHost?: string;
   /** How the followed shapes poll and back off; tests shorten them. */
-  feeds?: FeedTiming };
+  feeds?: FeedTiming;
+  /** Where announcements and human acts are recorded; the coordinator shares one with its other announcers. */
+  ledger?: ActionLedger };
 
 export type TaskStatus = {
   task_id: string; name: string; workflow: string; archived: boolean; slack_notifications_muted: boolean; deep_link: string;
@@ -49,6 +56,42 @@ export type UploadReport = { status: "uploaded"; task_id: string; artifact_id: s
   | { status: "not_found"; task_id: string }
   | { status: "refused"; task_id: string; file_name: string; reason: string };
 
+/** The turn a human-gated call came from: who started it, from where, and the input entry that started it. */
+export type HumanTurn = { origin: InputOrigin; conversation_id: string; call_id: string; input_entry_id: number };
+/** What the audit stamp says: the ledger record, and where the person who acted was. */
+export type Provenance = { audit_id: string; origin: InputOrigin; device: string };
+export type ApprovalDecision = "approve" | "deny";
+export type PendingApprovalSummary = { approval_id: string; task_id: string; task: string; tool: string; command: string };
+/** Nothing happened: Beep Boop showed the user what this would do, and acts only once their next message confirms it. */
+type AwaitingConfirmation = { status: "confirm_next_message"; message: string };
+type ProposalRefused = { status: "proposal_refused"; proposal_id: string; reason: string };
+export type ApprovalReport =
+  | ({ status: "approved" | "denied"; approval_id: string; task_id: string; task: string; tool: string; command: string; deep_link: string } & Provenance)
+  | ({ approval_id: string; task_id: string; task: string; tool: string; command: string } & AwaitingConfirmation)
+  | { status: "needs_choice"; reason: "several_pending" | "carplay_needs_id"; question: string; pending: PendingApprovalSummary[] }
+  | { status: "none_pending"; task_id?: string }
+  | { status: "not_pending"; approval_id: string; reason: string }
+  | { status: "refused"; approval_id: string; tool: string; command: string; reason: string };
+/** A merge as proposed and as done: the pull request at exactly this head, by this method. */
+type MergeSpec = { task_id: string; task: string; repository: string; branch: string; number: number; title: string; url: string; head_sha: string; method: MergeMethod };
+export type MergeReport =
+  | ({ status: "merged" | "not_merged" | "unknown"; reason?: string } & Omit<MergeSpec, "task" | "title" | "branch"> & Provenance)
+  | ({ proposal_id: string; expires_at: string } & Omit<MergeSpec, "branch"> & AwaitingConfirmation)
+  | { status: "needs_choice"; task_id: string; question: string; pull_requests: { repository: string; number: number; title: string; url: string }[] }
+  | { status: "no_open_pull_request"; task_id: string }
+  | { status: "not_found"; task_id: string; number?: number }
+  | { status: "refused"; task_id: string; number?: number; url?: string; reason: string }
+  | ProposalRefused;
+export type PermissionsMode = "default" | "accept_edits" | "auto" | "bypass";
+/** A permission change as proposed and as done. */
+type PermissionsSpec = { task_id: string; task: string; session_id: string; mode: PermissionsMode; previous_mode: string };
+export type PermissionsReport =
+  | ({ status: "updated"; task_id: string; session_id: string; mode: PermissionsMode; previous_mode: string; pending_approvals: number } & Provenance)
+  | ({ proposal_id: string; expires_at: string; pending_approvals: number } & PermissionsSpec & AwaitingConfirmation)
+  | { status: "not_found"; task_id: string; session_id?: string }
+  | { status: "refused"; task_id: string; mode: PermissionsMode; reason: string }
+  | ProposalRefused;
+
 const OPEN_TASK_LIMIT = 20;
 /** HumanLayer's IDs are UUIDs; sync filters cast them, so anything else is answered here rather than refused there. */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -60,6 +103,30 @@ const PROJECTS_REFRESH_MS = 60_000;
 const SEVERITY: Record<BridgeHealth, number> = { ok: 0, degraded_polling: 1, unreachable: 2, contract_mismatch: 3, auth_expired: 4 };
 /** Session statuses HumanLayer can interrupt: the turn has started or is about to. */
 const INTERRUPTIBLE = new Set(["launching", "running", "resuming", "needs_approval", "waiting_for_usage_limit"]);
+/** The tables the announcement rules read; until each holds a whole snapshot, nothing is news. */
+const ANNOUNCED_SHAPES = ["tasks", "sessions", "approvals", "artifacts"] as const satisfies readonly ShapeName[];
+/** The ledger's announcer name for HumanLayer's horizon, and the prefix of its keys. */
+const ANNOUNCER = "humanlayer";
+/** A command longer than this is cut in a notice, which says so and links to HumanLayer. */
+const NOTICE_COMMAND_LIMIT = 2_000;
+const PENDING_APPROVAL_LIMIT = 1_000;
+/** A proposal lapses this long after Beep Boop shows it. */
+export const PROPOSAL_TTL_MS = 10 * 60_000;
+/** What a proposal's result tells the model to do. */
+const CONFIRM_NEXT_MESSAGE = "Nothing has changed yet. Beep Boop showed the user exactly what this does. Ask them to confirm it in their next message; " +
+  "if they do, call this tool again with proposal_id. Any other reply cancels it, and it lapses in 10 minutes.";
+/** What a permission mode does, as a proposal tells the user. */
+const MODE_EFFECT: Readonly<Record<PermissionsMode, string>> = {
+  default: "asks before most tools",
+  accept_edits: "runs file edits without asking and approves waiting file edits",
+  auto: "lets the coding agent decide when to ask",
+  bypass: "runs every tool without asking and approves every waiting approval",
+};
+/** GitHub's merge state when the merge box refuses: conflicts, or missing checks or reviews. */
+const UNMERGEABLE: Readonly<Record<string, string>> = {
+  DIRTY: "The branch has conflicts with its base; resolve them first",
+  BLOCKED: "Required checks or reviews are missing",
+};
 
 function digest(value: string): string { return createHash("sha256").update(value).digest("hex").slice(0, 16); }
 
@@ -104,9 +171,15 @@ export class HumanLayerBridge implements ExternalWork {
   private readingPullRequests = false;
   private readingProjects = false;
   private projectsReadAt = Number.NEGATIVE_INFINITY;
+  readonly ledger: ActionLedger;
+  /** When this coordinator first followed HumanLayer, from the ledger; nothing is announced until it is read. */
+  private since: number | undefined;
+  /** Transition keys being announced now, so two feeds that find the same one publish it once. */
+  private readonly announcing = new Set<string>();
 
-  constructor(private readonly harness: Harness, handoff: HumanLayerHandoff, private readonly options: BridgeOptions = {}) {
+  constructor(readonly harness: Harness, handoff: HumanLayerHandoff, private readonly options: BridgeOptions = {}) {
     this.config = handoff.section;
+    this.ledger = options.ledger ?? new ActionLedger(harness, options.now);
     this.defaultHost = options.defaultHost ?? hostname();
     this.session = new HumanLayerSession(handoff.section, handoff.session_file, {
       ...(options.workosOrigin === undefined ? {} : { workosOrigin: options.workosOrigin }),
@@ -145,10 +218,21 @@ export class HumanLayerBridge implements ExternalWork {
    */
   async start(): Promise<void> {
     this.follow();
+    void this.readHorizon();
     try {
       if (await this.session.identity() !== undefined) return;
     } catch (error) { this.record(error); }
     await this.signIn();
+  }
+
+  /** Reads, or on the first start writes, when this coordinator began following HumanLayer, then announces what is news since. */
+  private async readHorizon(): Promise<void> {
+    try {
+      this.since = await this.ledger.horizon(ANNOUNCER);
+      this.announce();
+    } catch (error) {
+      if (!this.closing.signal.aborted) console.error(`HumanLayer notices are off: the action ledger could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   close(): void { this.closing.abort(new HumanLayerError("unreachable", "The coordinator is stopping")); }
@@ -211,8 +295,9 @@ export class HumanLayerBridge implements ExternalWork {
       }
       // A feed that just found the sign-in spent, with none waiting, asks for one. Shared with the other feeds and the tools.
       if (feed.health().state === "auth_expired" && before !== "auth_expired" && this.waitingSignIn() === undefined) void this.signIn();
-      this.projection.apply(name, changes);
+      const news = this.projection.apply(name, changes, this.scope());
       this.settle();
+      this.announce(news);
     }
   }
 
@@ -220,6 +305,99 @@ export class HumanLayerBridge implements ExternalWork {
   private settle(): void {
     if (this.ready) { this.readPullRequests(); this.readProjects(); }
     this.changed();
+  }
+
+  /** Whose tasks are announced and from when, once the horizon is read and every table the rules read holds a snapshot. */
+  private scope(): AnnounceScope | undefined {
+    if (this.owner === undefined || this.since === undefined || !ANNOUNCED_SHAPES.every((name) => this.feeds[name].seeded)) return undefined;
+    return { owner: this.owner, since: this.since };
+  }
+
+  /**
+   * Announces each transition once, as a notice in Main, which is what Beep
+   * Boop pushes. The ledger's key makes it once across restarts and feeds; a
+   * transition whose notice could not be saved stays news and is tried again
+   * on the next change. `news` defaults to every transition that holds now.
+   */
+  private announce(news?: readonly Transition[]): void {
+    const scope = this.scope();
+    const fresh = (news ?? (scope === undefined ? [] : this.projection.transitions(scope))).filter((transition) => !this.announcing.has(transition.key));
+    if (fresh.length === 0) return;
+    for (const transition of fresh) this.announcing.add(transition.key);
+    const signal = this.closing.signal;
+    const failed = (error: unknown) => {
+      if (!signal.aborted) console.error(`A HumanLayer notice could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+    };
+    void (async () => {
+      await this.harness.root(BACKGROUND_CONTEXT);
+      for (const transition of fresh) {
+        if (signal.aborted) return;
+        try {
+          await this.announceTransition(transition);
+          this.projection.settle(transition.key);
+        } catch (error) { failed(error); }
+      }
+    })().catch(failed).finally(() => { for (const transition of fresh) this.announcing.delete(transition.key); });
+  }
+
+  /** Writes one transition's notice into Main, inside the ledger's commit. */
+  private publish(tx: Tx, transition: Transition): Promise<NoticeRef> {
+    return this.writeNotice(tx, ROOT_CONVERSATION_ID, `${ANNOUNCER}:${transition.key}`, this.noticeText(transition), transition.task);
+  }
+
+  /** Shows one transition in Main, once; the ledger records the notice. */
+  private announceTransition(transition: Transition): Promise<boolean> {
+    return this.ledger.announceOnce(`${ANNOUNCER}:${transition.key}`, (tx) => this.publish(tx, transition));
+  }
+
+  /**
+   * Appends a display notice to a conversation inside the caller's commit,
+   * once per request ID, and returns where it is. Main's notices and a side
+   * chat's are what Beep Boop pushes.
+   */
+  private async writeNotice(tx: Tx, conversationId: ConversationId, requestId: string, text: string, task: TaskRow): Promise<NoticeRef> {
+    const prior = await tx.submissionByRequest(conversationId, requestId);
+    if (prior?.entry !== undefined) return { entry_id: prior.entry, conversation_id: conversationId.toString() };
+    const source = { provider: "humanlayer", account: new URL(this.config.api_origin).host, thread_id: task.id, title: task.name };
+    const data: UserNoticeData = { task_id: null, source_conversation_id: "humanlayer", source_entry_id: requestId, text,
+      notice_details: { source_conversation_id: "humanlayer", source_entry_id: requestId, sources: [source] } };
+    const entry = await tx.appendEntry(UserNoticeEntry, conversationId, { data });
+    await tx.createSubmission({ type: "write", status: "done", conversationId, requestId, entry: entry.id });
+    return { entry_id: entry.id, conversation_id: conversationId.toString() };
+  }
+
+  /** A transition as the user reads it, with what to do about it; the first 320 characters are the push. */
+  private noticeText(transition: Transition): string {
+    const project = this.projection.projectName(transition.task);
+    const where = `${project === undefined ? "" : `${project} · `}"${transition.task.name}"`;
+    const host = (session: SessionRow | undefined) => {
+      const name = session === undefined ? undefined : this.projection.hostLabel(session.host_id);
+      return name === undefined ? "" : ` on ${name}`;
+    };
+    const link = this.deepLink(transition.task.id);
+    switch (transition.kind) {
+      case "approval_pending": {
+        const command = approvalCommand(transition.approval.tool_input);
+        const shown = command.length <= NOTICE_COMMAND_LIMIT ? command
+          : `${command.slice(0, NOTICE_COMMAND_LIMIT)}\n… ${command.length - NOTICE_COMMAND_LIMIT} more characters; read the whole command at ${link}`;
+        const fence = "`".repeat(Math.max(3, ...[...shown.matchAll(/`+/g)].map((run) => run[0].length + 1)));
+        return `HumanLayer needs your approval: ${transition.approval.tool_name} in ${where}${host(transition.session)}\n${fence}\n${shown}\n${fence}\n` +
+          `Say "approve it" or "deny it". Approval ${transition.approval.id}`;
+      }
+      case "artifact_reviewable": {
+        const type = transition.artifact.frontmatter?.type;
+        const kind = (typeof type === "string" ? REVIEWABLE_ARTIFACTS[type] : undefined) ?? "A document";
+        return `${kind} ready for review in ${where}: ${transition.artifact.file_name}. Ask me to summarize it here, or open ${link}`;
+      }
+      case "session_failed":
+        return `A HumanLayer session failed in ${where}${host(transition.session)}: ${transition.session.error_message ?? "HumanLayer gave no reason"}. Open ${link}`;
+      case "session_lost":
+        return `HumanLayer lost a session of ${where}${host(transition.session)}: it stopped hearing from the host. Open ${link}`;
+      case "task_completed":
+        return transition.reason === "pull_request_open" ? `${where} is done in HumanLayer: a pull request is open. ${link}`
+          : `${where} is done in HumanLayer: its session${host(transition.session)} is idle with nothing waiting on you. ${link}`;
+      default: return transition satisfies never;
+    }
   }
 
   /**
@@ -243,7 +421,11 @@ export class HumanLayerBridge implements ExternalWork {
           this.projection.recordPullRequests(lookup, "failed", this.now());
         }
       }
-    })().finally(() => { this.readingPullRequests = false; if (!signal.aborted) this.changed(); });
+    })().finally(() => {
+      this.readingPullRequests = false;
+      // An open pull request completes a structured task, which is news.
+      if (!signal.aborted) { this.changed(); this.announce(); }
+    });
   }
 
   /** Names the projects of shown tasks, at most once a minute while one is unknown. */
@@ -435,6 +617,302 @@ export class HumanLayerBridge implements ExternalWork {
     }, caller);
   }
 
+  /**
+   * Answers a pending approval as the user. The user answers what they were
+   * shown: the approval's notice must be committed before the message that
+   * started this turn, so content read during the turn cannot pick an
+   * approval the user never saw. One not shown yet is shown now, and the
+   * result asks for the user's next message instead. Beep Boop, not the
+   * model, writes that notice, so any later message of the user's may answer
+   * it. HumanLayer's comment carries the stamp: the record's audit ID, the
+   * turn's origin and its device. Without an ID it answers the only approval
+   * waiting, in `task_id` when named, and asks when several wait. A CarPlay
+   * turn must name the approval once two or more wait anywhere, and may not
+   * approve a destructive, publishing or financial command.
+   */
+  async answerApproval(request: { approval_id?: string | undefined; task_id?: string | undefined; decision: ApprovalDecision; reason?: string | undefined },
+    turn: HumanTurn, caller?: AbortSignal): Promise<ApprovalReport> {
+    const approvalId = request.approval_id?.trim(), taskId = request.task_id?.trim();
+    if (approvalId !== undefined && !UUID.test(approvalId)) return { status: "not_pending", approval_id: approvalId, reason: "HumanLayer approval IDs are UUIDs" };
+    if (taskId !== undefined && !UUID.test(taskId)) return { status: "none_pending", task_id: taskId };
+    return this.tracked(async (signal): Promise<ApprovalReport> => {
+      const pending = await this.ownPendingApprovals(await this.identity(), signal);
+      const scoped = taskId === undefined ? pending : pending.filter(({ task }) => task.id === taskId);
+      const listed = (items: readonly { approval: ApprovalRow; task: TaskRow }[]) => items.map(({ approval, task }) => ({ approval_id: approval.id, task_id: task.id,
+        task: task.name, tool: approval.tool_name, command: approvalCommand(approval.tool_input).slice(0, 300) }));
+      let target: { approval: ApprovalRow; task: TaskRow } | undefined;
+      if (approvalId !== undefined) {
+        target = pending.find(({ approval }) => approval.id === approvalId);
+        if (target === undefined) return { status: "not_pending", approval_id: approvalId, reason: "No approval of yours with this ID is waiting; it may have been answered already" };
+      } else {
+        if (scoped.length > 1) return { status: "needs_choice", reason: "several_pending", question: `${scoped.length} approvals are waiting. Which one?`, pending: listed(scoped) };
+        if (turn.origin === "carplay" && pending.length > 1) {
+          return { status: "needs_choice", reason: "carplay_needs_id", pending: listed(pending),
+            question: `${pending.length} approvals are waiting. In the car, name the one to answer.` };
+        }
+        target = scoped[0];
+        if (target === undefined) return { status: "none_pending", ...(taskId === undefined ? {} : { task_id: taskId }) };
+      }
+      const { approval, task } = target, command = approvalCommand(approval.tool_input);
+      const refusal = turn.origin === "carplay" && request.decision === "approve" ? carPlayRefusal(approval) : undefined;
+      if (refusal !== undefined) return { status: "refused", approval_id: approval.id, tool: approval.tool_name, command, reason: refusal };
+      const transition: Transition = { key: `approval:${approval.id}`, kind: "approval_pending", approval, task, session: this.projection.session(approval.session_id) };
+      const key = `${ANNOUNCER}:${transition.key}`;
+      let record = await this.ledger.get(key);
+      if (record?.notice === undefined) {
+        await this.harness.root(BACKGROUND_CONTEXT);
+        await this.announceTransition(transition);
+        this.projection.settle(transition.key);
+        record = await this.ledger.get(key);
+      }
+      if (record?.notice === undefined || record.notice.entry_id >= turn.input_entry_id) {
+        return { status: "confirm_next_message", approval_id: approval.id, task_id: task.id, task: task.name, tool: approval.tool_name, command,
+          message: "Nothing was answered: the user was not shown this approval before the message that started this turn. Beep Boop shows it to them now; " +
+            "ask them to answer it in their next message." };
+      }
+      const provenance = { audit_id: record.audit_id, origin: turn.origin, device: deviceOf(turn.origin) };
+      await this.rpc.call("approvals.resolve", { approvalId: approval.id, decision: request.decision, comment: auditComment(provenance, request.reason) },
+        ResolveApprovalReply, signal);
+      await this.act(key, request.decision, turn, `${approval.tool_name}: ${command}`);
+      return { status: request.decision === "approve" ? "approved" : "denied", approval_id: approval.id, task_id: task.id, task: task.name,
+        tool: approval.tool_name, command, deep_link: this.deepLink(task.id), ...provenance };
+    }, caller);
+  }
+
+  /**
+   * Merges a task's open pull request as the user, in two steps. Without a
+   * proposal it reads the pull request and its head, shows the user exactly
+   * what will merge, and returns a proposal; nothing merges. With one, it
+   * merges that pull request at that head by that method, once the user's
+   * first message after the proposal confirms it (see `confirmation`). GitHub
+   * refuses if the branch moved since. With several open, `number` picks one;
+   * the method is the one asked for when the repository allows it, else the
+   * repository's default, as HumanLayer's merge box chooses.
+   */
+  async mergePullRequest(request: { task_id: string; number?: number | undefined; method?: MergeMethod | undefined; proposal_id?: string | undefined },
+    turn: HumanTurn, caller?: AbortSignal): Promise<MergeReport> {
+    const taskId = request.task_id.trim();
+    if (!UUID.test(taskId)) return { status: "not_found", task_id: request.task_id };
+    if (turn.origin === "carplay") return { status: "refused", task_id: taskId, reason: CARPLAY_MERGE_REFUSAL };
+    if (request.proposal_id !== undefined) return this.confirmMerge(request.proposal_id.trim(), taskId, request.number, turn, caller);
+    return this.tracked(async (signal): Promise<MergeReport> => {
+      const task = await this.ownTask(taskId, signal);
+      if (task === undefined) return { status: "not_found", task_id: taskId };
+      const { branches } = await this.rpc.call("integrations.github.pullRequests.listPullRequestBranches", { taskId }, MergeBranchesReply, signal);
+      const open = new Map<string, { repository: string; branch: string; pull: MergeablePullRequest }>();
+      for (const { repoFullName, branch, pullRequest } of branches) {
+        if (pullRequest?.state === "open") open.set(`${repoFullName}#${pullRequest.number}`, { repository: repoFullName, branch, pull: pullRequest });
+      }
+      const candidates = [...open.values()].filter(({ pull }) => request.number === undefined || pull.number === request.number);
+      if (candidates.length > 1) {
+        return { status: "needs_choice", task_id: taskId, question: `${candidates.length} pull requests of this task are open. Which one?`,
+          pull_requests: candidates.map(({ repository, pull }) => ({ repository, number: pull.number, title: pull.title, url: pull.url })) };
+      }
+      const [chosen] = candidates;
+      if (chosen === undefined) return request.number === undefined ? { status: "no_open_pull_request", task_id: taskId } : { status: "not_found", task_id: taskId, number: request.number };
+      const { repository, branch, pull } = chosen;
+      const blocked = pull.isDraft ? "It is a draft; mark it ready for review first" : pull.merge === null ? undefined : UNMERGEABLE[pull.merge.mergeStateStatus];
+      if (blocked !== undefined) return { status: "refused", task_id: taskId, number: pull.number, url: pull.url, reason: blocked };
+      const spec: MergeSpec = { task_id: taskId, task: task.name, repository, branch, number: pull.number, title: pull.title, url: pull.url,
+        head_sha: pull.headSha, method: mergeMethod(pull.merge, request.method) };
+      const record = await this.propose("merge", spec, turn, task, (id) => mergeProposalText(spec, this.projection.projectName(task), id));
+      const { branch: _branch, ...shown } = spec;
+      return { status: "confirm_next_message", proposal_id: record.audit_id, expires_at: new Date(record.proposal?.expires_at ?? 0).toISOString(), ...shown,
+        message: CONFIRM_NEXT_MESSAGE };
+    }, caller);
+  }
+
+  /** Merges what a confirmed proposal names, once, without retrying blind: a lost reply is answered by reading the pull request again. */
+  private async confirmMerge(proposalId: string, taskId: string, number: number | undefined, turn: HumanTurn, caller?: AbortSignal): Promise<MergeReport> {
+    const checked = await this.confirmation(proposalId, "merge", taskId, turn);
+    if ("refused" in checked) return { status: "proposal_refused", proposal_id: proposalId, reason: checked.refused };
+    const spec = checked.spec as MergeSpec;
+    if (number !== undefined && number !== spec.number) {
+      return { status: "proposal_refused", proposal_id: proposalId, reason: `That proposal merges #${spec.number}, not #${number}; propose #${number} on its own` };
+    }
+    const detail = `${spec.repository}#${spec.number} at ${spec.head_sha} by ${spec.method}`;
+    const provenance = { audit_id: proposalId, origin: turn.origin, device: deviceOf(turn.origin) };
+    return this.tracked(async (signal): Promise<MergeReport> => {
+      await this.readyToSend(signal);
+      if (!await this.ledger.claim(proposalId, this.humanAct("confirm_merge", turn, detail))) {
+        return { status: "proposal_refused", proposal_id: proposalId, reason: "That proposal was already confirmed once; propose it again" };
+      }
+      let answered: string | undefined, failure: HumanLayerError | undefined;
+      try {
+        answered = (await this.rpc.call("integrations.github.pullRequests.mutate", { taskId: spec.task_id, repoFullName: spec.repository, branch: spec.branch,
+          number: spec.number, mutation: { type: "merge", method: spec.method, expectedHeadSha: spec.head_sha } }, MutatePullRequestReply, signal, { retry: false })).pullRequest.state;
+      } catch (error) {
+        // A refused sign-in never reached GitHub; anything else may have, so the pull request says what happened.
+        if (!(error instanceof HumanLayerError) || error.kind === "auth_expired") throw error;
+        failure = error;
+      }
+      const state = answered === "merged" ? answered : await this.pullRequestState(spec, signal);
+      const outcome = mergeOutcome(spec, answered, failure, state);
+      await this.act(proposalKey(proposalId), `merge_${outcome.status}`, turn, detail);
+      const { task: _task, title: _title, branch: _branch, ...reported } = spec;
+      return { ...outcome, ...reported, ...provenance };
+    }, caller);
+  }
+
+  /**
+   * What can fail before a gated write leaves this host, checked before its
+   * proposal is spent: the sign-in, refreshed now if it is due, and the owner
+   * gate. A confirmation that stops here can be sent again.
+   */
+  private async readyToSend(signal: AbortSignal): Promise<void> {
+    await this.identity();
+    await this.session.accessToken(signal);
+    await this.options.gate?.fresh(signal);
+  }
+
+  /** The state GitHub last reported for the pull request a merge names, or undefined when HumanLayer could not say. */
+  private async pullRequestState(spec: MergeSpec, signal: AbortSignal): Promise<string | undefined> {
+    try {
+      const { branches } = await this.rpc.call("integrations.github.pullRequests.listPullRequestBranches", { taskId: spec.task_id }, MergeBranchesReply, signal);
+      return branches.filter((branch) => branch.repoFullName === spec.repository).flatMap((branch) => [branch.pullRequest, ...branch.earlierPullRequests ?? []])
+        .find((pull) => pull !== null && pull.number === spec.number)?.state;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof HumanLayerError) return undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Changes a session's permission mode as the user, in two steps, like a
+   * merge: without a proposal it shows the user the session, the mode and
+   * what the switch approves, and returns a proposal; with a confirmed one it
+   * switches. HumanLayer approves the pending approvals the new mode covers
+   * (every one, for `bypass`), so a CarPlay turn may not choose `bypass`.
+   */
+  async setPermissions(request: { task_id: string; session_id?: string | undefined; mode: PermissionsMode; proposal_id?: string | undefined }, turn: HumanTurn,
+    caller?: AbortSignal): Promise<PermissionsReport> {
+    const taskId = request.task_id.trim(), sessionId = request.session_id?.trim();
+    const missing = { status: "not_found" as const, task_id: taskId, ...(sessionId === undefined ? {} : { session_id: sessionId }) };
+    if (!UUID.test(taskId) || sessionId !== undefined && !UUID.test(sessionId)) return missing;
+    const refusal = turn.origin === "carplay" ? carPlayPermissionsRefusal(request.mode) : undefined;
+    if (refusal !== undefined) return { status: "refused", task_id: taskId, mode: request.mode, reason: refusal };
+    if (request.proposal_id !== undefined) return this.confirmPermissions(request.proposal_id.trim(), taskId, request.mode, turn, caller);
+    return this.tracked(async (signal): Promise<PermissionsReport> => {
+      const task = await this.ownTask(taskId, signal);
+      if (task === undefined) return missing;
+      const sessions = await this.sessionsOf(taskId, signal);
+      const session = sessionId === undefined ? sessions[0] : sessions.find((candidate) => candidate.id === sessionId);
+      if (session === undefined) return missing;
+      const waiting = await this.waitingIn(session.id, signal);
+      const spec: PermissionsSpec = { task_id: taskId, task: task.name, session_id: session.id, mode: request.mode, previous_mode: session.permissions_mode };
+      const record = await this.propose("set_permissions", spec, turn, task, (id) => permissionsProposalText(spec, waiting, this.projection.projectName(task), id));
+      return { status: "confirm_next_message", proposal_id: record.audit_id, expires_at: new Date(record.proposal?.expires_at ?? 0).toISOString(), ...spec,
+        pending_approvals: waiting, message: CONFIRM_NEXT_MESSAGE };
+    }, caller);
+  }
+
+  private async confirmPermissions(proposalId: string, taskId: string, mode: PermissionsMode, turn: HumanTurn, caller?: AbortSignal): Promise<PermissionsReport> {
+    const checked = await this.confirmation(proposalId, "set_permissions", taskId, turn);
+    if ("refused" in checked) return { status: "proposal_refused", proposal_id: proposalId, reason: checked.refused };
+    const spec = checked.spec as PermissionsSpec;
+    if (spec.mode !== mode) return { status: "proposal_refused", proposal_id: proposalId, reason: `That proposal switches to ${spec.mode}, not ${mode}; propose ${mode} on its own` };
+    const detail = `session ${spec.session_id}: ${spec.previous_mode} to ${spec.mode}`;
+    return this.tracked(async (signal): Promise<PermissionsReport> => {
+      await this.readyToSend(signal);
+      const waiting = await this.waitingIn(spec.session_id, signal);
+      if (!await this.ledger.claim(proposalId, this.humanAct("confirm_set_permissions", turn, detail))) {
+        return { status: "proposal_refused", proposal_id: proposalId, reason: "That proposal was already confirmed once; propose it again" };
+      }
+      await this.rpc.call("sessions.update", { sessionId: spec.session_id, permissionsMode: spec.mode }, UpdateSessionReply, signal);
+      await this.act(proposalKey(proposalId), "set_permissions", turn, detail);
+      return { status: "updated", task_id: spec.task_id, session_id: spec.session_id, mode: spec.mode, previous_mode: spec.previous_mode, pending_approvals: waiting,
+        audit_id: proposalId, origin: turn.origin, device: deviceOf(turn.origin) };
+    }, caller);
+  }
+
+  /** Approvals waiting in one session now. */
+  private async waitingIn(sessionId: string, signal: AbortSignal): Promise<number> {
+    const { rows } = await this.rpc.call("sync.v2.approvals", { where: { type: "and", conditions: [comparison("session_id", sessionId),
+      comparison("status", "pending")] }, limit: PENDING_APPROVAL_LIMIT }, ApprovalRows, signal);
+    return rows.length;
+  }
+
+  /**
+   * Records a proposal and posts its notice in the conversation that made it,
+   * where the user's next message must confirm it. The text names the
+   * proposal's ID, so a reply that quotes the notice carries it.
+   */
+  private propose(kind: "merge" | "set_permissions", spec: MergeSpec | PermissionsSpec, turn: HumanTurn, task: TaskRow, text: (id: string) => string): Promise<LedgerRecord> {
+    const conversation = nativeConversationId(turn.conversation_id);
+    return this.ledger.propose({ kind, conversation_id: turn.conversation_id, expires_at: this.now() + PROPOSAL_TTL_MS, spec: { ...spec } as JsonObject },
+      (tx, id) => this.writeNotice(tx, conversation, `${ANNOUNCER}:proposal:${id}`, text(id), task));
+  }
+
+  /**
+   * Whether the user's message that started this turn confirms a proposal.
+   * It must be the user's first message after the proposal's notice, in the
+   * conversation that proposed it, within ten minutes; the notice must be
+   * committed before it, so the turn that proposes cannot confirm. A
+   * proposal confirms once. Returns why not, or what it will do.
+   */
+  private async confirmation(proposalId: string, kind: string, taskId: string, turn: HumanTurn): Promise<{ spec: JsonObject } | { refused: string }> {
+    const record = /^aud_[0-9a-f]{32}$/.test(proposalId) ? await this.ledger.get(proposalKey(proposalId)) : undefined;
+    const proposal = record?.proposal;
+    if (record?.notice === undefined || proposal === undefined || proposal.kind !== kind) return { refused: "No such proposal for this tool; propose it again" };
+    if (proposal.spec.task_id !== taskId) return { refused: "That proposal is for another task" };
+    if (record.acts.length > 0) return { refused: "That proposal was already confirmed once; propose it again" };
+    if (this.now() > proposal.expires_at) return { refused: "That proposal lapsed; a proposal lasts 10 minutes. Propose it again" };
+    if (proposal.conversation_id !== turn.conversation_id) return { refused: "Confirm a proposal in the conversation that made it" };
+    if (record.notice.entry_id >= turn.input_entry_id) {
+      return { refused: "The user has not answered the proposal yet. Ask them to confirm it in their next message" };
+    }
+    const first = await firstHumanInputAfter(this.harness, turn.conversation_id, record.notice.entry_id, BACKGROUND_CONTEXT);
+    if (first !== turn.input_entry_id) {
+      return { refused: "Only the user's first message after a proposal can confirm it, and that message has passed. Propose it again" };
+    }
+    return { spec: proposal.spec };
+  }
+
+  /**
+   * The signed-in user's approvals still waiting, oldest first, each with its
+   * task. Read from HumanLayer on the call, not from the followed rows, so an
+   * answer acts on what HumanLayer holds now.
+   */
+  private async ownPendingApprovals(identity: Identity, signal: AbortSignal): Promise<{ approval: ApprovalRow; task: TaskRow }[]> {
+    const { rows: approvals } = await this.rpc.call("sync.v2.approvals", { where: comparison("status", "pending"), limit: PENDING_APPROVAL_LIMIT }, ApprovalRows, signal);
+    if (approvals.length === 0) return [];
+    // A row whose task is not filled in names its session, and the session its task.
+    const untasked = [...new Set(approvals.flatMap((approval) => approval.task_id === null ? [approval.session_id] : []))];
+    const sessionTask = new Map(untasked.length === 0 ? [] : (await this.rpc.call("sync.v2.sessions", { where: comparison("id", untasked, "in"),
+      limit: untasked.length }, SessionRows, signal)).rows.map((session) => [session.id, session.task_id]));
+    const taskOf = (approval: ApprovalRow) => approval.task_id ?? sessionTask.get(approval.session_id) ?? null;
+    const taskIds = [...new Set(approvals.flatMap((approval) => { const task = taskOf(approval); return task === null ? [] : [task]; }))];
+    const tasks = new Map(taskIds.length === 0 ? [] : (await this.rpc.call("sync.v2.tasks", { where: comparison("id", taskIds, "in"), limit: taskIds.length },
+      TaskRows, signal)).rows.filter((task) => task.resource_owner_user_id === identity.user_id && !task.archived).map((task) => [task.id, task]));
+    return approvals.flatMap((approval) => {
+      const task = tasks.get(taskOf(approval) ?? "");
+      return task === undefined ? [] : [{ approval, task }];
+    }).sort((left, right) => BigInt(left.approval.created_at) < BigInt(right.approval.created_at) ? -1 : BigInt(left.approval.created_at) > BigInt(right.approval.created_at) ? 1 : 0);
+  }
+
+  /** A task of the signed-in user's, from the followed rows or read on the call. */
+  private async ownTask(taskId: string, signal: AbortSignal): Promise<TaskRow | undefined> {
+    const identity = await this.identity();
+    const task = this.ready ? this.projection.task(taskId)
+      : (await this.rpc.call("sync.v2.tasks", { where: comparison("id", taskId), limit: 1 }, TaskRows, signal)).rows[0];
+    return task !== undefined && task.resource_owner_user_id === identity.user_id ? task : undefined;
+  }
+
+  private humanAct(action: string, turn: HumanTurn, detail: string) {
+    return { action, origin: turn.origin, device: deviceOf(turn.origin), conversation_id: turn.conversation_id, call_id: turn.call_id, at: this.now(),
+      detail: detail.slice(0, 1_000) };
+  }
+
+  /** Records a human act that already happened in HumanLayer. A failure here cannot undo it, so it is logged, not thrown. */
+  private async act(key: string, action: string, turn: HumanTurn, detail: string): Promise<void> {
+    try {
+      await this.ledger.recordAct(key, this.humanAct(action, turn, detail));
+    } catch (error) {
+      console.error(`HumanLayer ${action} went through, but its audit record was not saved: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async identity(): Promise<Identity> {
     const identity = await this.session.identity();
     if (identity === undefined) throw new HumanLayerError("auth_expired", "Beep Boop is not signed in to HumanLayer");
@@ -472,6 +950,63 @@ export class HumanLayerBridge implements ExternalWork {
       await tx.createSubmission({ type: "write", status: "done", conversationId: ROOT_CONVERSATION_ID, requestId, entry: entry.id });
     }, BACKGROUND_CONTEXT);
   }
+}
+
+/**
+ * What an answer leaves in HumanLayer's approval comment: the user's reason,
+ * if any, then the stamp as JSON a reader can parse. `approvals.resolve` takes
+ * the comment as text, and HumanLayer hands a denial's comment to the coding
+ * agent as the user's feedback.
+ */
+export function auditComment(provenance: Provenance, reason?: string): string {
+  const stamp = `Beep Boop audit ${JSON.stringify({ audit_id: provenance.audit_id, origin: provenance.origin, device: provenance.device })}`;
+  const said = reason?.trim() ?? "";
+  return said.length === 0 ? stamp : `${said}\n\n${stamp}`;
+}
+
+function taskLabel(task: string, project: string | undefined): string { return `${project === undefined ? "" : `${project} · `}"${task}"`; }
+const CONFIRM_WITHIN = "Confirm in your next message, within 10 minutes";
+
+/** A merge proposal as the user reads it: exactly which pull request, at which head, how, and how to confirm it. */
+function mergeProposalText(spec: MergeSpec, project: string | undefined, proposalId: string): string {
+  return `Confirm merge: ${spec.repository}#${spec.number} "${spec.title}" at head ${spec.head_sha}, by ${spec.method.toLowerCase()}, ` +
+    `for ${taskLabel(spec.task, project)}.\n${CONFIRM_WITHIN}, to merge it; any other reply cancels it. Proposal ${proposalId}`;
+}
+
+/** A permission proposal as the user reads it: the session, both modes, what the switch approves, and how to confirm it. */
+function permissionsProposalText(spec: PermissionsSpec, waiting: number, project: string | undefined, proposalId: string): string {
+  return `Confirm permission change: session ${spec.session_id} of ${taskLabel(spec.task, project)}, from ${spec.previous_mode} to ${spec.mode}, ` +
+    `which ${MODE_EFFECT[spec.mode]}. ${waiting === 1 ? "1 approval waits" : `${waiting} approvals wait`} in that session now.\n` +
+    `${CONFIRM_WITHIN}, to switch it; any other reply cancels it. Proposal ${proposalId}`;
+}
+
+/**
+ * What a merge did. Merged when GitHub says so, in the reply or read back
+ * after. Not merged only when HumanLayer definitely refused the call (a 4xx),
+ * so GitHub did nothing. Anything else, a lost reply, a timeout, a 5xx, or a
+ * reply that left the pull request open, is unknown: the merge may still
+ * finish, so the user checks the pull request before anything is tried again.
+ */
+function mergeOutcome(spec: MergeSpec, answered: string | undefined, failure: HumanLayerError | undefined, state: string | undefined):
+  { status: "merged" | "not_merged" | "unknown"; reason?: string } {
+  if (state === "merged") {
+    return { status: "merged", ...(failure === undefined ? {} : { reason: `GitHub reports it merged, though the merge call failed: ${failure.message}` }) };
+  }
+  if (failure?.kind === "refused") return { status: "not_merged", reason: failure.message };
+  const sent = failure?.message ?? `HumanLayer answered with the pull request ${answered ?? "in an unknown state"}`;
+  const read = state === undefined ? "Beep Boop could not read the pull request afterwards" : `it reads ${state} now`;
+  return { status: "unknown", reason: `${sent}, and ${read}. The merge may still finish: check ${spec.url} before trying again.` };
+}
+
+const MERGE_METHODS = ["MERGE", "SQUASH", "REBASE"] as const satisfies readonly MergeMethod[];
+const ALLOWED_BY = { MERGE: "mergeCommitAllowed", SQUASH: "squashMergeAllowed", REBASE: "rebaseMergeAllowed" } as const;
+/** As HumanLayer's merge box: the method asked for if allowed, else the repository's default if allowed, else the first allowed; SQUASH before GitHub was asked. */
+function mergeMethod(merge: MergeablePullRequest["merge"], requested: MergeMethod | undefined): MergeMethod {
+  if (merge === null) return requested ?? "SQUASH";
+  const allowed = MERGE_METHODS.filter((method) => merge[ALLOWED_BY[method]]);
+  if (requested !== undefined && allowed.includes(requested)) return requested;
+  if (allowed.includes(merge.viewerDefaultMergeMethod)) return merge.viewerDefaultMergeMethod;
+  return allowed[0] ?? merge.viewerDefaultMergeMethod;
 }
 
 function activeWorkOf(state: TaskState): NonNullable<TaskStatus["active_work"]> {

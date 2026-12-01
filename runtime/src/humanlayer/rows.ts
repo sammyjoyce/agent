@@ -136,6 +136,11 @@ export const SessionRow = Type.Object({
   permissions_mode: Type.String(),
   error_message: Nullable(Type.String()),
   archived: Type.Boolean(),
+  /**
+   * Events and queued messages the session holds. Every run adds some and
+   * nothing after a run ends does, so a status and this count name one run.
+   */
+  num_events: Type.Integer({ minimum: 0 }),
   created_at: BigIntColumn,
   updated_at: BigIntColumn,
 });
@@ -207,6 +212,43 @@ export const PullRequestBranchesReply = Type.Object({ branches: Type.Array(Type.
   earlierPullRequests: Type.Optional(Type.Array(PullRequest)),
 })) });
 export type PullRequestBranchesReply = Static<typeof PullRequestBranchesReply>;
+
+const MergeMethod = Type.Union([Type.Literal("MERGE"), Type.Literal("SQUASH"), Type.Literal("REBASE")]);
+export type MergeMethod = Static<typeof MergeMethod>;
+/** How GitHub would merge a pull request, as HumanLayer's merge box reads it; null until HumanLayer has asked GitHub. */
+const MergeState = Type.Object({
+  mergeStateStatus: Type.String(),
+  mergeCommitAllowed: Type.Boolean(),
+  squashMergeAllowed: Type.Boolean(),
+  rebaseMergeAllowed: Type.Boolean(),
+  viewerDefaultMergeMethod: MergeMethod,
+});
+/** A pull request as a merge needs it: the head the user's merge must still find, and whether it can merge. */
+const MergeablePullRequest = Type.Object({
+  number: Type.Integer(),
+  title: Type.String(),
+  url: Type.String(),
+  state: Type.String(),
+  isDraft: Type.Boolean(),
+  headSha: Text,
+  merge: Nullable(MergeState),
+});
+export type MergeablePullRequest = Static<typeof MergeablePullRequest>;
+/** `integrations.github.pullRequests.listPullRequestBranches`, read for a merge. */
+export const MergeBranchesReply = Type.Object({ branches: Type.Array(Type.Object({
+  repoFullName: Type.String(),
+  branch: Type.String(),
+  pullRequest: Nullable(MergeablePullRequest),
+  earlierPullRequests: Type.Optional(Type.Array(MergeablePullRequest)),
+})) });
+/** `integrations.github.pullRequests.mutate`: the pull request as GitHub reports it right after the write. */
+export const MutatePullRequestReply = Type.Object({ pullRequest: Type.Object({ number: Type.Integer(), url: Type.String(), state: Type.String() }) });
+
+/** `approvals.resolve`: idempotent, so an approval answered already also succeeds. */
+export const ResolveApprovalReply = Type.Object({ success: Type.Boolean(), transactionId: Type.String() });
+
+/** `sessions.update` */
+export const UpdateSessionReply = Type.Object({ success: Type.Boolean(), transactionId: Type.String() });
 
 /** Every refusal from `/rpc/api/v1`, as oRPC's OpenAPI handler writes it. */
 export const ApiRefusal = Type.Object({ code: Type.String(), message: Type.String() });

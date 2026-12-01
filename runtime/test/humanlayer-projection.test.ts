@@ -20,7 +20,7 @@ function task(rest: Partial<ShapeRow<"tasks">> = {}): ShapeRow<"tasks"> {
 }
 function session(taskId: string, status: string, rest: Partial<ShapeRow<"sessions">> = {}): ShapeRow<"sessions"> {
   return { id: id(), task_id: taskId, host_id: DESKTOP, status, title: null, permissions_mode: "auto", error_message: null, archived: false,
-    created_at: "2000", updated_at: "2000", ...rest };
+    num_events: 1, created_at: "2000", updated_at: "2000", ...rest };
 }
 
 function projection(rows: { tasks?: ShapeRow<"tasks">[]; sessions?: ShapeRow<"sessions">[]; approvals?: ShapeRow<"approvals">[]; artifacts?: ShapeRow<"artifacts">[] }) {
@@ -177,4 +177,46 @@ test("HumanLayer's writes to an idle session keep its pull request answer; only 
   const [next] = view.pullRequestLookups(OWNER, 10_000);
   assert.ok(next !== undefined && next.key !== lookup.key, "A new idle spell has its own key");
   assert.equal(view.activeWork(OWNER).length, 1, "Until that spell is read, the task shows");
+});
+
+test("transitions: the owner's pending approvals whenever they began; failures, reviews and completions after the horizon; settled keys are not news again", () => {
+  const asking = task({ name: "Asking" }), failed = task({ name: "Failed" }), done = task({ name: "Done" }), stale = task({ name: "Stale" });
+  const review = task({ name: "Review", workflow_type: "outline_only" }), theirs = task({ name: "Theirs", resource_owner_user_id: OTHER });
+  const waiting = session(asking.id, "needs_approval", { updated_at: "500" });
+  const theirSession = session(theirs.id, "needs_approval", { updated_at: "6000" });
+  const approval = (sessionRow: ShapeRow<"sessions">, at: string) => ({ id: id(), session_id: sessionRow.id, task_id: sessionRow.task_id, status: "pending",
+    tool_name: "Bash", tool_input: { command: "npm test" }, created_at: at });
+  const old = approval(waiting, "400"), others = approval(theirSession, "6000");
+  const failing = session(failed.id, "failed", { updated_at: "6000" }), finished = session(done.id, "ready_for_input", { updated_at: "6000" });
+  const staleSession = session(stale.id, "failed", { updated_at: "4000" });
+  const reviewing = session(review.id, "ready_for_input", { created_at: "2000", updated_at: "6000" });
+  const document = { id: id(), task_id: review.id, file_name: "02-research.md", content_hash: "h1", frontmatter: { type: "research" }, is_deleted: false, last_updated_at: "5500" };
+  const view = projection({ tasks: [asking, failed, done, stale, review, theirs], sessions: [waiting, theirSession, failing, finished, staleSession, reviewing],
+    approvals: [old, others], artifacts: [document] });
+
+  assert.deepEqual(view.apply("tasks", []), [], "Without a scope nothing is news");
+  const scope = { owner: OWNER, since: 5_000 };
+  const news = view.apply("tasks", [], scope);
+  assert.deepEqual(news.map((transition) => [transition.kind, transition.task.name, transition.key]), [
+    ["approval_pending", "Asking", `approval:${old.id}`],
+    ["session_failed", "Failed", `session:${failing.id}:failed:1`],
+    ["task_completed", "Done", `task:${done.id}:completed:${finished.id}:1`],
+    ["artifact_reviewable", "Review", `artifact:${document.id}:h1`],
+  ], "An approval that began before the horizon still waits; a failure before it does not; another member's tasks are never news");
+  for (const transition of news) view.settle(transition.key);
+  assert.deepEqual(view.transitions(scope), [], "Settled keys are not news again in this process");
+
+  const rewritten = { ...document, content_hash: "h2", last_updated_at: "6500" };
+  assert.deepEqual(view.apply("artifacts", [{ type: "update", key: document.id, value: rewritten, previous: document }], scope).map((transition) => transition.key),
+    [`artifact:${document.id}:h2`], "A rewritten document is news again");
+  const answered = { ...old, status: "approved" };
+  assert.deepEqual(view.apply("approvals", [{ type: "update", key: old.id, value: answered, previous: old }], scope).map((transition) => transition.key),
+    [`artifact:${document.id}:h2`], "An answered approval is no longer news; the unsettled document still is");
+
+  // Continued, the finished task runs again: its next completion is that run's, and news; so is a second failure.
+  const rerun = { ...finished, status: "ready_for_input", num_events: 4, updated_at: "7000" };
+  const refailed = { ...failing, num_events: 3, updated_at: "7000" };
+  assert.deepEqual(view.apply("sessions", [{ type: "update", key: finished.id, value: rerun, previous: finished },
+    { type: "update", key: failing.id, value: refailed, previous: failing }], scope).map((transition) => transition.key).sort(),
+  [`artifact:${document.id}:h2`, `session:${failing.id}:failed:3`, `task:${done.id}:completed:${finished.id}:4`].sort());
 });

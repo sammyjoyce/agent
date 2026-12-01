@@ -7,15 +7,18 @@ import type { Credentials } from "./session.js";
 
 /** The `/rpc/api/v1` procedures this bridge calls, by their contract-router path. */
 export type Procedure =
+  | "approvals.resolve"
   | "artifacts.get"
   | "artifacts.list"
   | "artifacts.upsert"
   | "auth.user.organizations.list"
   | "integrations.github.pullRequests.listPullRequestBranches"
+  | "integrations.github.pullRequests.mutate"
   | "projects.v2.list"
   | "projects.v2.repositorySources.get"
   | "projects.v2.repositorySources.upsert"
   | "sessions.interrupt"
+  | "sessions.update"
   | "sessions.v2.continue"
   | "sync.v2.approvals"
   | "sync.v2.artifactsMetadata"
@@ -112,9 +115,15 @@ export class HumanLayerRpc {
    * `follow` marks a read that only follows HumanLayer's rows, as a polling
    * feed does every few seconds. It changes nothing there, so it does not
    * wait at the owner gate, which would cost the authority a round per poll.
+   * `retry: false` sends a write that is not safe to send twice once: a lost
+   * reply or a 5xx is `unreachable` at once, and the caller reads what
+   * happened. A 401 is still refreshed and sent again, as HumanLayer refused
+   * it before doing anything.
    */
-  async call<S extends TSchema>(procedure: Procedure, input: unknown, output: S, signal: AbortSignal, options: { follow?: boolean } = {}): Promise<Static<S>> {
+  async call<S extends TSchema>(procedure: Procedure, input: unknown, output: S, signal: AbortSignal,
+    options: { follow?: boolean; retry?: boolean } = {}): Promise<Static<S>> {
     const url = this.apiOrigin + procedurePath(procedure);
+    const retryable = options.retry === false ? 0 : RPC_RETRIES;
     let refreshed = false;
     for (let retries = 0; ;) {
       if (options.follow === true) signal.throwIfAborted(); else await this.admitted(signal);
@@ -124,7 +133,7 @@ export class HumanLayerRpc {
         reply = await post(url, { json: input }, { authorization: `Bearer ${token}` }, signal,
           { ...(this.options.fetch === undefined ? {} : { fetch: this.options.fetch }), ...(this.options.timeoutMs === undefined ? {} : { timeoutMs: this.options.timeoutMs }) });
       } catch (error) {
-        if (error instanceof HumanLayerError && error.kind === "unreachable" && retries < RPC_RETRIES) { await this.pause(retries++, signal); continue; }
+        if (error instanceof HumanLayerError && error.kind === "unreachable" && retries < retryable) { await this.pause(retries++, signal); continue; }
         throw error;
       }
       if (reply.status === 401) {
@@ -134,8 +143,8 @@ export class HumanLayerRpc {
         continue;
       }
       if (transientStatus(reply.status)) {
-        if (retries < RPC_RETRIES) { await this.pause(retries++, signal); continue; }
-        throw new HumanLayerError("unreachable", `HumanLayer answered ${procedure} with HTTP ${reply.status} after ${RPC_RETRIES} retries`);
+        if (retries < retryable) { await this.pause(retries++, signal); continue; }
+        throw new HumanLayerError("unreachable", `HumanLayer answered ${procedure} with HTTP ${reply.status} after ${retries} retries`);
       }
       if (reply.status < 200 || reply.status > 299) {
         const refusal = Check(ApiRefusal, reply.body) ? reply.body : undefined;

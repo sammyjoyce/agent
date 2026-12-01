@@ -49,6 +49,7 @@ const COLUMN_TYPES: Record<string, string> = Object.fromEntries([
   ...["created_at", "updated_at", "last_seen", "last_updated_at", "responded_at", "file_size_bytes"].map((column) => [column, "int8"]),
   ...["archived", "is_draft", "slack_notifications_muted", "is_deleted"].map((column) => [column, "bool"]),
   ...["tool_input", "frontmatter", "capabilities"].map((column) => [column, "jsonb"]),
+  ["num_events", "int4"],
 ]);
 type LogEntry = { operation: "insert" | "update" | "delete"; key: string; value: Row };
 type Shape = { handle: string; log: LogEntry[] };
@@ -86,8 +87,14 @@ export class HumanLayerMock {
   readonly queuedMessages: { session_id: string; content: string; deliver_on_interrupt: boolean; status: "pending" | "delivered" }[] = [];
   /** Seconds a device sign-in code stays valid. */
   deviceCodeSeconds = 300;
-  /** `listPullRequestBranches` replies by task ID; a task without one has no branches. */
+  /** `listPullRequestBranches` replies by task ID; a task without one has no branches. A merge changes the pull request in place. */
   readonly pullRequests = new Map<string, unknown>();
+  /** Merges `pullRequests.mutate` performed. */
+  readonly merges: { taskId: string; number: number; method: string }[] = [];
+  /** Set, the next merge loses its reply: it answers 502 after merging, or after doing nothing when `merged` is false. */
+  mergeFault: { merged: boolean } | undefined;
+  /** `listPullRequestBranches` answers 503 while set. */
+  pullRequestsDown = false;
   /** Electric answers every shape request with 503 while set. */
   electricDown = false;
   /** The `sync.v2.*` procedures answer 503 while set. */
@@ -310,7 +317,9 @@ export class HumanLayerMock {
           return { status: 200, body: { kind: "queued", transactionId } };
         }
         if (active) this.queuedMessages.push({ session_id: sessionId, content, deliver_on_interrupt: true, status: "pending" });
-        this.patch("sessions", sessionId, active ? { status: "interrupt_requested" } : { status: "resuming", prompt: content });
+        // v2/continue.ts counts the user's message as an event of the session.
+        this.patch("sessions", sessionId, active ? { status: "interrupt_requested" }
+          : { status: "resuming", prompt: content, num_events: Number(session.num_events ?? 0) + 1 });
         return { status: 200, body: { kind: "continued", transactionId } };
       },
       // sessions/interrupt.ts: only an active session, and a `message` is queued to deliver once the interrupt lands.
@@ -337,8 +346,58 @@ export class HumanLayerMock {
           last_updated_at: String(Date.now()), organization_id: ORGANIZATION_ID });
         return { status: 200, body: { artifactId: id, transactionId: "tx-" + randomUUID(), created: existing === undefined } };
       },
-      "/rpc/api/v1/integrations/github/pullRequests/listPullRequestBranches": ({ body }) =>
-        ({ status: 200, body: this.pullRequests.get(String(body.taskId)) ?? { branches: [] } }),
+      "/rpc/api/v1/integrations/github/pullRequests/listPullRequestBranches": ({ body }) => this.pullRequestsDown ? refusal(503, "SERVICE_UNAVAILABLE", "Unavailable")
+        : { status: 200, body: this.pullRequests.get(String(body.taskId)) ?? { branches: [] } },
+      // approvals/resolve.effect.ts: idempotent once answered; a denial's comment becomes the agent's feedback; a session with none left runs again.
+      "/rpc/api/v1/approvals/resolve": ({ body }) => {
+        const approvalId = String(body.approvalId), approval = this.approvals.get(approvalId);
+        if (approval === undefined) return refusal(404, "NOT_FOUND", "Not found");
+        const reply = { status: 200, body: { success: true, transactionId: "tx-" + randomUUID() } };
+        if (approval.status !== "pending") return reply;
+        const comment = typeof body.comment === "string" ? body.comment : null;
+        this.patch("approvals", approvalId, { status: body.decision === "approve" ? "approved" : "denied", responded_at: String(Date.now()),
+          comment: body.decision === "deny" && comment !== null ? `The user denied this tool call with feedback: ${comment}` : comment });
+        const sessionId = String(approval.session_id);
+        const waiting = [...this.approvals.values()].some((row) => row.session_id === sessionId && row.status === "pending");
+        if (!waiting && this.sessions.get(sessionId)?.status === "needs_approval") this.patch("sessions", sessionId, { status: "running" });
+        return reply;
+      },
+      // sessions/update.ts: a new mode approves the pending approvals it covers.
+      "/rpc/api/v1/sessions/update": ({ body }) => {
+        const sessionId = String(body.sessionId);
+        if (!this.sessions.has(sessionId)) return refusal(404, "NOT_FOUND", "Not found");
+        if (typeof body.permissionsMode === "string") {
+          const mode = body.permissionsMode;
+          this.patch("sessions", sessionId, { permissions_mode: mode });
+          for (const approval of [...this.approvals.values()]) {
+            if (approval.session_id !== sessionId || approval.status !== "pending") continue;
+            if (mode === "bypass" || (mode === "accept_edits" && ["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(String(approval.tool_name)))) {
+              this.patch("approvals", String(approval.id), { status: "approved", comment: `Auto-approved: permissions mode changed to ${mode}` });
+            }
+          }
+        }
+        return { status: 200, body: { success: true, transactionId: "tx-" + randomUUID() } };
+      },
+      // pull-requests/mutate.effect.ts: GitHub refuses a merge whose expected head is not the branch's.
+      "/rpc/api/v1/integrations/github/pullRequests/mutate": ({ body }) => {
+        const listed = this.pullRequests.get(String(body.taskId)) as { branches: { repoFullName: string; branch: string; pullRequest: Row | null }[] } | undefined;
+        const found = listed?.branches.find((branch) => branch.repoFullName === body.repoFullName && branch.branch === body.branch
+          && branch.pullRequest?.number === body.number);
+        if (found?.pullRequest === undefined || found.pullRequest === null) return refusal(404, "NOT_FOUND", "Not found");
+        const mutation = body.mutation as Record<string, unknown>;
+        if (mutation.type !== "merge") return refusal(400, "BAD_REQUEST", "The mock merges only");
+        // GitHub refuses a pull request that is no longer open, as it would a second merge.
+        if (found.pullRequest.state !== "open") return refusal(400, "BAD_REQUEST", "Pull Request is not mergeable");
+        if (mutation.expectedHeadSha !== found.pullRequest.headSha) return refusal(400, "BAD_REQUEST", "Head branch was modified. Review and try the merge again.");
+        const fault = this.mergeFault; this.mergeFault = undefined;
+        if (fault?.merged !== false) {
+          found.pullRequest = { ...found.pullRequest, state: "merged" };
+          this.merges.push({ taskId: String(body.taskId), number: Number(body.number), method: String(mutation.method) });
+        }
+        // A proxy that lost GitHub's answer replies 502, whether or not the merge happened.
+        if (fault !== undefined) return { status: 502, body: { error: "Bad Gateway" } };
+        return { status: 200, body: { pullRequest: found.pullRequest } };
+      },
     };
     return authenticated[request.path]?.(request) ?? refusal(404, "NOT_FOUND", "Not found");
   }
@@ -388,7 +447,7 @@ export class HumanLayerMock {
       workflow_type: body.workflowType, archived: false, is_draft: false, resource_owner_user_id: USER_ID, slack_notifications_muted: false,
       organization_id: ORGANIZATION_ID, created_at: now, updated_at: now });
     this.put("sessions", { id: first.id, task_id: taskId, host_id: first.hostId, status: "ready_for_launch", title: first.title,
-      permissions_mode: first.permissionsMode, error_message: null, coding_agent: first.codingAgent, archived: false, created_at: now, updated_at: now });
+      permissions_mode: first.permissionsMode, error_message: null, coding_agent: first.codingAgent, archived: false, num_events: 1, created_at: now, updated_at: now });
     return { status: 200, body: { result: "created", transactionId: "tx-" + randomUUID(), taskId, workspaceId: String(body.workspaceId), sessionId: String(first.id) } };
   }
 }

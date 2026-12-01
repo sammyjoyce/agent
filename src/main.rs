@@ -633,6 +633,18 @@ fn runtime_script(explicit: Option<PathBuf>) -> PathBuf {
         })
 }
 
+/// The origin an input from this command line carries: `cli`, a person at a
+/// terminal, unless an actor's effect started this process. The executor sets
+/// the actor's conversation in the environment of every program an actor runs,
+/// main's own included, so a `beep-boop chat` or `tasks send` a task or turn
+/// runs is that actor's message, never the user's, and carries no origin. Only
+/// a turn with an origin may approve, merge or change permissions in HumanLayer.
+fn cli_origin() -> Option<agent_cli::protocol::InputOrigin> {
+    env::var_os(agent_cli::host::ACTOR_CONVERSATION_ENV)
+        .is_none()
+        .then_some(agent_cli::protocol::InputOrigin::Cli)
+}
+
 fn task_message_sender() -> Result<Option<String>> {
     let value = match env::var(agent_cli::host::ACTOR_CONVERSATION_ENV) {
         Ok(value) => value,
@@ -1167,6 +1179,12 @@ async fn run(
         .await;
     }
     if matches!(action, Action::Rpc) {
+        // The relay copies a client's frames as sent, origin included, so a
+        // program an actor runs could start a turn that reads as the user's.
+        ensure!(
+            env::var_os(agent_cli::host::ACTOR_CONVERSATION_ENV).is_none(),
+            "beep-boop rpc relays frames as sent, so an actor's program may not use it; send a task's message with `beep-boop tasks send`"
+        );
         ensure!(
             coordinator.is_none(),
             "RPC must run on the selected coordinator"
@@ -1334,9 +1352,7 @@ async fn run(
             } => {
                 let sender_conversation_id = task_message_sender()?;
                 RuntimeCommand::TaskInput {
-                    origin: sender_conversation_id
-                        .is_none()
-                        .then_some(agent_cli::protocol::InputOrigin::Cli),
+                    origin: cli_origin(),
                     sender_conversation_id,
                     task_id,
                     input_id: input_id.unwrap_or_else(uuid::Uuid::new_v4).to_string(),
@@ -1601,7 +1617,7 @@ async fn run(
                 }
                 let context = main_input_context(&rex, &cwd).await?;
                 RuntimeCommand::SidechatInput {
-                    origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                    origin: cli_origin(),
                     conversation_id: resolved.conversation_id,
                     input_id: uuid::Uuid::new_v4().to_string(),
                     input,
@@ -1626,7 +1642,7 @@ async fn run(
                 }
                 let context = main_input_context(&rex, &cwd).await?;
                 RuntimeCommand::ConversationInput {
-                    origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                    origin: cli_origin(),
                     conversation_id,
                     input_id: uuid::Uuid::new_v4().to_string(),
                     input,
@@ -1982,7 +1998,7 @@ async fn run(
                             PlainTarget::Sidechat(sc) => {
                                 let context = main_input_context(&rex, &cwd).await?;
                                 let command = RuntimeCommand::SidechatInput {
-                                    origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                                    origin: cli_origin(),
                                     conversation_id: sc.conversation_id.clone(),
                                     input_id: uuid::Uuid::new_v4().to_string(),
                                     input: line,
@@ -2004,7 +2020,7 @@ async fn run(
                             PlainTarget::Conversation(id) => {
                                 let context = main_input_context(&rex, &cwd).await?;
                                 let command = RuntimeCommand::ConversationInput {
-                                    origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                                    origin: cli_origin(),
                                     conversation_id: id.clone(),
                                     input_id: uuid::Uuid::new_v4().to_string(),
                                     input: line,
@@ -2576,7 +2592,7 @@ async fn submit_queued(
         write_command(
             writer,
             &RuntimeCommand::SubmitInput {
-                origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                origin: cli_origin(),
                 input_id: input.id,
                 input: input.input.text,
                 attachments: (!input.input.attachments.is_empty())
@@ -3310,7 +3326,7 @@ fn selected_input(
             chat_view::control(
                 client,
                 RuntimeCommand::ConversationInput {
-                    origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                    origin: cli_origin(),
                     conversation_id: admission.conversation_id.clone(),
                     input_id: admission.id.clone(),
                     input: admission.text.clone(),
@@ -5206,7 +5222,7 @@ async fn chat_command(
         .command(description.to_owned()));
     }
     Ok(RuntimeCommand::Chat {
-        origin: Some(agent_cli::protocol::InputOrigin::Cli),
+        origin: cli_origin(),
         input,
         attachments: None,
         input_id: None,
@@ -5570,7 +5586,7 @@ async fn request_presented(
                                 ui.handle.pending_composer(input_id.clone(), &input, mode)?;
                                 ui.submitted.push_back(QueuedInput {id:input_id.clone(), input:input.clone(), mode});
                                 write_command(&mut *wire.writer, &RuntimeCommand::SubmitInput {
-                                    origin: Some(agent_cli::protocol::InputOrigin::Cli), input_id, input: input.text, attachments: (!input.attachments.is_empty()).then_some(input.attachments), mode }).await?;
+                                    origin: cli_origin(), input_id, input: input.text, attachments: (!input.attachments.is_empty()).then_some(input.attachments), mode }).await?;
                             } else { ui.enqueue(input, mode)?; }
                         }
                     }
@@ -5698,7 +5714,7 @@ async fn request_presented(
                         }
                     } else if !line.trim().is_empty() {
                         write_command(&mut *wire.writer, &RuntimeCommand::SubmitInput {
-                            origin: Some(agent_cli::protocol::InputOrigin::Cli),
+                            origin: cli_origin(),
                             input_id: uuid::Uuid::new_v4().to_string(), input: line, attachments:None, mode: InputMode::Steer,
                         }).await?;
                     }

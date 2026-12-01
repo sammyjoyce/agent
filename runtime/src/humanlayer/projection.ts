@@ -47,11 +47,36 @@ function newest<T>(rows: readonly T[], at: (row: T) => string | number): T | und
 }
 function epochMs(value: string | number): number { return Number(value); }
 
-/** What a task's row says, or that it has left Active Work. */
+/** What a task's row says, or that it has left Active Work. `review` is the document an idle structured task waits on the owner to read. */
 export type TaskState =
-  | { status: ActiveWorkStatus; detail: string | undefined; session: SessionRow; pending_approval_id?: string }
+  | { status: ActiveWorkStatus; detail: string | undefined; session: SessionRow; pending_approval_id?: string; review?: ArtifactRow }
   | { status: "done"; reason: "idle" | "pull_request_open"; session: SessionRow }
   | { status: "no_session" };
+
+/**
+ * Something the user is told once. The key says whether they were: a
+ * restart replays every row, and the action ledger holds the keys already
+ * announced. An approval is keyed by its ID; a reviewable artifact by its ID
+ * and content, so a rewritten document is news again. A failure and a
+ * completion are keyed by the session's run, its ID and event count, so a
+ * task continued after one is news again when that run fails or finishes.
+ */
+export type Transition =
+  | { key: `approval:${string}`; kind: "approval_pending"; approval: ApprovalRow; task: TaskRow; session: SessionRow | undefined }
+  | { key: `artifact:${string}:${string}`; kind: "artifact_reviewable"; artifact: ArtifactRow; task: TaskRow; session: SessionRow }
+  | { key: `session:${string}:${string}:${number}`; kind: "session_failed" | "session_lost"; session: SessionRow; task: TaskRow }
+  | { key: `task:${string}:completed:${string}:${number}`; kind: "task_completed"; reason: "idle" | "pull_request_open"; session: SessionRow; task: TaskRow };
+
+/**
+ * Whose tasks are announced, and from when: the signed-in user, and when this
+ * coordinator first followed HumanLayer, so what happened before it did is
+ * never announced. A pending approval is announced whenever it began: it
+ * still waits on the user. Absent until every table the rules read holds a
+ * whole snapshot, so a half-read table never reads as news.
+ */
+export type AnnounceScope = { owner: string; since: number };
+
+function after(at: string | number, since: number): boolean { return BigInt(at) > BigInt(Math.floor(since)); }
 
 /** Whether a structured task has an open pull request, as last read for its idle session. */
 type PullRequestState = { key: string; opened: boolean; checked_at: number } | { key: string; failed_at: number };
@@ -96,19 +121,59 @@ export class HumanLayerProjection {
   private spells = 0;
   /** Sessions, approvals and artifacts by task, built on first read after a change. */
   private byTask: { sessions: Map<string, SessionRow[]>; approvals: Map<string, ApprovalRow[]>; artifacts: Map<string, ArtifactRow[]> } | undefined;
+  /** Transition keys the bridge has settled in this process; a restart forgets them, and the ledger answers instead. */
+  private readonly settledKeys = new Set<string>();
 
   constructor(private readonly appOrigin: string) {}
 
-  apply<N extends ShapeName>(shape: N, changes: readonly ShapeChange<ShapeRow<N>>[]): void {
-    if (changes.length === 0) return;
-    const rows = this.table(shape) as Map<string, ShapeRow<N>>;
-    for (const change of changes) {
-      if (change.type === "delete") rows.delete(change.key);
-      else rows.set(change.key, change.value);
-      if (shape === "sessions") this.trackIdle(change as ShapeChange<SessionRow>);
+  /**
+   * Takes a shape's changes and returns what is now news for `scope`: every
+   * transition that holds and has not been settled. Without a scope it only
+   * takes the rows. A transition stays news until `settle(key)`, so one whose
+   * announcement failed comes back on the next call.
+   */
+  apply<N extends ShapeName>(shape: N, changes: readonly ShapeChange<ShapeRow<N>>[], scope?: AnnounceScope): Transition[] {
+    if (changes.length > 0) {
+      const rows = this.table(shape) as Map<string, ShapeRow<N>>;
+      for (const change of changes) {
+        if (change.type === "delete") rows.delete(change.key);
+        else rows.set(change.key, change.value);
+        if (shape === "sessions") this.trackIdle(change as ShapeChange<SessionRow>);
+      }
+      this.byTask = undefined;
     }
-    this.byTask = undefined;
+    return scope === undefined ? [] : this.transitions(scope);
   }
+
+  /** Every transition that holds for the owner's tasks and is not settled, in task order. */
+  transitions(scope: AnnounceScope): Transition[] {
+    const found: Transition[] = [];
+    for (const task of this.ownTasks(scope.owner)) {
+      for (const approval of this.grouped().approvals.get(task.id) ?? []) {
+        if (approval.status === "pending") {
+          found.push({ key: `approval:${approval.id}`, kind: "approval_pending", approval, task, session: this.sessions.get(approval.session_id) });
+        }
+      }
+      const latest = this.sessionsOf(task.id)[0];
+      if (latest === undefined) continue;
+      if ((latest.status === "failed" || latest.status === "lost") && after(latest.updated_at, scope.since)) {
+        found.push({ key: `session:${latest.id}:${latest.status}:${latest.num_events}`, kind: latest.status === "failed" ? "session_failed" : "session_lost",
+          session: latest, task });
+      }
+      const state = this.state(task);
+      if (state.status === "done" && after(state.session.updated_at, scope.since)) {
+        found.push({ key: `task:${task.id}:completed:${state.session.id}:${state.session.num_events}`, kind: "task_completed", reason: state.reason,
+          session: state.session, task });
+      } else if (state.status === "waiting_owner" && state.review !== undefined && after(state.review.last_updated_at, scope.since)) {
+        found.push({ key: `artifact:${state.review.id}:${state.review.content_hash}`, kind: "artifact_reviewable", artifact: state.review,
+          session: state.session, task });
+      }
+    }
+    return found.filter((transition) => !this.settledKeys.has(transition.key));
+  }
+
+  /** The bridge has announced this transition, or found it announced: it is no longer news in this process. */
+  settle(key: string): void { this.settledKeys.add(key); }
 
   /** A session that goes idle starts a spell; one that stays idle keeps it; one that leaves idle or goes away ends it. */
   private trackIdle(change: ShapeChange<SessionRow>): void {
@@ -195,6 +260,7 @@ export class HumanLayerProjection {
   }
 
   task(taskId: string): TaskRow | undefined { return this.tasks.get(taskId); }
+  session(sessionId: string): SessionRow | undefined { return this.sessions.get(sessionId); }
 
   /** A task's sessions that ran or will run, newest first. */
   sessionsOf(taskId: string): SessionRow[] {
@@ -255,7 +321,7 @@ export class HumanLayerProjection {
       return typeof type === "string" && REVIEWABLE_ARTIFACTS[type] !== undefined && BigInt(artifact.last_updated_at) >= BigInt(latest.created_at);
     });
     if (review !== undefined) {
-      return { status: "waiting_owner", detail: `${REVIEWABLE_ARTIFACTS[String(review.frontmatter?.type)] ?? review.file_name} ready for review`, session: latest };
+      return { status: "waiting_owner", detail: `${REVIEWABLE_ARTIFACTS[String(review.frontmatter?.type)] ?? review.file_name} ready for review`, session: latest, review };
     }
     return { status: "waiting_external", detail: "Idle, no pull request yet", session: latest };
   }
