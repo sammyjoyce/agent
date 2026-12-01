@@ -26,16 +26,20 @@ function sanitize(text: string): string {
     .slice(0, MAX_TEXT);
 }
 
-function describeSingleError(error: unknown): string | undefined {
+function describeSingleError(error: unknown, seen: Set<unknown> = new Set(), depth = 0): string | undefined {
+  if (depth >= 4) return undefined;
   if (typeof error === "string") return error.trim().length > 0 ? error.trim() : undefined;
-  if (error === null || typeof error !== "object") return undefined;
+  if (error === null || typeof error !== "object" || seen.has(error)) return undefined;
+  seen.add(error);
   const record = error as { readonly code?: unknown; readonly message?: unknown; readonly errors?: unknown };
   const code = typeof record.code === "string" && record.code.length > 0 ? record.code : undefined;
   const message = typeof record.message === "string" && record.message.trim().length > 0 ? record.message.trim() : undefined;
   if (code !== undefined && message !== undefined && !message.includes(code)) return `${code}: ${message}`;
   if (message !== undefined) return message;
   if (Array.isArray(record.errors) && record.errors.length > 0) {
-    const inner = record.errors.map(describeSingleError).filter((part): part is string => part !== undefined);
+    const inner = record.errors
+      .map((item) => describeSingleError(item, seen, depth + 1))
+      .filter((part): part is string => part !== undefined);
     if (inner.length > 0) {
       const joined = [...new Set(inner)].join("; ");
       return code !== undefined && !joined.includes(code) ? `${code}: ${joined}` : joined;
@@ -45,18 +49,25 @@ function describeSingleError(error: unknown): string | undefined {
 }
 
 function describeCause(error: unknown): string | undefined {
-  const parts: string[] = [];
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < 4 && current !== undefined && current !== null && !seen.has(current); depth += 1) {
-    seen.add(current);
-    const described = describeSingleError(current);
-    if (described !== undefined) parts.push(described);
-    if (typeof current === "object") current = (current as { readonly cause?: unknown }).cause;
-    else break;
+  try {
+    const parts: string[] = [];
+    const seen = new Set<unknown>();
+    let current: unknown = error;
+    for (let depth = 0; depth < 4 && current !== undefined && current !== null && !seen.has(current); depth += 1) {
+      const described = describeSingleError(current, seen, 0);
+      if (described !== undefined) parts.push(described);
+      if (typeof current === "object") {
+        seen.add(current);
+        current = (current as { readonly cause?: unknown }).cause;
+      } else {
+        break;
+      }
+    }
+    if (parts.length === 0) return undefined;
+    return sanitize(parts.join(" -> "));
+  } catch {
+    return undefined;
   }
-  if (parts.length === 0) return undefined;
-  return sanitize(parts.join(" -> "));
 }
 
 /** Private bounded failover retry log under `<state>/diagnostics/failover.jsonl`. Diagnostics never block retries. */
@@ -66,20 +77,21 @@ export class FailoverDiagnostics {
   constructor(private readonly state: string) {}
 
   recordRetry(failure: AuthorityRetryFailure): Promise<void> {
-    const cause = describeCause(failure.error.cause);
-    const record: FailoverRetryRecord = {
-      version: 1,
-      time_ms: Date.now(),
-      kind: "authority_retry",
-      operation: failure.operation,
-      attempt: failure.attempt,
-      suppressed: failure.suppressed,
-      next_wait_ms: failure.nextWaitMs,
-      ...(failure.error.status === undefined ? {} : { status: failure.error.status }),
-      error: sanitize(failure.error.message),
-      ...(cause === undefined ? {} : { cause }),
-    };
+    const timeMs = Date.now();
     const writing = this.writing.then(async () => {
+      const cause = describeCause(failure.error.cause);
+      const record: FailoverRetryRecord = {
+        version: 1,
+        time_ms: timeMs,
+        kind: "authority_retry",
+        operation: failure.operation,
+        attempt: failure.attempt,
+        suppressed: failure.suppressed,
+        next_wait_ms: failure.nextWaitMs,
+        ...(failure.error.status === undefined ? {} : { status: failure.error.status }),
+        error: sanitize(failure.error.message),
+        ...(cause === undefined ? {} : { cause }),
+      };
       const directory = join(this.state, "diagnostics");
       await mkdir(directory, { recursive: true, mode: 0o700 });
       await chmod(directory, 0o700);
