@@ -5,7 +5,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Storage } from "@earendil-works/pi-durable";
 import { openConversationDatabase } from "../conversation-database.js";
 import { OWNER_FENCED_EXIT } from "../generated/owner-fenced-exit.js";
-import type { AuthorityLink } from "./authority-link.js";
+import type { AuthorityLink, AuthorityRetryFailure } from "./authority-link.js";
+import { FailoverDiagnostics } from "./failover-diagnostics.js";
 import { ConfirmGate, type OwnerGate } from "./owner-gate.js";
 import { openReplicatedStorage, OwnerFenced, type LogWriter } from "./replicated-storage.js";
 import { cleanRetainedFiles } from "./retained-files.js";
@@ -28,6 +29,7 @@ export type Ownership =
     readonly storage: Storage;
     readonly log: LogWriter;
     readonly gate: OwnerGate;
+    readonly onRetry: (failure: AuthorityRetryFailure) => void;
   };
 
 export type ReplicatedOwnership = Extract<Ownership, { kind: "replicated" }>;
@@ -50,15 +52,17 @@ export interface ReplicatedOwnershipOptions {
  */
 export async function openReplicatedOwnership({ session, stateDirectory, onFenced, signal }: ReplicatedOwnershipOptions): Promise<ReplicatedOwnership> {
   const { link, holder, epoch } = await ownerSession(session, { signal });
+  const diagnostics = new FailoverDiagnostics(stateDirectory);
+  const onRetry = (failure: AuthorityRetryFailure) => { void diagnostics.recordRetry(failure); };
   const database = await ScopedDatabase.over(await openConversationDatabase(join(stateDirectory, "session.sqlite")));
-  const { storage, log } = await openReplicatedStorage({ database, link, holder, epoch, stateDirectory, onFenced, signal });
+  const { storage, log } = await openReplicatedStorage({ database, link, holder, epoch, stateDirectory, onFenced, onRetry, signal });
   // The catch-up has given every logged file its name, so a temporary file or
   // an unfinished upload that remains is one no log entry names.
   try { await cleanRetainedFiles(stateDirectory); }
   catch (error) { await storage.close(BACKGROUND_CONTEXT).catch(() => {}); throw error; }
-  const gate = new ConfirmGate({ link, holder, epoch, onFenced });
+  const gate = new ConfirmGate({ link, holder, epoch, onFenced, onRetry });
   void watchOwner(gate, signal);
-  return { kind: "replicated", link, holder, epoch, storage, log, gate };
+  return { kind: "replicated", link, holder, epoch, storage, log, gate, onRetry };
 }
 
 /** An unreachable authority changes nothing: the gate waits it out, and the next check follows its answer. */

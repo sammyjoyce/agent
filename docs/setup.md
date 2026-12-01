@@ -984,6 +984,9 @@ Failures before the listener opens are recorded in `diagnostics/startup.jsonl`.
 It retains initialization stages, durations and native numeric failure codes
 without SQL, paths or error payloads, capped at 64 KiB. A restart loop can be a
 storage failure; preserve the database and its WAL before attempting recovery.
+Replicated coordinators record rate-limited authority retry failures in
+`diagnostics/failover.jsonl`, capped at 64 KiB, so a stuck startup or stalled
+commit reports why the authority did not answer.
 
 `diagnostics/retention.json` records the policy, expiry watermark and cumulative
 timestamp bounds of capacity evictions, including uncertain timestamp coverage.

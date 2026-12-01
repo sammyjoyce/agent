@@ -1,7 +1,7 @@
 import { open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { REPLICATED_FILE_ROOTS } from "../generated/replicated-file-roots.js";
-import { repeatUntilAnswered } from "./authority-link.js";
+import { repeatUntilAnswered, type AuthorityRetryFailure } from "./authority-link.js";
 import { isStatePath } from "./authority-wire.js";
 import { sha256Hex } from "./log-entry.js";
 import type { LogWriter, StagedFile } from "./replicated-storage.js";
@@ -49,21 +49,25 @@ export class LocalFiles implements RetainedFiles {
 export class ReplicatedFiles implements RetainedFiles {
   readonly stateDirectory: string;
   readonly #log: LogWriter;
-  readonly #options: Pick<LogFollower, "link" | "signal">;
+  readonly #options: Pick<LogFollower, "link" | "signal"> & { readonly onRetry?: (failure: AuthorityRetryFailure) => void };
 
   /** `options` are the ones the owner's storage opened with, so the log and these files share one state directory. */
-  constructor(log: LogWriter, options: Pick<LogFollower, "link" | "stateDirectory" | "signal">) {
+  constructor(log: LogWriter, options: Pick<LogFollower, "link" | "stateDirectory" | "signal"> & { readonly onRetry?: (failure: AuthorityRetryFailure) => void }) {
     this.#log = log; this.#options = options; this.stateDirectory = options.stateDirectory;
   }
 
   write(files: readonly RetainedWrite[]): Promise<void> {
     return writeRetained(this.stateDirectory, files, async (publishing) => {
-      const { link, signal } = this.#options;
+      const { link, signal, onRetry } = this.#options;
       const staged: StagedFile[] = [];
       for (const file of publishing) {
         const bytes = file.bytes ?? await readFile(file.staged);
         const sha256 = sha256Hex(bytes);
-        await repeatUntilAnswered(() => link.putBlob(sha256, bytes), signal);
+        await repeatUntilAnswered(() => link.putBlob(sha256, bytes), {
+          ...(signal === undefined ? {} : { signal }),
+          operation: "put_blob",
+          ...(onRetry === undefined ? {} : { onRetry }),
+        });
         staged.push({ record: { path: file.path, sha256, size: bytes.byteLength }, staged: file.staged });
       }
       await this.#log.appendFiles(staged);

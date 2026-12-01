@@ -1,5 +1,5 @@
 import type { AuthorityReply } from "../generated/AuthorityReply.js";
-import { repeatUntilAnswered, type AuthorityLink } from "./authority-link.js";
+import { repeatUntilAnswered, type AuthorityLink, type AuthorityRetryFailure } from "./authority-link.js";
 import { OwnerFenced } from "./replicated-storage.js";
 
 /** What an owner asks before it starts an effect outside its own state. */
@@ -19,6 +19,7 @@ export interface ConfirmGateOptions {
   readonly epoch: number;
   /** Called once, where the refusal is read, before any waiter is rejected. */
   readonly onFenced: (error: OwnerFenced) => void;
+  readonly onRetry?: (failure: AuthorityRetryFailure) => void;
 }
 
 interface Waiter {
@@ -96,8 +97,12 @@ export class ConfirmGate implements OwnerGate {
 
   /** `confirm` writes nothing, so repeating it after a lost exchange is safe. */
   #confirm(signal: AbortSignal): Promise<AuthorityReply> {
-    const { link, holder, epoch } = this.#options;
-    return repeatUntilAnswered(() => link.command({ op: "confirm", holder, epoch }), signal);
+    const { link, holder, epoch, onRetry } = this.#options;
+    return repeatUntilAnswered(() => link.command({ op: "confirm", holder, epoch }), {
+      signal,
+      operation: "confirm",
+      ...(onRetry === undefined ? {} : { onRetry }),
+    });
   }
 }
 

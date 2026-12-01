@@ -5,7 +5,7 @@ import type { AuthorityState } from "../generated/AuthorityState.js";
 import type { BatchBody } from "../generated/BatchBody.js";
 import type { FileRecord } from "../generated/FileRecord.js";
 import type { LogEntry } from "../generated/LogEntry.js";
-import { repeatUntilAnswered, type AuthorityLink } from "./authority-link.js";
+import { repeatUntilAnswered, type AuthorityLink, type AuthorityRetryFailure } from "./authority-link.js";
 import { commitBatch, commitLoggedBatch, INLINE_BATCH_LIMIT_BYTES, logEntryDigest, parseBatch, sha256Hex, versions } from "./log-entry.js";
 import type { ScopedDatabase } from "./scoped-database.js";
 import { followLog, publishFiles, removePaths, replicatedFilePath, type LogFollower } from "./standby.js";
@@ -54,6 +54,7 @@ export interface ReplicatedStorageOptions extends LogFollower {
    * and keeps the process alive, so the throw alone can be swallowed.
    */
   readonly onFenced: (error: OwnerFenced) => void;
+  readonly onRetry?: (failure: AuthorityRetryFailure) => void;
 }
 
 function fenced(options: Pick<ReplicatedStorageOptions, "onFenced">, reason: OwnerFenced["reason"], state: AuthorityState | null): OwnerFenced {
@@ -166,13 +167,17 @@ class OwnerLog implements LogWriter {
 
   async #append({ files, removed, batch }: { readonly files: readonly StagedFile[]; readonly removed: readonly string[];
     readonly batch: { readonly piSeq: number; readonly json: string } | null }): Promise<number> {
-    const { link, holder, epoch, signal } = this.#options;
+    const { link, holder, epoch, signal, onRetry } = this.#options;
     const body = { at: this.#head + 1, epoch, versions: await versions(), files: files.map(({ record }) => record), removed: [...removed],
       batch: batch === null ? null : { pi_seq: batch.piSeq, body: await this.#batchBody(batch.json) } };
     const entry: LogEntry = { ...body, digest: logEntryDigest(body) };
     // The authority takes a repeated append from the current owner as the same
     // append, so a repeat after a lost exchange is safe.
-    const reply = await repeatUntilAnswered(() => link.command({ op: "append", holder, entry }), signal);
+    const reply = await repeatUntilAnswered(() => link.command({ op: "append", holder, entry }), {
+      ...(signal === undefined ? {} : { signal }),
+      operation: "append",
+      ...(onRetry === undefined ? {} : { onRetry }),
+    });
     if (reply.result === "accepted") return entry.at;
     if (reply.reason === "sealed" || reply.reason === "fenced") throw fenced(this.#options, reply.reason, reply.state);
     throw new Error(`The authority refused log entry ${entry.at} as ${reply.reason}: this owner's head is ${this.#head}, and the authority's is ${reply.state?.head ?? "unknown"}`);
@@ -182,7 +187,12 @@ class OwnerLog implements LogWriter {
     const bytes = Buffer.from(json, "utf8");
     if (bytes.byteLength <= INLINE_BATCH_LIMIT_BYTES) return { kind: "inline", json };
     const sha256 = sha256Hex(bytes);
-    await repeatUntilAnswered(() => this.#options.link.putBlob(sha256, bytes), this.#options.signal);
+    const { signal, onRetry } = this.#options;
+    await repeatUntilAnswered(() => this.#options.link.putBlob(sha256, bytes), {
+      ...(signal === undefined ? {} : { signal }),
+      operation: "put_blob",
+      ...(onRetry === undefined ? {} : { onRetry }),
+    });
     return { kind: "blob", sha256, size: bytes.byteLength };
   }
 
