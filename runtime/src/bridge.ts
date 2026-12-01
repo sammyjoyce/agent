@@ -37,7 +37,7 @@ import { createResourceTools, ResourceStore } from "./resources.js";
 import { createSidechatTools, sidechatInstructions, SidechatStore } from "./sidechats.js";
 import { BrowserStore, createBrowserTools } from "./browser.js";
 import { createRexTools, rexServerFromEnv, taskRexActors, type RexTools } from "./rex.js";
-import { activity, history, toolDetails } from "./transcript.js";
+import { activity, cardMessage, history, toolDetails } from "./transcript.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 import type { SidechatSummary } from "./generated/SidechatSummary.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
@@ -61,6 +61,10 @@ import type { HumanLayerHandoff } from "./generated/HumanLayerHandoff.js";
 import type { Profile } from "./generated/Profile.js";
 import { HumanLayerBridge } from "./humanlayer/bridge.js";
 import { createHumanLayerTools } from "./humanlayer/tools.js";
+import { HumanLayerError } from "./humanlayer/rpc.js";
+import { actionCard, ActionEngine } from "./actions/engine.js";
+import { ActionLedger, type LedgerRecord } from "./actions/ledger.js";
+import type { HistoryMessage } from "./generated/HistoryMessage.js";
 
 // Defense-in-depth: never let the runtime or any child it spawns (MCP servers,
 // browser scripts, codemode workers) inherit a terminal's OSC 7577 token.
@@ -159,6 +163,34 @@ function publishToObservers(conversationId: string, event: RuntimeEventKind): vo
     }
   }
 }
+/**
+ * Observers and attached terminals that asked for card updates. A client
+ * that merges by audit ID gets a card's notice again on each change; one
+ * that does not would show each copy as another notice, so it gets the
+ * notice once, as it always did.
+ */
+const cardSubscribers = new Set<number>();
+/** A card's re-sent notice, to every view of its conversation that asked for card updates. */
+function publishCardMessage(conversationId: string, message: HistoryMessage): void {
+  const event = { type: "message", message } satisfies RuntimeEventKind;
+  if (conversationId === ROOT_CONVERSATION_ID.toString()) {
+    for (const [request, observer] of mainObservers) if (cardSubscribers.has(request)) observer.publish(event);
+  }
+  for (const [request, conversation] of activeConversations) {
+    if (conversation.id.toString() === conversationId && cardSubscribers.has(request) && !ending.has(request)) conversationViews.publish(request, event);
+  }
+}
+/** Re-sends a changed card's notice with the card as committed. */
+async function publishCard(harness: Harness, record: LedgerRecord): Promise<void> {
+  const card = actionCard(record), notice = record.notice;
+  if (card === undefined || notice === undefined) return;
+  try {
+    const message = await cardMessage(harness, notice, card);
+    if (message !== undefined) publishCardMessage(notice.conversation_id, message);
+  } catch (error) {
+    console.error(`An action card update could not be sent: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 function writeEvent(id: number, event: RuntimeEventKind): void {
   const write = event.type !== "text_delta" || mainObservers.has(id) || sidechatObservers.has(id);
   const encoded = encodeEvent(id, event);
@@ -224,7 +256,7 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
 type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; sidechats: SidechatStore; resources: ResourceStore; notifications: Notifications;
   histories: HistoryStore; catalog: ConversationCatalog; attachments: AttachmentStore; feedback: FeedbackStore; repairs: FeedbackDispatcher; background: BackgroundScheduler;
   telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; discovery: ToolDiscovery; serviceExecution: ActorExecution; goals: GoalStore; rexTools: RexTools | undefined;
-  humanlayer: HumanLayerBridge | undefined };
+  humanlayer: HumanLayerBridge | undefined; actions: ActionEngine };
 async function openApplication(): Promise<Application> {
   const storage = await openStorage();
   const registry = createRegistry();
@@ -239,7 +271,11 @@ async function openApplication(): Promise<Application> {
   try { return await startup.run("application_recovery", async () => {
   const sidechats = new SidechatStore(harness);
   const notifications = new Notifications(harness, registry, notificationConfig(), undefined, effectGate(ownership), sidechats);
-  const humanlayer = humanlayerHandoff === undefined ? undefined : new HumanLayerBridge(harness, humanlayerHandoff, { gate: effectGate(ownership) });
+  // One engine runs every action card, from a tap or a chat tool alike; a start fails what it finds mid-effect.
+  const actions = new ActionEngine(new ActionLedger(harness));
+  await actions.recover();
+  actions.watch((record) => { void publishCard(harness, record); });
+  const humanlayer = humanlayerHandoff === undefined ? undefined : new HumanLayerBridge(harness, humanlayerHandoff, { gate: effectGate(ownership), actions });
   const tasks = new TaskStore(harness, inference);
   tasks.useSidechats(sidechats);
   await startup.run("task_migration", () => tasks.prepare());
@@ -371,7 +407,7 @@ async function openApplication(): Promise<Application> {
   if (await notifications.start()) harness.resume();
   // A missing sign-in starts a device sign-in and posts its code in Main; nothing waits for it.
   void humanlayer?.start().catch(() => console.error("The HumanLayer bridge could not start; its tools report why when used."));
-  return { ...core, background, toolsets, startup, discovery, serviceExecution, goals, rexTools, humanlayer };
+  return { ...core, background, toolsets, startup, discovery, serviceExecution, goals, rexTools, humanlayer, actions };
   }); } catch (error) {
     await harness.close(BACKGROUND_CONTEXT).catch(() => {}); await discovery.close().catch(() => {}); await telemetry.close(); throw error;
   }
@@ -994,7 +1030,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       }
       case "read_conversation": {
         const application = await app();
-        for (const frame of await history(await application.tasks.conversation(command.conversation_id), command.cursor, application.histories)) emit(id, frame);
+        for (const frame of await history(await application.tasks.conversation(command.conversation_id), command.cursor, application.histories, application.actions)) emit(id, frame);
         break;
       }
       case "list_conversations": {
@@ -1023,7 +1059,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
           if (observation.closed) break;
           const conversation = await application.tasks.conversation(summary.conversation_id);
           if (observation.closed) break;
-          stopNotices = await watchMainNotices(application.harness, conversation, (event) => observation.publish(event));
+          stopNotices = await watchMainNotices(application.harness, conversation, (event) => observation.publish(event), application.actions);
           workingWatch = await watchConversationWorking(
             application.harness,
             conversation,
@@ -1048,7 +1084,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
             for (const event of await reconcileMainInput(conversation, input_id, application.harness, receiptWork) ?? []) observation.snapshot(event);
           }
           if (observation.closed) break;
-          for (const frame of await history(conversation, null, application.histories)) observation.snapshot(frame);
+          for (const frame of await history(conversation, null, application.histories, application.actions)) observation.snapshot(frame);
           if (!observation.open()) break;
           const work = await inspectMainWork(application.harness, conversation);
           if (work.type === "blocked") failure(id, "invalid_request", "Side chat paused. Worker/runtime update required before it can resume.");
@@ -1065,7 +1101,10 @@ async function handle(request: RuntimeRequest): Promise<void> {
         break;
       }
       case "attach_conversation": {
-        await conversationViews.attach(id, command.conversation_id, (event) => writeEvent(id, event), command.input_ids ?? []); break;
+        if (command.action_cards === true) cardSubscribers.add(id);
+        try { await conversationViews.attach(id, command.conversation_id, (event) => writeEvent(id, event), command.input_ids ?? []); }
+        finally { cardSubscribers.delete(id); }
+        break;
       }
       case "conversation_input": {
         await conversationViews.input(command, (operation) => hostRequests.call(id, operation), (event) => emit(id, event)); break;
@@ -1129,6 +1168,23 @@ async function handle(request: RuntimeRequest): Promise<void> {
         break;
       }
       case "list_resources": emit(id, { type: "resources", resources: await (await app()).resources.list() }); break;
+      case "resolve_action_card": {
+        // A tap: the person decided on the card itself, so no model turn runs. No origin is no one, and resolves nothing.
+        const { actions, harness } = await app();
+        let resolution;
+        try {
+          resolution = await actions.resolve(command.audit_id, command.decision, { origin: command.origin ?? null, confirmation: { kind: "tap" } });
+        } catch (error) {
+          if (error instanceof HumanLayerError) throw new TaskError(error.message);
+          throw error;
+        }
+        if (resolution.status === "refused") throw new TaskError(resolution.message);
+        const card = actionCard(resolution.record), notice = resolution.record.notice;
+        const message = card === undefined || notice === undefined ? undefined : await cardMessage(harness, notice, card);
+        if (message === undefined) throw new TaskError("The card was decided, but its notice could not be read");
+        emit(id, { type: "message", message });
+        break;
+      }
       case "collect_resources": emit(id, { type: "resources", resources: await (await app()).resources.collect(command.host_id, (operation) => hostRequests.call(id, operation)) }); break;
       case "search_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.search(command.query) }); break;
       case "read_task": {
@@ -1138,7 +1194,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       }
       case "read_history":
       case "read_tool_details": {
-        const { harness, tasks, histories } = await app();
+        const { harness, tasks, histories, actions } = await app();
         const taskId = command.task_id ?? null, agentId = command.agent_id ?? null;
         if (taskId === null && agentId !== null) throw new TaskError("Choose a task for agent history");
         const directConversationId = command.type === "read_tool_details" ? command.conversation_id : undefined;
@@ -1148,7 +1204,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
           : task === undefined ? await harness.root(BACKGROUND_CONTEXT)
           : await tasks.conversation(agentId === null ? task.conversation_id
             : task.agents.find((agent) => agent.id === agentId)?.conversation_id ?? "");
-        if (command.type === "read_history") for (const frame of await history(conversation, command.cursor, histories)) emit(id, frame);
+        if (command.type === "read_history") for (const frame of await history(conversation, command.cursor, histories, actions)) emit(id, frame);
         else emit(id, { type: "tool_details", details: await toolDetails(conversation, command.entry_id, command.call_id, histories) });
         break;
       }
@@ -1233,6 +1289,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "observe_main": {
         const observer = new Observation((event) => writeEvent(id, event));
         mainObservers.set(id, observer);
+        if (command.action_cards === true) cardSubscribers.add(id);
         let stopNotices: (() => void) | undefined;
         let workingWatch: WorkingWatch | undefined;
         let stopSources: (() => Promise<void>) | undefined;
@@ -1242,7 +1299,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
           if (observer.closed) break;
           const root = await application.harness.root(BACKGROUND_CONTEXT);
           if (observer.closed) break;
-          stopNotices = await watchMainNotices(application.harness, root, (event) => observer.publish(event));
+          stopNotices = await watchMainNotices(application.harness, root, (event) => observer.publish(event), application.actions);
           workingWatch = await watchConversationWorking(
             application.harness,
             root,
@@ -1259,7 +1316,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
             for (const event of await reconcileMainInput(root, input_id, application.harness, receiptWork) ?? []) observer.snapshot(event);
           }
           if (observer.closed) break;
-          for (const frame of await history(root, null, application.histories)) observer.snapshot(frame);
+          for (const frame of await history(root, null, application.histories, application.actions)) observer.snapshot(frame);
           if (observer.closed) break;
           if (command.task_graph === true) {
             stopTaskGraph = await observeTaskGraph(
@@ -1285,7 +1342,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
             try { await stopTaskGraph?.(); }
             finally {
               try { workingWatch?.close(); }
-              finally { stopNotices?.(); mainObservers.delete(id); }
+              finally { stopNotices?.(); mainObservers.delete(id); cardSubscribers.delete(id); }
             }
           }
         }
@@ -1295,7 +1352,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
         const application = await app();
         const snapshot = async () => {
           const root = await application.harness.root(BACKGROUND_CONTEXT);
-          for (const frame of await history(root, null, application.histories)) emit(id, frame);
+          for (const frame of await history(root, null, application.histories, application.actions)) emit(id, frame);
         };
         const [owner, turn] = liveTurnFor(ROOT_CONVERSATION_ID.toString()) ?? [];
         if (owner === undefined || turn === undefined) { await snapshot(); break; }

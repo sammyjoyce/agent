@@ -34,6 +34,11 @@ pub enum NativeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         task_graph: Option<bool>,
+        /// The app merges action card updates by audit ID, so the coordinator re-sends a card's
+        /// notice whenever the card changes. A build without it gets each notice once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        action_cards: Option<bool>,
     },
     TaskGraph,
     Submit {
@@ -169,6 +174,12 @@ pub enum NativeRequest {
     Interrupt,
     Notifications {
         request: crate::notifications::NotificationRequest,
+    },
+    /// A tap on an action card's button. It carries no origin: the coordinator takes it from
+    /// the connection the tap arrived on, so a client cannot claim to be someone it is not.
+    ResolveActionCard {
+        audit_id: String,
+        decision: crate::protocol::ActionDecision,
     },
     /// Coordinator service-boundary Dreams review and explicit apply. Never forwarded to Pi.
     DreamsList,
@@ -551,6 +562,7 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
         NativeRequest::Observe {
             input_ids,
             task_graph,
+            action_cards,
             ..
         } => {
             ensure!(input_ids.len() <= 32, "Too many pending inputs");
@@ -560,6 +572,7 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
             RuntimeCommand::ObserveMain {
                 input_ids,
                 task_graph,
+                action_cards,
             }
         }
         NativeRequest::TaskGraph => RuntimeCommand::ReadTaskGraph,
@@ -726,6 +739,7 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
             RuntimeCommand::AttachConversation {
                 conversation_id,
                 input_ids: vec![],
+                action_cards: None,
             }
         }
         NativeRequest::ToolDetails {
@@ -778,6 +792,15 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
         NativeRequest::Notifications { request } => {
             request.validate()?;
             RuntimeCommand::Notifications { request }
+        }
+        NativeRequest::ResolveActionCard { audit_id, decision } => {
+            validate_audit_id(&audit_id)?;
+            // The service stamps the origin from the connection; lowered here, it has none.
+            RuntimeCommand::ResolveActionCard {
+                audit_id,
+                decision,
+                origin: None,
+            }
         }
         NativeRequest::Submit {
             origin,
@@ -876,6 +899,53 @@ fn validate_non_empty_id(value: &str, message: &str) -> Result<()> {
         "{message}"
     );
     Ok(())
+}
+
+/// An action ledger audit ID: `aud_` and 32 lowercase hex digits.
+pub fn validate_audit_id(value: &str) -> Result<()> {
+    ensure!(
+        value.len() == 36
+            && value.starts_with("aud_")
+            && value[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "Choose an action card by its audit ID"
+    );
+    Ok(())
+}
+
+/// Where a request arrived. A card decision's origin comes from here and nowhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeTransport {
+    /// The local socket: the command line and the TUI on this machine.
+    Local,
+    /// The authenticated tailnet listener: the iPhone and iPad app.
+    Tailnet,
+}
+
+impl NativeTransport {
+    /// The origin a card decision carries, from the connection it arrived on and its envelope.
+    /// On the tailnet, the app's native envelope is `ios`, and an origin a raw frame claims is
+    /// dropped. On the local socket, a raw frame may say `cli` and nothing more, and a native
+    /// frame says nothing. A decision with no origin resolves no card.
+    ///
+    /// What this cannot stop: any process of the same user can open the local socket and say
+    /// `cli`, as it can use the HumanLayer CLI's own session directly. The command line sends no
+    /// origin from an actor's program (`cli_origin`), so a task cannot do it through
+    /// `beep-boop`.
+    pub fn card_origin(
+        self,
+        native: bool,
+        claimed: Option<crate::protocol::InputOrigin>,
+    ) -> Option<crate::protocol::InputOrigin> {
+        match (self, native) {
+            (Self::Tailnet, true) => Some(crate::protocol::InputOrigin::Ios),
+            (Self::Tailnet, false) | (Self::Local, true) => None,
+            (Self::Local, false) => {
+                claimed.filter(|origin| *origin == crate::protocol::InputOrigin::Cli)
+            }
+        }
+    }
 }
 
 fn validate_reply_reference(reply_to: Option<&crate::protocol::ReplyReference>) -> Result<()> {
@@ -1322,6 +1392,7 @@ mod tests {
         };
         let details: crate::protocol::NoticeDetails = serde_json::from_str(r#"{"task_id":"invented-task","task_title":"Parcel decision","source_conversation_id":"2","source_entry_id":"9","sources":[{"provider":"mail","account":"invented-account","thread_id":"invented-thread","title":"Delivery","event_id":"event","event_version":"v1"}]}"#).unwrap();
         let row = HistoryMessage {
+            action_card: None,
             notice_details: Some(Box::new(details.clone())),
             notice_origin: Some(origin.clone()),
             entry_id: "10".into(),
@@ -1734,12 +1805,13 @@ mod tests {
                 input_ids: vec![id.clone()],
                 source_status: None,
                 task_graph: None,
+                action_cards: None,
             },
         };
         let bytes = serde_json::to_vec(&command).unwrap();
         assert!(
             matches!(serde_json::from_slice::<RuntimeCommand>(&bytes).unwrap(),
-            RuntimeCommand::Native { request: NativeRequest::Observe { input_ids, source_status: None, task_graph: None } } if input_ids == [id])
+            RuntimeCommand::Native { request: NativeRequest::Observe { input_ids, source_status: None, task_graph: None, action_cards: None } } if input_ids == [id])
         );
         for input_id in [String::new(), uuid::Uuid::nil().to_string()] {
             assert!(
@@ -1759,6 +1831,7 @@ mod tests {
                 input_ids: (0..33).map(|_| uuid::Uuid::new_v4().to_string()).collect(),
                 source_status: None,
                 task_graph: None,
+                action_cards: None,
             })
             .is_err()
         );
@@ -2131,6 +2204,85 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn observing_main_asks_for_card_updates_only_when_the_app_says_it_merges_them() {
+        for action_cards in [None, Some(false), Some(true)] {
+            let Operation::Runtime(command) = prepare(NativeRequest::Observe {
+                input_ids: vec![],
+                source_status: None,
+                task_graph: None,
+                action_cards,
+            })
+            .unwrap() else {
+                panic!("Observation goes to the runtime");
+            };
+            assert!(
+                matches!(*command, RuntimeCommand::ObserveMain { action_cards: asked, .. } if asked == action_cards),
+                "{action_cards:?}"
+            );
+        }
+        // An older app's frame has no such field, and asks for nothing.
+        let older: NativeRequest =
+            serde_json::from_str(r#"{"type":"observe","input_ids":[],"source_status":true}"#)
+                .unwrap();
+        let Operation::Runtime(command) = prepare(older).unwrap() else {
+            panic!("Observation goes to the runtime");
+        };
+        assert!(matches!(
+            *command,
+            RuntimeCommand::ObserveMain {
+                action_cards: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_card_decision_is_lowered_without_an_origin_and_names_its_card_by_audit_id() {
+        let Operation::Runtime(command) = prepare(NativeRequest::ResolveActionCard {
+            audit_id: "aud_0123456789abcdef0123456789abcdef".into(),
+            decision: crate::protocol::ActionDecision::Deny,
+        })
+        .unwrap() else {
+            panic!("A card decision goes to the runtime");
+        };
+        assert!(matches!(
+            *command,
+            RuntimeCommand::ResolveActionCard {
+                ref audit_id,
+                decision: crate::protocol::ActionDecision::Deny,
+                origin: None,
+            } if audit_id == "aud_0123456789abcdef0123456789abcdef"
+        ));
+        for invalid in [
+            "",
+            "aud_",
+            "aud_0123456789ABCDEF0123456789abcdef",
+            "proposal:aud_0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                prepare(NativeRequest::ResolveActionCard {
+                    audit_id: invalid.into(),
+                    decision: crate::protocol::ActionDecision::Approve,
+                })
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        use super::NativeTransport::{Local, Tailnet};
+        use crate::protocol::InputOrigin::{Carplay, Cli, Ios, Siri};
+        assert_eq!(Tailnet.card_origin(true, None), Some(Ios));
+        assert_eq!(Local.card_origin(true, Some(Cli)), None);
+        for claimed in [None, Some(Cli), Some(Ios), Some(Siri), Some(Carplay)] {
+            assert_eq!(Tailnet.card_origin(false, claimed), None, "{claimed:?}");
+            assert_eq!(
+                Local.card_origin(false, claimed),
+                (claimed == Some(Cli)).then_some(Cli),
+                "{claimed:?}"
+            );
+        }
     }
 
     #[test]

@@ -467,6 +467,11 @@ pub enum RuntimeCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         task_graph: Option<bool>,
+        /// The client merges action card updates by audit ID, so it is sent each card's notice
+        /// again whenever the card changes. A client without it gets each notice once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        action_cards: Option<bool>,
     },
     /// Owner-independent admission using Pi's durable request identity.
     MainInput {
@@ -634,6 +639,10 @@ pub enum RuntimeCommand {
         conversation_id: String,
         #[serde(default)]
         input_ids: Vec<String>,
+        /// As on `ObserveMain`: card updates for a client that merges them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        action_cards: Option<bool>,
     },
     DetachConversation,
     /// Admit input independently of any observing terminal's lifetime.
@@ -661,6 +670,16 @@ pub enum RuntimeCommand {
     ListResources,
     CollectResources {
         host_id: String,
+    },
+    /// A person's decision on an action card, made without a model turn. The coordinator sets
+    /// `origin` from the connection the frame arrived on, whatever the frame says (see
+    /// `NativeTransport::card_origin`), and none resolves nothing.
+    ResolveActionCard {
+        audit_id: String,
+        decision: ActionDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        origin: Option<InputOrigin>,
     },
     ReadTask {
         task_id: TaskId,
@@ -2100,8 +2119,95 @@ pub struct ReplyReference {
     pub excerpt: String,
 }
 
+/// What an action card acts on. One variant per kind of action the runtime's action engine runs.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
+pub enum ActionKind {
+    /// A HumanLayer tool approval: approving or denying it answers the coding agent waiting on it.
+    #[serde(rename = "humanlayer_approval")]
+    HumanLayerApproval,
+}
+
+/// Where an action card's action stands. Each change bumps the card's revision.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionCardState {
+    /// Waiting on a person's decision; nothing has happened yet.
+    Paused,
+    QueuedForOrion,
+    /// The effect is under way. A card still executing after a restart is marked failed.
+    Executing,
+    Completed,
+    Undone,
+    /// Declined, cancelled, or withdrawn before it ran.
+    Cancelled,
+    Failed,
+}
+
+/// How honest an undo the action allows once it completed.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReversalKind {
+    Undo { label: String },
+    Retract { label: String, caveat: String },
+    NoUndo,
+}
+
+/// A person's decision on an action card. `Approve` and `Deny` answer approvals; `Confirm` and
+/// `Cancel` answer the other kinds.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionDecision {
+    Confirm,
+    Approve,
+    Deny,
+    Cancel,
+    Undo,
+}
+
+/// An action Beep Boop holds for a decision, or took, as its notice shows it now. The notice
+/// entry stays immutable and records only `audit_id`; the runtime joins the ledger record at
+/// render time, and re-sends the notice's message with a higher `revision` after each change.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
+pub struct ActionCard {
+    pub audit_id: String,
+    pub revision: u32,
+    pub action_kind: ActionKind,
+    pub state: ActionCardState,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
+    /// What happened, as the person reads it: "Approved from the iPhone or iPad app".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delivery_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rate_budget: Option<String>,
+    pub reversal: ReversalKind,
+    /// Epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expires_at: Option<u64>,
+    /// The decisions the card's state allows now, in the order a client offers them. Empty once
+    /// nothing is left to decide.
+    #[serde(default)]
+    pub decisions: Vec<ActionDecision>,
+    /// Why no decision on this card may be made by voice in the car. The car says it and decides
+    /// nothing; absent when a driver may decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub voice_refusal: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct HistoryMessage {
+    /// Joined from the action ledger at render time; absent on every other message. Older
+    /// clients ignore it and show the notice text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub action_card: Option<Box<ActionCard>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub notice_details: Option<Box<NoticeDetails>>,
@@ -2780,6 +2886,7 @@ mod tests {
         assert!(legacy.tool.is_none());
         assert!(!legacy.final_chunk);
         let message = HistoryMessage {
+            action_card: None,
             notice_details: None,
             notice_origin: None,
             presentation: None,

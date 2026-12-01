@@ -261,6 +261,7 @@ export class HumanLayerProjection {
 
   task(taskId: string): TaskRow | undefined { return this.tasks.get(taskId); }
   session(sessionId: string): SessionRow | undefined { return this.sessions.get(sessionId); }
+  approval(approvalId: string): ApprovalRow | undefined { return this.approvals.get(approvalId); }
 
   /** A task's sessions that ran or will run, newest first. */
   sessionsOf(taskId: string): SessionRow[] {

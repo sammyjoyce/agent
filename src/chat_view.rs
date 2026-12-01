@@ -405,6 +405,8 @@ pub(crate) async fn open(
                 &RuntimeCommand::AttachConversation {
                     conversation_id: item.conversation_id.clone(),
                     input_ids,
+                    // This terminal merges card updates by audit ID.
+                    action_cards: Some(true),
                 },
             )
             .await

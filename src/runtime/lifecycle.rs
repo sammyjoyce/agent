@@ -86,6 +86,7 @@ impl RequestLifecycle {
             | RuntimeCommand::ConversationInterrupt { .. }
             | RuntimeCommand::ListResources
             | RuntimeCommand::CollectResources { .. }
+            | RuntimeCommand::ResolveActionCard { .. }
             | RuntimeCommand::ReadTask { .. }
             | RuntimeCommand::ReadHistory { .. }
             | RuntimeCommand::ReadToolDetails { .. }

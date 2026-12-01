@@ -156,12 +156,14 @@ export function createHumanLayerTools(bridge: HumanLayerBridge | undefined, exec
     defineTool({ name: "coding_task_approve",
       description: "Answer a HumanLayer approval as the user: approve or deny the tool call a Coding task's session is waiting on. " + HUMAN_ONLY + " " +
         "It answers only an approval the user was shown before the message that started this turn; for any other, Beep Boop shows it now and the result " +
-        "asks for the user's next message. approval_id names one; notices and Active Work show it. Omitted, the only waiting approval is answered, or the only one " +
-        "of task_id; when several wait, the result lists them, so ask which. reason: for a denial, what the session should do instead; HumanLayer passes it to " +
-        "the coding agent. Tell the user what was answered, with its command.",
+        "asks for the user's next message. approval_id names one; notices and Active Work show it. audit_id names one by its card, when the user's message " +
+        "quotes the card's audit ID. Omitted, the only waiting approval is answered, or the only one of task_id; when several wait, the result lists them, " +
+        "so ask which. reason: for a denial, what the session should do instead; HumanLayer passes it to the coding agent. A tap on the approval's card " +
+        "answers it too, with no turn; if it was answered already, say so. Tell the user what was answered, with its command.",
       parameters: Type.Object({
         decision: Type.Union([Type.Literal("approve"), Type.Literal("deny")], { description: "What the user said: approve or deny." }),
         approval_id: Type.Optional(Type.String({ minLength: 1, description: "The HumanLayer approval ID." })),
+        audit_id: Type.Optional(Type.String({ minLength: 1, description: "The audit ID of the approval's card (aud_…), when the user's message names it." })),
         task_id: Type.Optional(Type.String({ minLength: 1, description: "The HumanLayer task ID, to answer the only approval waiting in it." })),
         reason: Type.Optional(Type.String({ maxLength: REASON_LIMIT, description: "For a denial: what the session should do instead, in the user's words." })),
       }),
@@ -170,7 +172,8 @@ export function createHumanLayerTools(bridge: HumanLayerBridge | undefined, exec
         const humanlayer = connected();
         const turn = await humanTurn(humanlayer, api, context);
         try {
-          return output(await humanlayer.answerApproval({ approval_id: args.approval_id, task_id: args.task_id, decision: args.decision, reason: args.reason },
+          return output(await humanlayer.answerApproval({ approval_id: args.approval_id, task_id: args.task_id, audit_id: args.audit_id, decision: args.decision,
+            reason: args.reason },
             turn, context.abortSignal));
         } catch (error) { return failure(humanlayer, error); }
       } }),

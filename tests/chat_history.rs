@@ -118,6 +118,7 @@ async fn repeated_control_c_detaches_while_admission_is_held_and_retains_its_ori
                             }
                             RuntimeCommand::ReadConversation { conversation_id, cursor: None } => vec![RuntimeEventKind::History {
                                 conversation_id, messages: vec![HistoryMessage {
+                                    action_card: None,
                                     notice_details: None,
                                     notice_origin: None,
                                     entry_id: "saved-answer".into(), role: HistoryRole::Final,
@@ -309,6 +310,7 @@ async fn known_chief_history_renders_while_its_observer_readiness_is_held() {
                             }
                             RuntimeCommand::ReadConversation { conversation_id, cursor: None } => {
                                 let mut messages = vec![HistoryMessage {
+                                    action_card: None,
                                     notice_details: None,
                                     notice_origin: None,
                                     entry_id: "saved-answer".into(), role: HistoryRole::Final,
@@ -318,6 +320,7 @@ async fn known_chief_history_renders_while_its_observer_readiness_is_held() {
                                 }];
                                 if reads.fetch_add(1, Ordering::SeqCst) > 0 {
                                     messages.push(HistoryMessage {
+                                        action_card: None,
                                         notice_details: None,
                                         notice_origin: None,
                                         entry_id: "answer-during-attach".into(), role: HistoryRole::Final,
@@ -545,7 +548,10 @@ async fn recovery_connection(
         RuntimeCommand::AttachConversation {
             conversation_id,
             input_ids,
+            action_cards,
         } => {
+            // The terminal merges card updates by audit ID, so it asks for them.
+            assert_eq!(action_cards, Some(true));
             if conversation_id == "saved-chief" && summary.conversation_id == "saved-worker" {
                 // /resume can retire the old view before its first ready
                 // response. Exercise that ordering, not a favorable race.
@@ -634,6 +640,7 @@ async fn recovery_connection(
                 drop(known);
                 receipts.push(RuntimeEventKind::Message {
                     message: HistoryMessage {
+                        action_card: None,
                         notice_details: None,
                         notice_origin: None,
                         presentation: None,
@@ -679,6 +686,7 @@ async fn recovery_connection(
                 .iter()
                 .filter(|input| input.placed)
                 .map(|input| HistoryMessage {
+                    action_card: None,
                     notice_details: None,
                     notice_origin: None,
                     presentation: None,
@@ -1211,6 +1219,7 @@ async fn chief_startup(mode: ChiefStartup) {
                         vec![RuntimeEventKind::History {
                             conversation_id,
                             messages: vec![HistoryMessage {
+                                action_card: None,
                                 notice_details: None,
                                 notice_origin: None,
                                 presentation: None,
@@ -1710,6 +1719,7 @@ async fn exact_resume_renders_history_without_fetching_fuzzy_catalog_pages() {
                         vec![RuntimeEventKind::History {
                             conversation_id,
                             messages: vec![HistoryMessage {
+                                action_card: None,
                                 notice_details: None,
                                 notice_origin: None,
                                 presentation: None,
@@ -1871,6 +1881,7 @@ async fn main_history(older: bool) {
                             conversation_id: "persisted-main".into(),
                             messages: vec![
                                 HistoryMessage {
+                                    action_card: None,
                                     notice_details: None,
                                     notice_origin: None,
                                     presentation: None,
@@ -1889,6 +1900,7 @@ async fn main_history(older: bool) {
                                     reply_to: None,
                                 },
                                 HistoryMessage {
+                                    action_card: None,
                                     notice_details: None,
                                     notice_origin: None,
                                     presentation: None,

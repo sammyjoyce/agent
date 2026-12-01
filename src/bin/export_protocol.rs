@@ -261,6 +261,7 @@ fn validate_tool_merge_traces(fixtures: &Path) -> Result<()> {
         }
         let expected = protocol::RuntimeEventKind::Message {
             message: protocol::HistoryMessage {
+                action_card: None,
                 entry_id: case.expected.entry_id,
                 text: case.expected.text,
                 tool: Some(case.expected.tool),

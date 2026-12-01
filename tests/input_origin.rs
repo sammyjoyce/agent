@@ -244,6 +244,7 @@ async fn cli_and_native_origins_reach_inference_per_input_without_text_or_host_i
         input_ids: vec![],
         source_status: None,
         task_graph: None,
+        action_cards: None,
     })
     .unwrap() else {
         panic!("Expected native main observation");

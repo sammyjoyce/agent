@@ -1172,6 +1172,10 @@ final class ChatModel {
   {
     try await onLane(lane) { try await $0.dreamsApply(run: run, approve: approve) }
   }
+  /// Decides an action card on the lane whose conversation shows it.
+  func resolveActionCard(auditId: String, decision: ActionDecision, lane: ProfileID) async throws {
+    try await onLane(lane) { try await $0.resolveActionCard(auditId: auditId, decision: decision) }
+  }
   /// Reads the lane's conversation settings, or changes them. The value lands in the lane's
   /// snapshot through its session's own publish.
   func settings(change: ConversationChange? = nil, lane: ProfileID) async throws {

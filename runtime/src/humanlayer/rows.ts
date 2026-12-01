@@ -156,6 +156,8 @@ export const ApprovalRow = Type.Object({
   tool_name: Type.String(),
   /** The tool's own arguments; a shell tool carries `command`. */
   tool_input: Type.Unknown(),
+  /** What the answer left: Beep Boop's audit stamp when Beep Boop answered. */
+  comment: Type.Optional(Nullable(Type.String())),
   created_at: BigIntColumn,
 });
 export type ApprovalRow = Static<typeof ApprovalRow>;

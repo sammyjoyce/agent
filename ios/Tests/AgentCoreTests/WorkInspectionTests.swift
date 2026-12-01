@@ -317,6 +317,55 @@ private func inspectionJob(
   }
 }
 
+@MainActor @Test
+func coordinatorBeforeActionCardsStillConnectsKeepsTheTaskGraphAndShowsEachNoticeOnce()
+  async throws
+{
+  let fixture = FixtureCoordinator()
+  await fixture.leaveObserveUnanswered(.closedOnActionCards)
+  let (listener, port) = try await listen(fixture)
+  defer { listener.cancel() }
+  let (directory, root) = temporaryProfile()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let session = CoordinatorSession(
+    directory: directory, address: try CoordinatorAddress(host: "100.64.1.2"), pin: fixture.id,
+    stamps: StampSource(), transport: loopback(port))
+  let model = ChatModel()
+  model.attach(Lane(id: directory.profile, session: session))
+  await model.setActive(true)
+  do {
+    try await waitUntil(description: "fallback observe connects without action_cards") {
+      model.snapshots[directory.profile]?.connection == .connected
+    }
+    let observes = await fixture.received().compactMap { request -> NativeRequestObserve? in
+      if case .observe(let value) = request { value } else { nil }
+    }
+    // One field is dropped per retry, the newest first: the task graph stays.
+    #expect(observes.count == 2)
+    #expect(observes.first?.actionCards == true)
+    #expect(observes.first?.taskGraph == true)
+    #expect(observes.last?.actionCards == nil)
+    #expect(observes.last?.taskGraph == true)
+    // Without card updates a notice arrives once, and shows once.
+    try await fixture.emitOnObserver(
+      .message(
+        .init(
+          message: HistoryMessage(
+            continuation: false, entryId: "41", finalChunk: true, role: .notice,
+            text: "HumanLayer needs your approval: Bash"))))
+    try await waitUntil(description: "the notice shows") {
+      model.rows.contains { $0.row.entryID == "41" }
+    }
+    #expect(model.rows.filter { $0.row.entryID == "41" }.count == 1)
+    await model.detach(directory.profile)
+    await fixture.stop()
+  } catch {
+    await model.detach(directory.profile)
+    await fixture.stop()
+    throw error
+  }
+}
+
 @MainActor @Test func olderCoordinatorRejectingTaskGraphObserveStillConnectsViaFallback()
   async throws
 {

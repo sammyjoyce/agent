@@ -255,6 +255,10 @@ public actor CoordinatorSession {
   private var retired = false
   /// Starts true; cleared automatically if a pre-change coordinator rejects `task_graph` on observe.
   private var requestTaskGraph = true
+  /// Starts true; cleared automatically, before `requestTaskGraph`, if a coordinator from before
+  /// action cards rejects `action_cards` on observe (`deny_unknown_fields`). Without it the
+  /// coordinator sends each notice once, as it does to builds that never asked.
+  private var requestActionCards = true
   private var generation = UUID()
   private var flush: Task<Void, Never>?
   private let directory: ProfileDirectory
@@ -1064,10 +1068,11 @@ public actor CoordinatorSession {
             .observeSidechat(
               .init(conversationId: sidechatTarget.conversationId, inputIds: watched))
           } else {
+            // This build merges action card updates by audit ID, so it asks for them.
             .observe(
               .init(
-                inputIds: watched, sourceStatus: true,
-                taskGraph: requestTaskGraph ? true : nil))
+                actionCards: requestActionCards ? true : nil, inputIds: watched,
+                sourceStatus: true, taskGraph: requestTaskGraph ? true : nil))
           }
         try await timedSend(stream, request)
         while !Task.isCancelled {
@@ -1141,8 +1146,12 @@ public actor CoordinatorSession {
         // coordinator answers an observe with a frame before anything that can fail.
         let endedByPeer = await stream?.endedByPeer ?? false
         let closedBeforeAnswer = endedByPeer && !answered && error as? ConnectionError == .closed
-        if inspectedConversation == nil, requestTaskGraph, !ready, closedBeforeAnswer {
-          requestTaskGraph = false
+        // An older coordinator closes on a field it cannot parse. Drop one field per retry, the
+        // newest first, so one that knows `task_graph` but not `action_cards` keeps the task graph.
+        if inspectedConversation == nil, requestActionCards || requestTaskGraph, !ready,
+          closedBeforeAnswer
+        {
+          if requestActionCards { requestActionCards = false } else { requestTaskGraph = false }
           connection = nil
           continue
         }
@@ -1451,6 +1460,52 @@ public actor CoordinatorSession {
     guard case .dreamsApplied(let applied) = event else { throw ConnectionError.incompleteFrame }
     return applied
   }
+
+  /// A tap on an action card's button: the coordinator decides it with no model turn and answers
+  /// with the card's notice, which merges here at once. Other devices see it through their own
+  /// observation. The request names no origin; the coordinator takes it from this connection.
+  public func resolveActionCard(auditId: String, decision: ActionDecision) async throws {
+    guard snapshot.connection == .connected, actions.count + previewRequests.count < 32
+    else { throw ConnectionError.closed }
+    let id = UUID()
+    let generation = generation
+    previewRequests.insert(id)
+    defer { previewRequests.remove(id) }
+    let stream = try await dialer.open()
+    guard self.generation == generation, !Task.isCancelled else {
+      await stream.close()
+      throw CancellationError()
+    }
+    actionConnections[id] = stream
+    try await withTaskCancellationHandler {
+      do {
+        try await timedSend(stream, .resolveActionCard(.init(auditId: auditId, decision: decision)))
+        while true {
+          let event = try await timedNext(stream)
+          guard self.generation == generation, !Task.isCancelled else { throw CancellationError() }
+          switch event {
+          case .message(let value) where value.message.actionCard?.auditId == auditId:
+            transcript.message(value.message)
+            publish()
+          case .done:
+            await actionConnections.removeValue(forKey: id)?.close()
+            return
+          case .failure(let failure):
+            throw CoordinatorRejection(message: failure.message, code: failure.code)
+          default: throw ConnectionError.incompleteFrame
+          }
+        }
+      } catch {
+        await actionConnections.removeValue(forKey: id)?.close()
+        throw error
+      }
+    } onCancel: {
+      Task { await stream.close() }
+    }
+  }
+
+  /// Action cards in this conversation still waiting on a decision, newest first.
+  public func waitingActionCards() -> [ActionCard] { transcript.waitingCards }
 
   public func listSidechats(includeArchived: Bool = false) async throws -> [SidechatSummary] {
     let event = try await sidechatControl(.listSidechats(.init(includeArchived: includeArchived)))

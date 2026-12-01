@@ -2,7 +2,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type Harness, type Session, type TaskId, type TaskInspection } from "@earendil-works/pi-durable";
 import type { InputWorkState } from "./generated/InputWorkState.js";
 import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
-import { isUserNotice, MainResponses, visibleTranscript } from "./transcript.js";
+import type { ActionCards } from "./actions/engine.js";
+import { isUserNotice, MainResponses, noticeAuditId, visibleTranscript, withActionCard } from "./transcript.js";
 import { mainResponse } from "./main_response.js";
 import { observeTranscriptVisibility } from "./transcript_visibility.js";
 import { inputReceipts } from "./input_delivery.js";
@@ -51,13 +52,28 @@ export async function reconcileMainInput(root: Conversation, input_id: string, s
 /** Main notices can be published by a worker while the root has no execution.
  * Observe the durable entry, not its anonymous execution-local notification.
  * This never claims execution or forwards effects, tool arguments or references.
+ * A notice that shows an action card carries the card as it is now; notices
+ * pass one at a time, in commit order, while a card is read.
  */
-export async function watchMainNotices(session: Session, root: Conversation, emit: (event: RuntimeEventKind) => void): Promise<() => void> {
+export async function watchMainNotices(session: Session, root: Conversation, emit: (event: RuntimeEventKind) => void, cards?: ActionCards): Promise<() => void> {
+  let closed = false, chain = Promise.resolve(), joining = 0;
   const observation = await observeTranscriptVisibility(session, root.id, (entry, visibility) => {
     if (!isUserNotice(entry) && entry.kind !== "agent.notice") return;
-    for (const message of visibleTranscript(entry, visibility)) if (message.role === "notice") emit({ type: "message", message });
+    const notices = visibleTranscript(entry, visibility).filter((message) => message.role === "notice");
+    if (notices.length === 0) return;
+    // A notice without a card goes out as it commits, unless a card read ahead of it still runs.
+    if (joining === 0 && (cards === undefined || noticeAuditId(entry) === undefined)) {
+      for (const message of notices) emit({ type: "message", message });
+      return;
+    }
+    joining += 1;
+    chain = chain.then(async () => {
+      const joined = await withActionCard(entry, notices, cards);
+      if (!closed) for (const message of joined) emit({ type: "message", message });
+    }).catch((error: unknown) => { console.error(`A notice could not be delivered: ${error instanceof Error ? error.message : String(error)}`); })
+      .finally(() => { joining -= 1; });
   });
-  return observation.close;
+  return () => { closed = true; observation.close(); };
 }
 
 export interface WorkingWatch {

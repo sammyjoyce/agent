@@ -418,3 +418,102 @@ test("a sign-in that lapses between a proposal and its confirmation spends nothi
   }
   assert.deepEqual([mock.called(MUTATE).length, mock.called(UPDATE).length], [1, 1]);
 });
+
+test("chat and a card tap answer through one engine: a quoted card names its approval, and what a tap answered is not answered again", async (t) => {
+  const { mock, bridge, main, waiting, turn } = await fixture(t, { follow: true });
+  const task = await waiting("a", [{ suffix: "a", command: "npm test" }, { suffix: "b", command: "npm run build" }]);
+  const card = async (suffix: string) => {
+    const record = await bridge.ledger.get(`humanlayer:approval:${approvalId(suffix)}`);
+    assert.equal(record?.action?.state, "paused", "Each announced approval is a paused card");
+    return record?.audit_id ?? "";
+  };
+  const [first, second] = [await card("a"), await card("b")];
+
+  // Two wait, and the user's message quotes the second's card: that one is answered.
+  const named = await turn(main, { text: `Approve the build (card ${second})`, origin: "ios" }, "coding_task_approve", { decision: "approve", audit_id: second });
+  assert.deepEqual([named.value.status, named.value.approval_id, named.value.audit_id], ["approved", approvalId("b"), second], named.text);
+  assert.equal((await bridge.ledger.action(second))?.action?.state, "completed", "The chat answer moved the card");
+
+  // The phone taps Deny on the first card; a later "approve it" in chat finds nothing waiting, and nothing is sent twice.
+  const tapped = await bridge.actions.resolve(first, "deny", { origin: "ios", confirmation: { kind: "tap" } });
+  assert.deepEqual(tapped.status === "resolved" ? [tapped.record.action?.state, tapped.record.action?.delivery_status] : [tapped],
+    ["cancelled", "Denied from the iPhone or iPad app"]);
+  assert.equal(mock.approvals.get(approvalId("a"))?.status, "denied");
+  const late = await turn(main, { text: "Approve it", origin: "ios" }, "coding_task_approve", { decision: "approve", task_id: task.task_id });
+  assert.equal(late.value.status, "none_pending", late.text);
+  assert.equal(mock.called(RESOLVE).length, 2);
+
+  // A card of something else, or none, is not an approval.
+  const unknown = await turn(main, { text: "Approve card aud_0", origin: "ios" }, "coding_task_approve", { decision: "approve", audit_id: "aud_0" });
+  assert.equal(unknown.value.status, "not_pending", unknown.text);
+});
+
+test("a card whose answer's outcome is unknown is never answered again blind: it waits again once HumanLayer shows the approval pending, and ends as HumanLayer shows it answered", async (t) => {
+  const { mock, bridge, main, waiting, turn } = await fixture(t, { follow: true });
+  await waiting("a", [{ suffix: "a", command: "npm test" }, { suffix: "b", command: "npm run build" }]);
+  const audit = async (suffix: string) => (await bridge.ledger.get(`humanlayer:approval:${approvalId(suffix)}`))?.audit_id ?? "";
+  const [first, second] = [await audit("a"), await audit("b")];
+  const card = async (auditId: string) => (await bridge.ledger.action(auditId))?.action;
+  // The answer and its read-back both fail, every retry: whether HumanLayer took it is unknown.
+  const lose = () => {
+    mock.queued.set(RESOLVE, Array.from({ length: 4 }, () => ({ status: 503, body: { defined: true, code: "SERVICE_UNAVAILABLE", status: 503, message: "Unavailable" } })));
+    mock.syncDown = true;
+  };
+  const tap = { origin: "ios" as const, confirmation: { kind: "tap" as const } };
+
+  lose();
+  const unknown = await bridge.actions.resolve(first, "approve", tap);
+  assert.deepEqual(unknown.status === "resolved" ? [unknown.record.action?.state, unknown.record.action?.revision] : [unknown], ["failed", 3]);
+  mock.syncDown = false;
+  const sent = mock.called(RESOLVE).length;
+  // HumanLayer's own rows still show it pending with no answer from this card: the answer never landed.
+  await until(async () => (await card(first))?.state === "paused", "The failed card did not wait again on a pending approval");
+  const reopened = await card(first);
+  assert.deepEqual([reopened?.revision, reopened?.delivery_status], [4, "HumanLayer did not take Beep Boop's answer, and still waits on you"]);
+  assert.equal(mock.called(RESOLVE).length, sent, "Nothing was sent again on its own");
+  assert.equal(mock.approvals.get(approvalId("a"))?.status, "pending");
+  // Now chat or a tap can answer it.
+  const answered = await turn(main, { text: "Approve the tests", origin: "ios" }, "coding_task_approve", { decision: "approve", approval_id: approvalId("a") });
+  assert.equal(answered.value.status, "approved", answered.text);
+  assert.equal((await card(first))?.state, "completed");
+
+  // This time HumanLayer took the answer and only the reply was lost: its row shows the card's own stamp.
+  lose();
+  const lost = await bridge.actions.resolve(second, "approve", tap);
+  assert.equal(lost.status === "resolved" ? lost.record.action?.state : lost.status, "failed");
+  mock.syncDown = false;
+  const before = mock.called(RESOLVE).length;
+  mock.patch("approvals", approvalId("b"), { status: "approved", responded_at: String(Date.now()),
+    comment: `Beep Boop audit {"audit_id":"${second}","origin":"ios","device":"the iPhone or iPad app"}` });
+  await until(async () => (await card(second))?.state === "completed", "The failed card did not end as HumanLayer shows it");
+  assert.deepEqual([(await card(second))?.delivery_status, (await card(second))?.revision], ["Approved: HumanLayer took Beep Boop's answer after all", 4]);
+  assert.equal(mock.called(RESOLVE).length, before);
+});
+
+test("a failed card reopens only from a read sent after it failed: rows cached before, and feeds that read nothing through a long outage, never count", async (t) => {
+  const { mock, bridge, waiting } = await fixture(t, { follow: true });
+  await waiting("a", [{ suffix: "a", command: "npm test" }]);
+  const auditId = (await bridge.ledger.get(`humanlayer:approval:${approvalId("a")}`))?.audit_id ?? "";
+  const card = async () => (await bridge.ledger.action(auditId))?.action;
+  // HumanLayer goes dark for every read: Electric, the polls that replace it, and the answer's read-back.
+  mock.electricDown = true; mock.syncDown = true;
+  mock.queued.set(RESOLVE, Array.from({ length: 4 }, () => ({ status: 503, body: { defined: true, code: "SERVICE_UNAVAILABLE", status: 503, message: "Unavailable" } })));
+  const failed = await bridge.actions.resolve(auditId, "approve", { origin: "ios", confirmation: { kind: "tap" } });
+  assert.equal(failed.status === "resolved" ? failed.record.action?.state : failed.status, "failed");
+  // The answer did land; only its replies were lost. The feeds cannot see it, and their cached row still says pending.
+  mock.approvals.set(approvalId("a"), { ...mock.approvals.get(approvalId("a")), status: "approved", responded_at: String(Date.now()),
+    comment: `Beep Boop audit {"audit_id":"${auditId}","origin":"ios","device":"the iPhone or iPad app"}` });
+  const before = mock.requests.filter((request) => request.path.startsWith("/v2/approvals") || request.path === "/rpc/api/v1/sync/v2/approvals").length;
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const reads = mock.requests.filter((request) => request.path.startsWith("/v2/approvals") || request.path === "/rpc/api/v1/sync/v2/approvals").length - before;
+  assert.ok(reads >= 3, `The approvals feed kept trying through the outage (${reads} reads)`);
+  assert.equal((await card())?.state, "failed", "A cached row is no proof the answer never landed");
+  assert.equal(mock.called(RESOLVE).length, 4, "Nothing was sent again");
+
+  // HumanLayer answers again: the first read sent after the failure shows the answer landed.
+  mock.patch("approvals", approvalId("a"), { status: "approved" });
+  mock.electricDown = false; mock.syncDown = false;
+  await until(async () => (await card())?.state === "completed", "The card did not follow HumanLayer once it could be read");
+  assert.equal((await card())?.delivery_status, "Approved: HumanLayer took Beep Boop's answer after all");
+  assert.equal(mock.called(RESOLVE).length, 4);
+});

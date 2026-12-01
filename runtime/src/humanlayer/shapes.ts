@@ -84,6 +84,8 @@ export type FeedOptions = FeedTiming & {
   owner(): string | undefined;
   /** Aborts when a signed-out or mismatched feed should try again before its wait ends, as after a sign-in. */
   wake?: () => AbortSignal;
+  /** The clock `readSince` is on; the bridge shares its own so the two compare. */
+  now?: () => number;
 };
 
 type ColumnType = { type: string; dims?: number };
@@ -220,6 +222,9 @@ export class ShapeFeed<N extends ShapeName> {
   private lastPoll = Number.NEGATIVE_INFINITY;
   private state: FeedHealth = { state: "ok" };
   private ready = false;
+  private read = Number.NEGATIVE_INFINITY;
+  /** When the request that began the snapshot in progress was sent. */
+  private snapshotSentAt: number | undefined;
 
   constructor(readonly name: N, private readonly options: FeedOptions) {
     this.spec = SHAPES[name];
@@ -228,6 +233,17 @@ export class ShapeFeed<N extends ShapeName> {
   }
 
   health(): FeedHealth { return { ...this.state }; }
+  /**
+   * When the request behind the rows this feed last applied was sent: every
+   * row is HumanLayer's as of at least then. It moves only when a read
+   * succeeds and is applied, a 2xx Electric reply once the shape is live or
+   * a completed poll, never on a failure, a restart or a read still under
+   * way. A snapshot counts from its first request, since its earlier pages
+   * may predate its last. A long-poll sent before some moment and answered
+   * after it does not count as a read after that moment.
+   */
+  get readSince(): number { return this.read; }
+  private now(): number { return (this.options.now ?? Date.now)(); }
   /** Each row as it stands now. */
   get current(): ReadonlyMap<string, ShapeRow<N>> { return this.rows; }
   /** Holds a whole first snapshot, from Electric or a poll. */
@@ -257,6 +273,7 @@ export class ShapeFeed<N extends ShapeName> {
   private restart(handle?: string): void {
     this.reader.reset(handle);
     this.snapshotKeys = new Set();
+    this.snapshotSentAt = undefined;
   }
 
   /**
@@ -288,6 +305,7 @@ export class ShapeFeed<N extends ShapeName> {
   private async fromElectric(signal: AbortSignal): Promise<ShapeChange<ShapeRow<N>>[]> {
     // The reader goes live inside the reply that ends a snapshot, so ask first.
     const snapshot = this.reader.snapshotting;
+    const sentAt = this.now();
     let reply;
     try { reply = await this.electric(signal); }
     catch (error) {
@@ -303,13 +321,22 @@ export class ShapeFeed<N extends ShapeName> {
     }
     this.errors = 0;
     this.state = { state: "ok" };
-    if (reply.restarted) { this.snapshotKeys = new Set(); return []; }
+    if (reply.restarted) { this.snapshotKeys = new Set(); this.snapshotSentAt = undefined; return []; }
     const changes: ShapeChange<ShapeRow<N>>[] = [];
     for (const message of reply.messages) {
       const change = this.applyMessage(message, snapshot);
       if (change !== undefined) changes.push(change);
     }
-    if (snapshot && reply.upToDate) changes.push(...this.finishSnapshot());
+    if (snapshot) {
+      this.snapshotSentAt ??= sentAt;
+      if (reply.upToDate) {
+        changes.push(...this.finishSnapshot());
+        this.read = this.snapshotSentAt;
+        this.snapshotSentAt = undefined;
+      }
+    } else {
+      this.read = sentAt;
+    }
     return changes;
   }
 
@@ -386,6 +413,7 @@ export class ShapeFeed<N extends ShapeName> {
       this.probes = 0;
     }
     let polled: Map<string, ShapeRow<N>>;
+    const sentAt = this.now();
     try { polled = await this.pollRows(signal); }
     catch (error) {
       if (!(error instanceof HumanLayerError) || error.kind !== "unreachable" && error.kind !== "refused") throw error;
@@ -402,6 +430,7 @@ export class ShapeFeed<N extends ShapeName> {
     }
     changes.push(...this.removeExcept(new Set(polled.keys())));
     this.ready = true;
+    this.read = sentAt;
     return changes;
   }
 

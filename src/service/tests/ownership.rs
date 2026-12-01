@@ -236,6 +236,7 @@ async fn observers_cannot_submit_input_through_their_connection() {
         &RuntimeCommand::ObserveMain {
             input_ids: vec![],
             task_graph: None,
+            action_cards: None,
         },
     )
     .await
