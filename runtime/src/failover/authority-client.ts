@@ -1,3 +1,5 @@
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { AuthorityStorageFull, AuthorityUnreachable, type AuthorityLink } from "./authority-link.js";
 export { AuthorityStorageFull } from "./authority-link.js";
 import { parseAuthorityRecord, parseAuthorityReply, parseLogPage } from "./authority-wire.js";
@@ -92,25 +94,102 @@ export class AuthorityClient implements AuthorityLink {
 
   private async exchange(method: string, path: string, body: string | Uint8Array | null = null): Promise<Uint8Array> {
     const request = requestName(method, path);
+    const url = new URL(`${this.base}/${path}`);
+    const signal = this.signal === undefined
+      ? AbortSignal.timeout(this.timeoutMs)
+      : AbortSignal.any([this.signal, AbortSignal.timeout(this.timeoutMs)]);
+    const payload = body === null ? undefined
+      : typeof body === "string" ? Buffer.from(body, "utf8")
+        : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    if (payload !== undefined) headers["content-length"] = String(payload.byteLength);
     let status: number, bytes: Uint8Array;
     try {
-      const response = await fetch(`${this.base}/${path}`, {
-        method, body, redirect: "error",
-        signal: this.signal === undefined ? AbortSignal.timeout(this.timeoutMs) : AbortSignal.any([this.signal, AbortSignal.timeout(this.timeoutMs)]),
-        headers: { authorization: `Bearer ${this.token}` },
-      });
-      status = response.status;
-      bytes = new Uint8Array(await response.arrayBuffer());
+      // Pin to HTTP/1.1 via node:http(s): Node 26's bundled undici 8 enables HTTP/2 by default,
+      // and concurrent 16 MiB checkpoint PUTs over one h2 connection trigger Cloudflare NGHTTP2_ENHANCE_YOUR_CALM resets.
+      ({ status, bytes } = await sendHttp1(url, method, headers, payload, signal));
     } catch (error) {
-      throw new AuthorityUnreachable(`The authority did not answer ${request}: ${error instanceof Error ? error.message : String(error)}.`, { cause: error });
+      throw new AuthorityUnreachable(`The authority did not answer ${request}: ${describeTransportError(error)}.`, { cause: error });
     }
-    if (status < 300) return bytes;
+    if (status >= 200 && status < 300) return bytes;
     const sentence = errorSentence(bytes) ?? `The authority answered ${request} with HTTP ${status}.`;
+    if (status >= 300 && status < 400) throw new AuthorityUnreachable(`The authority redirected ${request} (HTTP ${status}).`, { status });
     if (status === 507) throw new AuthorityStorageFull(sentence);
-    if (status >= 500) throw new AuthorityUnreachable(sentence, { status });
+    if (status >= 500 || status < 200) throw new AuthorityUnreachable(sentence, { status });
     if (status === 401 || status === 403) throw new AuthorityDenied(status, sentence);
     throw new AuthorityRejected(status, sentence);
   }
+}
+
+function sendHttp1(
+  url: URL,
+  method: string,
+  headers: Readonly<Record<string, string>>,
+  payload: Buffer | undefined,
+  signal: AbortSignal,
+): Promise<{ readonly status: number; readonly bytes: Uint8Array }> {
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  const transport = url.protocol === "https:" ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let activeResponse: IncomingMessage | undefined;
+    const settle = (outcome: { readonly ok: true; readonly status: number; readonly bytes: Uint8Array } | { readonly ok: false; readonly error: unknown }) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      if (outcome.ok) {
+        resolve({ status: outcome.status, bytes: outcome.bytes });
+      } else {
+        activeResponse?.destroy();
+        req.destroy();
+        reject(outcome.error);
+      }
+    };
+    const onAbort = () => settle({ ok: false, error: abortError(signal) });
+    const req = transport(url, { method, headers }, (res) => {
+      activeResponse = res;
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", (error) => settle({ ok: false, error }));
+      res.on("end", () => {
+        if (!res.complete) {
+          settle({ ok: false, error: new Error("The authority closed the connection before finishing the response") });
+          return;
+        }
+        settle({ ok: true, status: res.statusCode ?? 0, bytes: Buffer.concat(chunks) });
+      });
+      res.on("close", () => {
+        if (!settled) settle({ ok: false, error: new Error("The authority closed the connection before finishing the response") });
+      });
+    });
+    req.on("error", (error) => settle({ ok: false, error }));
+    req.on("close", () => {
+      if (!settled && activeResponse === undefined) {
+        settle({ ok: false, error: new Error("The authority closed the connection before answering") });
+      }
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (payload === undefined) req.end();
+    else req.end(payload);
+  });
+}
+
+function describeTransportError(error: unknown): string {
+  if (error instanceof AggregateError) {
+    const inner = error.errors.map(describeTransportError).filter((part) => part.length > 0);
+    if (inner.length > 0) return [...new Set(inner)].join("; ");
+  }
+  if (error instanceof Error) {
+    if (error.message.trim().length > 0) return error.message.trim();
+    const code = (error as { readonly code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) return code;
+    return error.name;
+  }
+  return String(error);
+}
+
+function abortError(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error("The request to the authority was aborted");
 }
 
 const requestName = (method: string, path: string) => `${method} ${path.split("?")[0]}`;
