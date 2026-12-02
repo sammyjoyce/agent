@@ -21,6 +21,22 @@ export interface PutBlobRetryOptions {
   readonly maxDelayMs?: number;
 }
 
+function resolveRetryOptions(options: PutBlobRetryOptions = {}): { readonly maxAttempts: number; readonly initialDelayMs: number; readonly maxDelayMs: number } {
+  const maxAttempts = options.maxAttempts ?? PUT_BLOB_MAX_ATTEMPTS;
+  const initialDelayMs = options.initialDelayMs ?? PUT_BLOB_FIRST_RETRY_MS;
+  const maxDelayMs = options.maxDelayMs ?? PUT_BLOB_RETRY_CAP_MS;
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new Error(`Checkpoint upload maxAttempts must be a positive whole number, not ${String(maxAttempts)}`);
+  }
+  if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0) {
+    throw new Error(`Checkpoint upload initialDelayMs must be a non-negative whole number, not ${String(initialDelayMs)}`);
+  }
+  if (!Number.isSafeInteger(maxDelayMs) || maxDelayMs < 0) {
+    throw new Error(`Checkpoint upload maxDelayMs must be a non-negative whole number, not ${String(maxDelayMs)}`);
+  }
+  return { maxAttempts, initialDelayMs, maxDelayMs };
+}
+
 async function putBlobWithRetry(
   store: BlobStore,
   sha256: string,
@@ -28,9 +44,7 @@ async function putBlobWithRetry(
   options: PutBlobRetryOptions = {},
   signal?: AbortSignal,
 ): Promise<void> {
-  const maxAttempts = options.maxAttempts ?? PUT_BLOB_MAX_ATTEMPTS;
-  const initialDelayMs = options.initialDelayMs ?? PUT_BLOB_FIRST_RETRY_MS;
-  const maxDelayMs = options.maxDelayMs ?? PUT_BLOB_RETRY_CAP_MS;
+  const { maxAttempts, initialDelayMs, maxDelayMs } = resolveRetryOptions(options);
   for (let attempt = 1, wait = initialDelayMs; ; attempt += 1, wait = Math.min(wait * 2, maxDelayMs)) {
     if (signal?.aborted) throw signal.reason ?? new Error("Checkpoint upload aborted");
     try {
@@ -69,8 +83,12 @@ class Uploads {
     this.#abort.abort(reason);
   }
 
-  async finish(): Promise<void> {
+  async drain(): Promise<void> {
     await Promise.all(this.#active);
+  }
+
+  async finish(): Promise<void> {
+    await this.drain();
     if (this.#failure !== undefined) throw this.#failure.error;
   }
 }
@@ -90,6 +108,7 @@ export async function storeCheckpoint(store: BlobStore, archive: string, header:
   if (!Number.isSafeInteger(partBytes) || partBytes < 1 || partBytes > CHECKPOINT_PART_BYTES) {
     throw new Error(`A checkpoint part holds from 1 to ${CHECKPOINT_PART_BYTES} bytes, not ${partBytes}`);
   }
+  const resolvedRetry = resolveRetryOptions(retry);
   const uploads = new Uploads(), files: CheckpointFile[] = [];
   try {
     for (const path of await archiveFiles(archive)) {
@@ -109,7 +128,7 @@ export async function storeCheckpoint(store: BlobStore, archive: string, header:
           whole.update(bytes);
           parts.push(sha256);
           size += filled;
-          await uploads.start((signal) => putBlobWithRetry(store, sha256, bytes, retry, signal));
+          await uploads.start((signal) => putBlobWithRetry(store, sha256, bytes, resolvedRetry, signal));
           if (filled < partBytes) break;
         }
       } finally { await handle.close(); }
@@ -118,11 +137,12 @@ export async function storeCheckpoint(store: BlobStore, archive: string, header:
     await uploads.finish();
   } catch (error) {
     uploads.abort(error);
+    await uploads.drain();
     throw error;
   }
   const manifest: CheckpointManifest = { format: CHECKPOINT_FORMAT, through: header.through, pi_seq: header.pi_seq, coordinator_id: header.coordinator_id, files };
   const bytes = Buffer.from(JSON.stringify(manifest), "utf8"), sha256 = sha256Hex(bytes);
-  await putBlobWithRetry(store, sha256, bytes, retry);
+  await putBlobWithRetry(store, sha256, bytes, resolvedRetry);
   return { manifest: sha256, files: files.length, bytes: files.reduce((total, file) => total + file.size, 0) };
 }
 

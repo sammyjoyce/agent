@@ -165,5 +165,7 @@ test("storeCheckpoint retries transient unreachable putBlob failures on parts an
   };
   await assert.rejects(storeCheckpoint(downStore, source, header, 100, fastRetry), AuthorityUnreachable);
   const maxSeen = Math.max(...permanentCounts.values());
-  assert.ok(maxSeen >= 2 && maxSeen <= 5, `persistent unreachable failures must stop after bounded retries; saw ${maxSeen} attempts`);
+  assert.equal(maxSeen, 5, `persistent unreachable failures must stop after 5 attempts; saw ${maxSeen}`);
+
+  await assert.rejects(storeCheckpoint(transient, source, header, 100, { maxAttempts: Number.NaN }), /maxAttempts/);
 });

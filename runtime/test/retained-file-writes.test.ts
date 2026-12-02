@@ -17,6 +17,7 @@ const LOCAL_ON_PURPOSE: Record<string, string> = {
   "search.ts": "The search index is a projection that each host rebuilds from the session.",
   "telemetry.ts": "Diagnostics belong to the host that recorded them.",
   "startup-diagnostics.ts": "Diagnostics belong to the host that recorded them.",
+  "failover/failover-diagnostics.ts": "Diagnostics belong to the host that recorded them.",
   "failover/retained-files.ts": "The one writer of retained files, local and replicated.",
   "failover/standby.ts": "The steps the retained-file writer and the log follower share: a synced temporary file, and its rename to the name a log entry gives it.",
 };

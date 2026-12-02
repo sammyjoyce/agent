@@ -87,6 +87,28 @@ test("FailoverDiagnostics writes private bounded JSONL, records nested causes, r
   assert.match(second.cause ?? "", /127\.0\.0\.1:8787/);
   assert.doesNotMatch(second.cause ?? "", /:\s*$/);
 
+  const cyclic = new AggregateError([], "");
+  cyclic.errors.push(cyclic, new Error("connect EHOSTUNREACH"));
+  await diagnostics.recordRetry({
+    operation: "append",
+    attempt: 3,
+    suppressed: 0,
+    nextWaitMs: 200,
+    error: new AuthorityUnreachable("cyclic test", { cause: cyclic }),
+  });
+  const hostileCause = { get message() { throw new Error("boom"); } };
+  await diagnostics.recordRetry({
+    operation: "append",
+    attempt: 4,
+    suppressed: 0,
+    nextWaitMs: 400,
+    error: new AuthorityUnreachable("hostile cause test", { cause: hostileCause }),
+  });
+  const linesAfterHostile = (await readFile(path, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as FailoverRetryRecord);
+  assert.match(linesAfterHostile[2]?.cause ?? "", /EHOSTUNREACH/);
+  assert.equal(linesAfterHostile[3]?.error, "hostile cause test");
+  assert.equal(linesAfterHostile[3]?.cause, undefined);
+
   await writeFile(path, Buffer.alloc(70 * 1024, 120));
   await chmod(path, 0o666);
   await chmod(directory, 0o777);
@@ -121,7 +143,11 @@ test("a stuck coordinator startup logs rate-limited authority retries to diagnos
       20_000,
     );
     assert.equal(await exists(join(owner.state, "agent.sock")), false, "startup stays blocked while append fails");
-    await until(() => exists(diagnosticsPath), "diagnostics/failover.jsonl is written while startup is stuck", 5_000);
+    await until(
+      () => readFile(diagnosticsPath, "utf8").then((text) => text.includes("\n"), () => false),
+      "diagnostics/failover.jsonl is written while startup is stuck",
+      5_000,
+    );
     const lines = (await readFile(diagnosticsPath, "utf8")).trim().split("\n");
     assert.equal(lines.length, 1, `retries must be rate-limited; got ${lines.length} lines: ${lines.join("\n")}`);
     const record = JSON.parse(lines[0]!) as FailoverRetryRecord;
