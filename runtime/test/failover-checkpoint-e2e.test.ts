@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { beginUpload, writeChunk } from "../src/attachment-upload.js";
 import type { CheckpointManifest } from "../src/generated/CheckpointManifest.js";
-import { blobs, startFaultProxy } from "./fixtures/failover-fault-proxy.js";
+import { blobs, commands, startFaultProxy } from "./fixtures/failover-fault-proxy.js";
 import { exists, fingerprint, HOLDERS, ownerActivity, sha256, World, type CheckpointedReceipt, type EnrolledReceipt, type FollowedReceipt,
   type JoinedReceipt, type StatusReceipt } from "./fixtures/failover-hosts.js";
 import { logEntries, retainedFiles, tables } from "./fixtures/failover-state.js";
@@ -170,5 +170,32 @@ test("a checkpoint is stored in parts and replaces the log entries it covers", {
     const failed = await owner.failover("checkpoint", "--part-bytes", "8192");
     assert.notEqual(failed.code, 0, "persistent blob upload failure must fail instead of retrying forever");
     assert.match(failed.stderr, /fault proxy refused/);
+  });
+
+  await t.test("checkpoint reports success after an ambiguous failure when the checkpoint landed, and fails when it did not", async (t) => {
+    const coordinator = world.coordinator(), proxy = await startFaultProxy(t, world.authorityUrl);
+    const owner = await world.host(coordinator, OWNER, proxy.url);
+    await owner.create();
+    await owner.receipt<EnrolledReceipt>("enroll");
+    await ownerActivity(owner, ["first", "second"]);
+    const firstHead = (await owner.authorityState()).head;
+
+    proxy.inject({ fault: { kind: "drop-after-apply" }, times: 1, match: commands("checkpoint") });
+    proxy.inject({
+      fault: { kind: "unavailable" },
+      times: 1,
+      match: (request) => request.method === "GET" && request.path.endsWith("/record") && proxy.seen.some(commands("checkpoint")),
+    });
+    const recovered = await owner.receipt<CheckpointedReceipt>("checkpoint");
+    assert.equal(recovered.checkpoint.through, firstHead);
+    assert.deepEqual((await owner.record())?.checkpoint, recovered.checkpoint);
+
+    await ownerActivity(owner, ["third"]);
+    const secondHead = (await owner.authorityState()).head;
+    assert.ok(secondHead > firstHead);
+    proxy.inject({ fault: { kind: "unavailable" }, times: 1, match: commands("checkpoint") });
+    const missed = await owner.failover("checkpoint");
+    assert.notEqual(missed.code, 0, "an ambiguous failure where the checkpoint did not land must still fail");
+    assert.equal((await owner.record())?.checkpoint.through, firstHead);
   });
 });

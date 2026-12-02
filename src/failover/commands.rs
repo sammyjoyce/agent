@@ -29,6 +29,8 @@ pub use super::receipts::{
 };
 
 const EVIDENCE_POLL: Duration = Duration::from_millis(500);
+const CHECKPOINT_CONFIRM_ATTEMPTS: u32 = 3;
+const CHECKPOINT_CONFIRM_RETRY: Duration = Duration::from_millis(250);
 
 /// The authority refused a command. The message names the current owner and epoch.
 #[derive(Debug)]
@@ -368,18 +370,24 @@ pub fn checkpoint(
             expected_epoch,
         },
     )?;
-    let AuthorityState::Active { epoch, head, .. } = claimed else {
+    let AuthorityState::Active { epoch, .. } = claimed else {
         bail!("The authority accepted a claim and reported no owner");
     };
     let (checkpoint, uploaded) = store_checkpoint(&authority, &lock, state, script, part_bytes)?;
-    authority.command(
+    let head = match authority.command(
         "this checkpoint",
         AuthorityCommand::Checkpoint {
             holder,
             epoch,
             record: checkpoint.clone(),
         },
-    )?;
+    ) {
+        Ok(state) => state_head(&state),
+        Err(error) if error.is::<AuthorityUnreachable>() => {
+            confirm_checkpoint_landed(&authority, &checkpoint, error)?
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Checkpointed {
         coordinator_id,
         epoch,
@@ -387,6 +395,28 @@ pub fn checkpoint(
         head,
         uploaded,
     })
+}
+
+fn confirm_checkpoint_landed(
+    authority: &Authority,
+    expected: &CheckpointRecord,
+    original: anyhow::Error,
+) -> Result<LogPosition> {
+    for attempt in 1..=CHECKPOINT_CONFIRM_ATTEMPTS {
+        match authority.status(None) {
+            Ok((Some(record), _)) if record.checkpoint == *expected => {
+                return Ok(state_head(&record.state));
+            }
+            Ok(_) => return Err(original),
+            Err(error)
+                if error.is::<AuthorityUnreachable>() && attempt < CHECKPOINT_CONFIRM_ATTEMPTS =>
+            {
+                thread::sleep(CHECKPOINT_CONFIRM_RETRY * attempt);
+            }
+            Err(_) => return Err(original),
+        }
+    }
+    Err(original)
 }
 
 /// Builds a standby's state directory from the authority's checkpoint. The

@@ -17,6 +17,7 @@ interface DurableObjectState {
       readonly databaseSize?: number;
     };
     transactionSync<T>(closure: () => T): T;
+    setAlarm?(scheduledTime: number | Date): Promise<void>;
   };
 }
 interface DurableObjectId {
@@ -41,11 +42,16 @@ export interface AuthorityEnv {
   /** A JSON array that `parseAuthorityCredentials` accepts. */
   readonly AUTHORITY_CREDENTIALS: string;
   readonly AUTHORITY_MAX_DATABASE_BYTES?: string;
+  readonly AUTHORITY_TRIM_BATCH_ROWS?: string;
 }
 
 const PAGE_ENTRIES = 64;
 const PAGE_ENTRY_JSON = 4 * 1024 * 1024;
+const DEFAULT_TRIM_BATCH_ROWS = 1_000;
+const TRIM_ALARM_DELAY_MS = 10;
+const APPEND_TRIM_CATCHUP_BATCHES = 4;
 const STORAGE_FULL_MESSAGE = "The failover authority database is full. Run `beep-boop failover checkpoint` to trim the replication log.";
+const TRIMMING_IN_PROGRESS_MESSAGE = "The failover authority is still trimming checkpointed log entries; retry shortly.";
 const DATABASE_FULL_PATTERN = /exceeded the maximum database size|sqlite_full|database or disk is full/i;
 
 function isDatabaseFullError(error: unknown): boolean {
@@ -228,10 +234,10 @@ export default {
   },
 };
 
-function parseMaxDatabaseBytes(raw: string | undefined): number | undefined {
+function parsePositiveInt(raw: string | undefined, name: string): number | undefined {
   if (raw === undefined || raw === "") return undefined;
   const value = /^\d{1,16}$/.test(raw) ? Number(raw) : Number.NaN;
-  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`AUTHORITY_MAX_DATABASE_BYTES must be a positive whole number, not ${raw}.`);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive whole number, not ${raw}.`);
   return value;
 }
 
@@ -239,11 +245,13 @@ export class CoordinatorAuthority {
   private readonly storage: DurableObjectState["storage"];
   private readonly blobs: AppendOnlyBucket;
   private readonly maxDatabaseBytes: number | undefined;
+  private readonly trimBatchRows: number;
 
   constructor(ctx: DurableObjectState, env: AuthorityEnv) {
     this.storage = ctx.storage;
     this.blobs = env.BLOBS;
-    this.maxDatabaseBytes = parseMaxDatabaseBytes(env.AUTHORITY_MAX_DATABASE_BYTES);
+    this.maxDatabaseBytes = parsePositiveInt(env.AUTHORITY_MAX_DATABASE_BYTES, "AUTHORITY_MAX_DATABASE_BYTES");
+    this.trimBatchRows = parsePositiveInt(env.AUTHORITY_TRIM_BATCH_ROWS, "AUTHORITY_TRIM_BATCH_ROWS") ?? DEFAULT_TRIM_BATCH_ROWS;
     this.rows("CREATE TABLE IF NOT EXISTS record (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), json TEXT NOT NULL)");
     this.rows("CREATE TABLE IF NOT EXISTS log (at INTEGER PRIMARY KEY, digest TEXT NOT NULL, entry TEXT NOT NULL)");
   }
@@ -264,9 +272,21 @@ export class CoordinatorAuthority {
           return message satisfies never;
       }
     } catch (error) {
+      if (error instanceof Refusal) return failure(error.status, error.message);
       if (isDatabaseFullError(error)) return failure(507, STORAGE_FULL_MESSAGE);
       throw error;
     }
+  }
+
+  async alarm(): Promise<void> {
+    let more = false;
+    this.storage.transactionSync(() => {
+      const stored = this.recordJson();
+      if (stored === undefined) return;
+      const { checkpoint } = JSON.parse(stored) as AuthorityRecord;
+      more = this.trimLogBatch(checkpoint.through);
+    });
+    if (more) await this.storage.setAlarm?.(Date.now() + TRIM_ALARM_DELAY_MS);
   }
 
   private rows(query: string, ...bindings: SqlValue[]): SqlCursor {
@@ -278,25 +298,74 @@ export class CoordinatorAuthority {
     return typeof row?.json === "string" ? row.json : undefined;
   }
 
+  private async scheduleTrimAlarm(): Promise<void> {
+    try {
+      await this.storage.setAlarm?.(Date.now() + TRIM_ALARM_DELAY_MS);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
   private async command(coordinator: string, command: AuthorityCommand): Promise<AuthorityReply> {
     if (await this.lacksBlob(coordinator, commandBlobs(command))) {
       const record = this.recordJson();
       return { result: "refused", reason: "missing_blob", state: record === undefined ? null : (JSON.parse(record) as AuthorityRecord).state };
     }
+    let outcome: { readonly reply: AuthorityReply; readonly moreToTrim: boolean };
+    try {
+      outcome = this.executeCommand(command);
+    } catch (error) {
+      if (command.op !== "append" || !isDatabaseFullError(error)) throw error;
+      const reclaimed = this.reclaimStaleLogBeforeAppend();
+      if (!reclaimed.trimmed) throw error;
+      if (reclaimed.moreToTrim) await this.scheduleTrimAlarm();
+      try {
+        outcome = this.executeCommand(command);
+      } catch (retryError) {
+        if (reclaimed.moreToTrim && isDatabaseFullError(retryError)) {
+          throw new Refusal(503, TRIMMING_IN_PROGRESS_MESSAGE);
+        }
+        throw retryError;
+      }
+    }
+    if (outcome.moreToTrim) await this.scheduleTrimAlarm();
+    return outcome.reply;
+  }
+
+  private executeCommand(command: AuthorityCommand): { readonly reply: AuthorityReply; readonly moreToTrim: boolean } {
     return this.storage.transactionSync(() => {
       const stored = this.recordJson();
-      const decision = decide(stored === undefined ? undefined : JSON.parse(stored) as AuthorityRecord, command, (at) => {
+      const parsed = stored === undefined ? undefined : JSON.parse(stored) as AuthorityRecord;
+      const through = parsed?.checkpoint.through ?? 0;
+      const decision = decide(parsed, command, (at) => {
+        if (at <= through) return undefined;
         const [row] = this.rows("SELECT digest FROM log WHERE at = ?", at).toArray();
         return typeof row?.digest === "string" ? row.digest : undefined;
       });
       // Free log pages before updating `record` so checkpoint recovery succeeds on a full SQLite database.
-      if (decision.write?.type === "checkpoint") this.apply(decision.write);
+      let moreToTrim = decision.write?.type === "checkpoint" ? this.apply(decision.write) : false;
       const next = decision.record === undefined ? undefined : JSON.stringify(decision.record);
       if (next !== undefined && next !== stored) {
         this.rows("INSERT INTO record (singleton, json) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET json = excluded.json", next).toArray();
       }
-      if (decision.write !== undefined && decision.write.type !== "checkpoint") this.apply(decision.write);
-      return decision.reply;
+      if (decision.write !== undefined && decision.write.type !== "checkpoint") {
+        moreToTrim = this.apply(decision.write);
+      }
+      return { reply: decision.reply, moreToTrim };
+    });
+  }
+
+  private reclaimStaleLogBeforeAppend(): { readonly trimmed: boolean; readonly moreToTrim: boolean } {
+    return this.storage.transactionSync(() => {
+      const stored = this.recordJson();
+      if (stored === undefined) return { trimmed: false, moreToTrim: false };
+      const { checkpoint } = JSON.parse(stored) as AuthorityRecord;
+      if (!this.hasStaleLogRows(checkpoint.through)) return { trimmed: false, moreToTrim: false };
+      let moreToTrim = true;
+      for (let batch = 0; batch < APPEND_TRIM_CATCHUP_BATCHES && moreToTrim; batch += 1) {
+        moreToTrim = this.trimLogBatch(checkpoint.through);
+      }
+      return { trimmed: true, moreToTrim };
     });
   }
 
@@ -305,28 +374,38 @@ export class CoordinatorAuthority {
     return found.includes(null);
   }
 
-  private apply(write: AuthorityWrite): void {
+  private apply(write: AuthorityWrite): boolean {
     switch (write.type) {
       case "append":
         this.rows("INSERT INTO log (at, digest, entry) VALUES (?, ?, ?)", write.entry.at, write.entry.digest, JSON.stringify(write.entry)).toArray();
         if (this.maxDatabaseBytes !== undefined && (this.storage.sql.databaseSize ?? 0) > this.maxDatabaseBytes) {
           throw new Error("Exceeded the maximum database size.");
         }
-        return;
+        return false;
       case "checkpoint":
-        this.rows("DELETE FROM log WHERE at <= ?", write.record.through).toArray();
-        return;
+        return this.trimLogBatch(write.record.through);
       default:
         return write satisfies never;
     }
   }
 
+  private trimLogBatch(through: number): boolean {
+    this.rows("DELETE FROM log WHERE at IN (SELECT at FROM log WHERE at <= ? ORDER BY at LIMIT ?)", through, this.trimBatchRows).toArray();
+    return this.hasStaleLogRows(through);
+  }
+
+  private hasStaleLogRows(through: number): boolean {
+    return this.rows("SELECT 1 FROM log WHERE at <= ? LIMIT 1", through).toArray().length > 0;
+  }
+
   private log(after: number, limit: number): Response {
     const record = this.recordJson();
     if (record === undefined) return notEnrolled();
+    const parsed = JSON.parse(record) as AuthorityRecord;
+    const floor = Math.max(after, parsed.checkpoint.through);
     const entries: string[] = [];
     let size = 0;
-    const rows = this.rows("SELECT entry, length(CAST(entry AS BLOB)) AS bytes FROM log WHERE at > ? ORDER BY at LIMIT ?", after, Math.min(limit, PAGE_ENTRIES));
+    const rows = this.rows("SELECT entry, length(CAST(entry AS BLOB)) AS bytes FROM log WHERE at > ? ORDER BY at LIMIT ?", floor, Math.min(limit, PAGE_ENTRIES));
     for (const row of rows) {
       size += Number(row.bytes);
       if (entries.length > 0 && size > PAGE_ENTRY_JSON) break;
