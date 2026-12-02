@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, type ConversationId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type ConversationId, type EntryRecord, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import { humanLayerApprovalAdapter, settledElsewhere, type ApprovalArgs, type ApprovalState } from "../actions/adapters/humanlayer-approval.js";
 import { ActionEngine } from "../actions/engine.js";
 import { ActionLedger, proposalKey, type LedgerRecord, type NoticeRef } from "../actions/ledger.js";
@@ -111,8 +111,8 @@ const PROJECTS_REFRESH_MS = 60_000;
 const SEVERITY: Record<BridgeHealth, number> = { ok: 0, degraded_polling: 1, unreachable: 2, contract_mismatch: 3, auth_expired: 4 };
 /** Session statuses HumanLayer can interrupt: the turn has started or is about to. */
 const INTERRUPTIBLE = new Set(["launching", "running", "resuming", "needs_approval", "waiting_for_usage_limit"]);
-/** The tables the announcement rules read; until each holds a whole snapshot, nothing is news. */
-const ANNOUNCED_SHAPES = ["tasks", "sessions", "approvals", "artifacts"] as const satisfies readonly ShapeName[];
+/** The tables the announcement and push-hold rules read; until each holds a whole snapshot, nothing is news. */
+const ANNOUNCED_SHAPES = ["tasks", "sessions", "approvals", "artifacts", "task_user_settings"] as const satisfies readonly ShapeName[];
 /** The ledger's announcer name for HumanLayer's horizon, and the prefix of its keys. */
 const ANNOUNCER = "humanlayer";
 /** A command longer than this is cut in a notice, which says so and links to HumanLayer. */
@@ -120,6 +120,13 @@ const NOTICE_COMMAND_LIMIT = 2_000;
 const PENDING_APPROVAL_LIMIT = 1_000;
 /** A proposal lapses this long after Beep Boop shows it. */
 export const PROPOSAL_TTL_MS = 10 * 60_000;
+/**
+ * How long a HumanLayer focus stamp holds a task's pushes. HumanLayer's
+ * window stamps one every 30 s while it shows the task visible and focused,
+ * so one missed stamp still holds, and a minute after the user looks away
+ * pushes resume.
+ */
+export const FOCUS_HOLD_MS = 60_000;
 /** What a proposal's result tells the model to do. */
 const CONFIRM_NEXT_MESSAGE = "Nothing has changed yet. Beep Boop showed the user exactly what this does. Ask them to confirm it in their next message; " +
   "if they do, call this tool again with proposal_id. Any other reply cancels it, and it lapses in 10 minutes.";
@@ -362,6 +369,22 @@ export class HumanLayerBridge implements ExternalWork {
         source: { type: "system_alert", kind: "humanlayer_auth_expired" } });
     }
     return rows;
+  }
+
+  /** When the signed-in user last had this task open in a visible, focused HumanLayer window; undefined if never, or not read yet. */
+  focusedAt(taskId: string): number | undefined { return this.projection.focusedAt(taskId, this.owner); }
+
+  /**
+   * Whether a push for this entry would only interrupt the user: it is one of
+   * this bridge's notices about a task the user had open and focused in
+   * HumanLayer within the last minute. The notice, its card and the task's
+   * Active Work row are unaffected; only the push waits on this. A stamp
+   * more than a minute ahead of this clock is a broken clock, not focus.
+   */
+  holdsPush(entry: EntryRecord, now: number): boolean {
+    const taskId = noticeTask(entry);
+    const focused = taskId === undefined ? undefined : this.focusedAt(taskId);
+    return focused !== undefined && Math.abs(now - focused) < FOCUS_HOLD_MS;
   }
 
   /** Calls `changed` whenever `activeWork()` would return something different. */
@@ -1086,6 +1109,19 @@ export class HumanLayerBridge implements ExternalWork {
       await tx.createSubmission({ type: "write", status: "done", conversationId: ROOT_CONVERSATION_ID, requestId, entry: entry.id });
     }, BACKGROUND_CONTEXT);
   }
+}
+
+/**
+ * The HumanLayer task one of this bridge's background notices is about, as
+ * `writeNotice` names it in the notice's source. Proposals are Beep Boop's own
+ * confirmation prompts in reply to a chat turn, not HumanLayer alerts, so focus
+ * in HumanLayer never holds them.
+ */
+function noticeTask(entry: EntryRecord): string | undefined {
+  if (!UserNoticeEntry.is(entry) || entry.data.source_conversation_id !== "humanlayer") return undefined;
+  if (entry.data.source_entry_id.startsWith(`${ANNOUNCER}:proposal:`)) return undefined;
+  const taskId = entry.data.notice_details?.sources.find((source) => source.provider === "humanlayer")?.thread_id;
+  return taskId !== undefined && UUID.test(taskId) ? taskId : undefined;
 }
 
 function taskLabel(task: string, project: string | undefined): string { return `${project === undefined ? "" : `${project} · `}"${task}"`; }

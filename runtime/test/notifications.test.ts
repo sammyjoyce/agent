@@ -26,8 +26,11 @@ import { validEvent } from "../src/protocol.js";
 import { history, UserNoticeEntry } from "../src/transcript.js";
 import { annotateTranscript } from "../src/transcript_visibility.js";
 import type { OwnerGate } from "../src/failover/owner-gate.js";
+import { FOCUS_HOLD_MS, HumanLayerBridge } from "../src/humanlayer/bridge.js";
+import type { LaunchIds } from "../src/humanlayer/launches.js";
 import { FakeClock } from "./fixtures/background-runtime.js";
 import { until as eventually } from "./fixtures/until.js";
+import { HumanLayerMock, ORGANIZATION_ID, OTHER_USER_ID, USER_ID } from "./humanlayer-mock.js";
 
 const first = "11111111-1111-4111-8111-111111111111", second = "22222222-2222-4222-8222-222222222222";
 const token = "01ab".repeat(24), replacement = "cd23".repeat(24);
@@ -533,4 +536,207 @@ test("a coordinator that closes while a push waits at the owner gate sends nothi
   await until(app.session, t.signal, async () => (await delivery(app.session, first, next))?.state === "accepted");
   assert.deepEqual(f.requests.map((request) => object(request.body) && object(request.body.agent) && request.body.agent.entry_id), [next.id.toString()],
     "the reopened coordinator sends new replies and never the interrupted one");
+});
+
+/** Waits until an entry's delivery leaves the queue, and returns how it ended. */
+async function settledDelivery(session: Harness, signal: AbortSignal, installation: string, entry: EntryRecord) {
+  await until(session, signal, async () => !["queued", "attempting", undefined].includes((await delivery(session, installation, entry))?.state));
+  return (await delivery(session, installation, entry))?.state;
+}
+
+/** HumanLayer's notice in Main for one transition key, such as `approval:<id>`, once it is written. */
+async function humanLayerNotice(session: Harness, key: string): Promise<EntryRecord | undefined> {
+  const root = await session.root(BACKGROUND_CONTEXT);
+  const page = await root.entries({ order: "ascending" }, 500, undefined, BACKGROUND_CONTEXT);
+  return page.items.find((entry) => UserNoticeEntry.is(entry) && entry.data.source_entry_id === `humanlayer:${key}`);
+}
+
+test("a HumanLayer notice about a task the user has open in HumanLayer holds its push, while the notice, its card and the Active Work row still go out", { timeout: 20_000 }, async (t) => {
+  const f = await fixture(t), app = f.current.value;
+  await app.notifications.request({ type: "register", installation_id: first, token });
+  const mock = await HumanLayerMock.start();
+  const file = join(f.directory, "humanlayer-session.json");
+  await writeFile(file, JSON.stringify(mock.sessionFile()), { mode: 0o600 });
+  const bridge = new HumanLayerBridge(app.session, mock.handoff(file), { workosOrigin: mock.origin, retryDelayMs: () => 0, defaultHost: "desktop",
+    feeds: { pollIntervalMs: 20, errorBackoffMs: () => 1, retryMs: 20, liveTimeoutMs: 2_000, fetchTimeoutMs: 2_000 } });
+  t.after(async () => { bridge.close(); await mock.close(); });
+  // As the coordinator wires it.
+  app.notifications.useHold((entry, now) => bridge.holdsPush(entry, now));
+  let snapshots = 0;
+  bridge.watch(() => { snapshots += 1; });
+  await bridge.start();
+  await eventually(() => bridge.ready, "The shapes did not reach their first snapshot");
+  app.session.resume();
+
+  const ids: LaunchIds = { task_id: "01a00000-0000-7000-8000-0000000000f1", session_id: "01a00000-0000-7000-8000-0000000000f2",
+    event_id: "01a00000-0000-7000-8000-0000000000f3" };
+  const held = "01a00000-0000-7000-8000-0000000000f9", pushed = "01a00000-0000-7000-8000-0000000000fa";
+  assert.equal((await bridge.launch({ project: "web-app", request: "Fix the flaky test", workflow: "freeform", host: "desktop" }, ids)).status, "launched");
+  await eventually(() => bridge.activeWork().some((row) => row.source?.type === "humanlayer" && row.source.task_id === ids.task_id),
+    "The task did not reach Active Work");
+
+  // The user opens the task in HumanLayer, which stamps their own settings row.
+  const ownSettings = "01a00000-0000-7000-8000-0000000000fb";
+  mock.put("task_user_settings", { id: ownSettings, task_id: ids.task_id, user_id: USER_ID, organization_id: ORGANIZATION_ID, last_focused_at: String(Date.now()) });
+  await eventually(() => bridge.focusedAt(ids.task_id) !== undefined, "The focus stamp did not reach the bridge");
+
+  const before = snapshots;
+  mock.put("approvals", { id: held, session_id: ids.session_id, task_id: ids.task_id, status: "pending", tool_name: "Bash",
+    tool_input: { command: "npm test -- --runInBand" }, created_at: String(Date.now()) });
+  mock.patch("sessions", ids.session_id, { status: "needs_approval" });
+  let notice: EntryRecord | undefined;
+  await eventually(async () => (notice = await humanLayerNotice(app.session, `approval:${held}`)) !== undefined, "The approval was not announced");
+  assert.ok(notice !== undefined && UserNoticeEntry.is(notice));
+  assert.equal(await settledDelivery(app.session, t.signal, first, notice), "held");
+  assert.equal(f.requests.length, 0, "Nothing reaches APNs while the user has the task open");
+  // Everything but the push still happens: the card waits on a decision, and Active Work says the task needs the user.
+  const card = await bridge.ledger.get(`humanlayer:approval:${held}`);
+  assert.equal(card?.action?.state, "paused");
+  assert.equal(notice.data.audit_id, card?.audit_id, "The held notice still carries its card");
+  const row = bridge.activeWork().find((item) => item.source?.type === "humanlayer" && item.source.task_id === ids.task_id);
+  assert.equal(row?.status, "waiting_owner");
+  assert.ok(row?.source?.type === "humanlayer" && row.source.pending_approval_id === held);
+  assert.ok(snapshots > before, "Active Work watchers heard of the change");
+  // Only HumanLayer's notices about that task wait: a reply still pushes.
+  const reply = await append(app.session);
+  await until(app.session, t.signal, async () => (await delivery(app.session, first, reply))?.state === "accepted");
+  assert.equal(f.requests.length, 1);
+
+  // The user switched away a minute ago, and another member now has the task open: neither holds the next push.
+  const switchedAway = Date.now() - FOCUS_HOLD_MS - 1_000;
+  mock.patch("task_user_settings", ownSettings, { last_focused_at: String(switchedAway) });
+  mock.put("task_user_settings", { id: "01a00000-0000-7000-8000-0000000000fc", task_id: ids.task_id, user_id: OTHER_USER_ID, organization_id: ORGANIZATION_ID,
+    last_focused_at: String(Date.now()) });
+  await eventually(() => bridge.focusedAt(ids.task_id) === switchedAway, "The older focus stamp did not reach the bridge");
+  mock.put("approvals", { id: pushed, session_id: ids.session_id, task_id: ids.task_id, status: "pending", tool_name: "Bash",
+    tool_input: { command: "git push origin HEAD" }, created_at: String(Date.now()) });
+  let later: EntryRecord | undefined;
+  await eventually(async () => (later = await humanLayerNotice(app.session, `approval:${pushed}`)) !== undefined, "The second approval was not announced");
+  assert.ok(later !== undefined);
+  assert.equal(await settledDelivery(app.session, t.signal, first, later), "accepted");
+  assert.equal(f.requests.length, 2);
+  const sent = f.requests[1];
+  assert.ok(sent !== undefined && object(sent.body) && object(sent.body.agent) && object(sent.body.aps) && object(sent.body.aps.alert));
+  assert.equal(sent.body.agent.entry_id, later.id.toString());
+  assert.match(String(sent.body.aps.alert.body), /git push origin HEAD/);
+  assert.equal((await delivery(app.session, first, notice))?.state, "held", "A held push is never sent later");
+  bridge.close();
+  // Reopening the coordinator never re-queues or re-sends a held push.
+  await f.reopen();
+  const reopened = f.current.value;
+  reopened.session.resume();
+  const afterReopen = await append(reopened.session);
+  assert.equal(await settledDelivery(reopened.session, t.signal, first, afterReopen), "accepted");
+  assert.equal((await delivery(reopened.session, first, notice))?.state, "held");
+  assert.equal(f.requests.length, 3);
+});
+
+test("startup waits for task_user_settings before announcing a pending approval so an open task is held from the first snapshot", { timeout: 20_000 }, async (t) => {
+  const f = await fixture(t), app = f.current.value;
+  await app.notifications.request({ type: "register", installation_id: first, token });
+  const mock = await HumanLayerMock.start();
+  const file = join(f.directory, "humanlayer-session.json");
+  await writeFile(file, JSON.stringify(mock.sessionFile()), { mode: 0o600 });
+  const taskId = "01a00000-0000-7000-8000-0000000001a1", sessionId = "01a00000-0000-7000-8000-0000000001a2";
+  const approvalId = "01a00000-0000-7000-8000-0000000001a9";
+  const now = String(Date.now());
+  mock.put("tasks", { id: taskId, name: "Startup race check", slug: "startup-race-check", project_id: "01a00000-0000-7000-8000-00000000000a",
+    workflow_type: "freeform", archived: false, is_draft: false, resource_owner_user_id: USER_ID, slack_notifications_muted: true, created_at: now, updated_at: now });
+  mock.put("sessions", { id: sessionId, task_id: taskId, host_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", status: "needs_approval", title: null,
+    permissions_mode: "accept_edits", error_message: null, archived: false, num_events: 2, created_at: now, updated_at: now });
+  mock.put("approvals", { id: approvalId, session_id: sessionId, task_id: taskId, status: "pending", tool_name: "Bash",
+    tool_input: { command: "echo startup" }, created_at: now });
+  mock.put("task_user_settings", { id: "01a00000-0000-7000-8000-0000000001ab", task_id: taskId, user_id: USER_ID, organization_id: ORGANIZATION_ID,
+    last_focused_at: now });
+  let releaseSettings!: () => void;
+  mock.shapeGates.set("task_user_settings", new Promise<void>((resolve) => { releaseSettings = resolve; }));
+
+  const bridge = new HumanLayerBridge(app.session, mock.handoff(file), { workosOrigin: mock.origin, retryDelayMs: () => 0, defaultHost: "desktop",
+    feeds: { pollIntervalMs: 20, errorBackoffMs: () => 1, retryMs: 20, liveTimeoutMs: 2_000, fetchTimeoutMs: 2_000 } });
+  t.after(async () => { releaseSettings(); bridge.close(); await mock.close(); });
+  app.notifications.useHold((entry, clock) => bridge.holdsPush(entry, clock));
+  await bridge.start();
+  app.session.resume();
+  await eventually(() => bridge.ready && mock.shapeRequests("/v2/approvals").length > 0 && mock.shapeRequests("/v2/artifacts/metadata").length > 0,
+    "The other shapes did not seed while task_user_settings was gated");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(await humanLayerNotice(app.session, `approval:${approvalId}`), undefined, "Announcements wait until task_user_settings has seeded");
+  assert.equal(f.requests.length, 0);
+
+  releaseSettings();
+  let notice: EntryRecord | undefined;
+  await eventually(async () => (notice = await humanLayerNotice(app.session, `approval:${approvalId}`)) !== undefined, "The approval did not announce after settings seeded");
+  assert.ok(notice !== undefined);
+  assert.equal(await settledDelivery(app.session, t.signal, first, notice), "held");
+  assert.equal(f.requests.length, 0);
+  bridge.close();
+});
+
+test("push hold boundaries, proposal exclusion, deleted focus rows, and failing-open hold callback", { timeout: 20_000 }, async (t) => {
+  const f = await fixture(t), app = f.current.value;
+  await app.notifications.request({ type: "register", installation_id: first, token });
+  const mock = await HumanLayerMock.start();
+  const file = join(f.directory, "humanlayer-session.json");
+  await writeFile(file, JSON.stringify(mock.sessionFile()), { mode: 0o600 });
+  const bridge = new HumanLayerBridge(app.session, mock.handoff(file), { workosOrigin: mock.origin, retryDelayMs: () => 0, defaultHost: "desktop",
+    feeds: { pollIntervalMs: 20, errorBackoffMs: () => 1, retryMs: 20, liveTimeoutMs: 2_000, fetchTimeoutMs: 2_000 } });
+  t.after(async () => { bridge.close(); await mock.close(); });
+  app.notifications.useHold((entry, clock) => bridge.holdsPush(entry, clock));
+  await bridge.start();
+  await eventually(() => bridge.ready, "The shapes did not reach their first snapshot");
+  app.session.resume();
+
+  const ids: LaunchIds = { task_id: "01a00000-0000-7000-8000-0000000001b1", session_id: "01a00000-0000-7000-8000-0000000001b2",
+    event_id: "01a00000-0000-7000-8000-0000000001b3" };
+  assert.equal((await bridge.launch({ project: "web-app", request: "Edge checks", workflow: "freeform", host: "desktop" }, ids)).status, "launched");
+  await eventually(() => bridge.activeWork().some((row) => row.source?.type === "humanlayer" && row.source.task_id === ids.task_id), "Task did not reach Active Work");
+
+  // Omitted and null last_focused_at both read as unfocused.
+  const rowId = "01a00000-0000-7000-8000-0000000001bb";
+  mock.put("task_user_settings", { id: rowId, task_id: ids.task_id, user_id: USER_ID, organization_id: ORGANIZATION_ID });
+  const stamp = Date.now();
+  mock.patch("task_user_settings", rowId, { last_focused_at: String(stamp) });
+  await eventually(() => bridge.focusedAt(ids.task_id) === stamp, "Initial focus stamp did not arrive");
+
+  // Non-approval HumanLayer notice (session_failed) is held while focused.
+  mock.patch("sessions", ids.session_id, { status: "failed", error_message: "oom", updated_at: String(Date.now() + 1_000) });
+  let failedNotice: EntryRecord | undefined;
+  await eventually(async () => (failedNotice = await humanLayerNotice(app.session, `session:${ids.session_id}:failed:1`)) !== undefined, "Failure was not announced");
+  assert.ok(failedNotice !== undefined);
+  assert.equal(await settledDelivery(app.session, t.signal, first, failedNotice), "held");
+  assert.equal(f.requests.length, 0);
+
+  // Exact window boundaries and future-skewed broken-clock guard.
+  assert.equal(bridge.holdsPush(failedNotice, stamp + FOCUS_HOLD_MS - 1), true);
+  assert.equal(bridge.holdsPush(failedNotice, stamp + FOCUS_HOLD_MS), false);
+  assert.equal(bridge.holdsPush(failedNotice, stamp - FOCUS_HOLD_MS + 1), true);
+  assert.equal(bridge.holdsPush(failedNotice, stamp - FOCUS_HOLD_MS), false);
+
+  // Proposal confirmation notices from Beep Boop are not held even while the task is focused.
+  const proposalEntry = await app.session.commit((tx) => tx.appendEntry(UserNoticeEntry, ROOT_CONVERSATION_ID, {
+    data: { task_id: null, source_conversation_id: "humanlayer", source_entry_id: "humanlayer:proposal:aud_0123456789abcdef0123456789abcdef",
+      text: "Confirm merge: example/web-app#1",
+      notice_details: { source_conversation_id: "humanlayer", source_entry_id: "humanlayer:proposal:aud_0123456789abcdef0123456789abcdef",
+        sources: [{ provider: "humanlayer", account: "humanlayer.example.invalid", thread_id: ids.task_id, title: "Edge checks" }] } },
+  }), BACKGROUND_CONTEXT);
+  assert.equal(bridge.holdsPush(proposalEntry, stamp), false);
+  assert.equal(await settledDelivery(app.session, t.signal, first, proposalEntry), "accepted");
+  assert.equal(f.requests.length, 1);
+
+  // Nulling or deleting the settings row stops holding.
+  mock.patch("task_user_settings", rowId, { last_focused_at: null });
+  await eventually(() => bridge.focusedAt(ids.task_id) === undefined, "Null focus stamp did not clear");
+  assert.equal(bridge.holdsPush(failedNotice, stamp), false);
+  mock.patch("task_user_settings", rowId, { last_focused_at: String(stamp) });
+  await eventually(() => bridge.focusedAt(ids.task_id) === stamp, "Re-stamped focus did not arrive");
+  mock.remove("task_user_settings", rowId);
+  await eventually(() => bridge.focusedAt(ids.task_id) === undefined, "Deleted settings row did not clear focus");
+  assert.equal(bridge.holdsPush(failedNotice, stamp), false);
+
+  // A push hold that throws fails open so the push still goes out.
+  app.notifications.useHold(() => { throw new Error("Simulated hold failure"); });
+  const reply = await append(app.session);
+  assert.equal(await settledDelivery(app.session, t.signal, first, reply), "accepted");
+  assert.equal(f.requests.length, 2);
+  bridge.close();
 });

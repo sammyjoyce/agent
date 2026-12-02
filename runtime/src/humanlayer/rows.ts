@@ -178,7 +178,16 @@ export type ArtifactRow = Static<typeof ArtifactRow>;
 export const ArtifactRows = Type.Object({ rows: Type.Array(ArtifactRow) });
 
 /** `sync.v2.taskUserSettings` and `/v2/task-user-settings`: one member's settings for one task. */
-export const TaskUserSettingsRow = Type.Object({ id: Text, task_id: Text, user_id: Text });
+export const TaskUserSettingsRow = Type.Object({
+  id: Text,
+  task_id: Text,
+  user_id: Text,
+  /**
+   * When the member last had the task open in a visible, focused HumanLayer
+   * window, in Unix milliseconds. Absent from a HumanLayer older than the column.
+   */
+  last_focused_at: Type.Optional(Nullable(BigIntColumn)),
+});
 export type TaskUserSettingsRow = Static<typeof TaskUserSettingsRow>;
 export const TaskUserSettingsRows = Type.Object({ rows: Type.Array(TaskUserSettingsRow) });
 

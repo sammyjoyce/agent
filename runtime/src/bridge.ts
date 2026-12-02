@@ -276,6 +276,8 @@ async function openApplication(): Promise<Application> {
   await actions.recover();
   actions.watch((record) => { void publishCard(harness, record); });
   const humanlayer = humanlayerHandoff === undefined ? undefined : new HumanLayerBridge(harness, humanlayerHandoff, { gate: effectGate(ownership), actions });
+  // A HumanLayer notice about a task the user has open in HumanLayer is not pushed; it still shows, with its card and Active Work row.
+  if (humanlayer !== undefined) notifications.useHold((entry, now) => humanlayer.holdsPush(entry, now));
   const tasks = new TaskStore(harness, inference);
   tasks.useSidechats(sidechats);
   await startup.run("task_migration", () => tasks.prepare());

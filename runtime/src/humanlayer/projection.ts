@@ -285,6 +285,21 @@ export class HumanLayerProjection {
   projectName(task: TaskRow): string | undefined { return task.project_id === null ? undefined : this.projects.get(task.project_id); }
 
   /**
+   * When the owner last had this task open in a visible, focused HumanLayer
+   * window, from their own settings row; another member's focus does not
+   * count. Undefined when they never did, or the row is not read yet.
+   */
+  focusedAt(taskId: string, owner: string | undefined): number | undefined {
+    if (owner === undefined) return undefined;
+    for (const row of this.settings.values()) {
+      if (row.task_id !== taskId || row.user_id !== owner) continue;
+      const at = row.last_focused_at ?? null;
+      return at === null ? undefined : epochMs(at);
+    }
+    return undefined;
+  }
+
+  /**
    * The only place that decides what a task means. In order: an approval
    * waiting on the owner; a session still turning; a session waiting on a
    * usage limit; a failed or lost newest session; then, idle, a freeform task

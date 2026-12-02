@@ -46,7 +46,7 @@ const SHAPE_PATHS: Record<string, MockTable | "hosts"> = { "/v2/tasks": "tasks",
   "/v2/artifacts/metadata": "artifacts", "/v2/task-user-settings": "task_user_settings", "/v3/hosts": "hosts" };
 /** Each column's Postgres type, as Electric's `electric-schema` header names it; the mock's tables share column names. */
 const COLUMN_TYPES: Record<string, string> = Object.fromEntries([
-  ...["created_at", "updated_at", "last_seen", "last_updated_at", "responded_at", "file_size_bytes"].map((column) => [column, "int8"]),
+  ...["created_at", "updated_at", "last_seen", "last_updated_at", "responded_at", "file_size_bytes", "last_focused_at"].map((column) => [column, "int8"]),
   ...["archived", "is_draft", "slack_notifications_muted", "is_deleted"].map((column) => [column, "bool"]),
   ...["tool_input", "frontmatter", "capabilities"].map((column) => [column, "jsonb"]),
   ["num_events", "int4"],
@@ -101,6 +101,8 @@ export class HumanLayerMock {
   syncDown = false;
   /** How long a live shape request waits for a change before it answers up-to-date. */
   liveWaitMs = 50;
+  /** Optional gate per shape: its initial snapshot (`offset=-1`) waits on this promise before replying. */
+  readonly shapeGates = new Map<MockTable | "hosts", Promise<void>>();
   private readonly shapes = new Map<string, Shape>();
   private readonly waiting = new Set<() => void>();
   private closed = false;
@@ -248,6 +250,8 @@ export class HumanLayerMock {
     const shape = this.shape(name), handle = url.searchParams.get("handle"), offset = url.searchParams.get("offset") ?? "-1";
     if (handle !== null && handle !== shape.handle) return { status: 409, headers: { "electric-handle": shape.handle }, body: [{ headers: { control: "must-refetch" } }] };
     if (offset === "-1") {
+      const gate = this.shapeGates.get(name);
+      if (gate !== undefined) await gate;
       const rows = name === "hosts" ? this.hostRows() : [...this[name].values()];
       return { status: 200, headers: { "electric-handle": shape.handle, "electric-offset": `snap_${shape.log.length}`, "electric-schema": JSON.stringify(SCHEMA) },
         body: [...rows.map((row) => ({ key: `"public"."${name}"/"${String(row.id ?? row.host_id)}"`, value: encoded(row), headers: { operation: "insert" } })),
