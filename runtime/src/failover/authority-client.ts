@@ -174,9 +174,16 @@ function sendHttp1(
   });
 }
 
-function describeTransportError(error: unknown): string {
+function describeTransportError(error: unknown, seen: Set<unknown> = new Set(), depth = 0): string {
+  if (depth >= 4) return "";
+  if (error !== null && typeof error === "object") {
+    if (seen.has(error)) return "";
+    seen.add(error);
+  }
   if (error instanceof AggregateError) {
-    const inner = error.errors.map(describeTransportError).filter((part) => part.length > 0);
+    const inner = error.errors
+      .map((item) => describeTransportError(item, seen, depth + 1))
+      .filter((part) => part.length > 0);
     if (inner.length > 0) return [...new Set(inner)].join("; ");
   }
   if (error instanceof Error) {

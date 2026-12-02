@@ -21,7 +21,8 @@ const ALLOWED: readonly { file: string; use: string; why: string; only?: RegExp 
   { file: "notifications.ts", use: "node:http2", why: "The APNs client. Each send waits at the owner gate." },
   { file: "auth.ts", use: "node:http", why: "The loopback listener for the ChatGPT sign-in callback. It accepts and never dials." },
   { file: "auth.ts", use: "fetch(", why: "The OpenID exchange of a sign-in. It changes only this host's auth.json, which is not replicated." },
-  { file: "failover/authority-client.ts", use: "fetch(", why: "The authority itself, which is what the owner gate asks." },
+  { file: "failover/authority-client.ts", use: "node:http", why: "The authority itself, which is what the owner gate asks, pinned to HTTP/1.1." },
+  { file: "failover/authority-client.ts", use: "node:https", why: "The authority itself over TLS, which is what the owner gate asks, pinned to HTTP/1.1." },
   { file: "protocol.ts", use: "node:net", why: "isIPv4 checks an address format and opens nothing.", only: /^import \{ isIPv4 \} from "node:net";$/ },
   // rex-sdk, vendored. rex.ts dials only the coordinator's own Rex server, which Rust names, and only
   // for task workers and agents. Each write waits at the owner gate before its request is sent.
