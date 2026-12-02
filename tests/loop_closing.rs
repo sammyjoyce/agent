@@ -1447,7 +1447,7 @@ const DECOY_ROLE: &str = "decoy";
 const TRIAGE_ROLE: &str = "triage";
 const MAIN_ROLE: &str = "main";
 const ANY_NUMBER: RangeInclusive<usize> = 0..=usize::MAX;
-const KNOWN_DOCUMENTS: [&str; 40] = [
+const KNOWN_DOCUMENTS: [&str; 41] = [
     "agent.background",
     "agent.compaction.parts",
     "agent.delegation.receipts",
@@ -1470,6 +1470,7 @@ const KNOWN_DOCUMENTS: [&str; 40] = [
     "agent.source.event.records",
     "agent.source.pending",
     "agent.source.related",
+    "agent.task.budget",
     "agent.task.directory",
     "agent.task.membership",
     "agent.task.owner_wait",
