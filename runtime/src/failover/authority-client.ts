@@ -107,7 +107,7 @@ export class AuthorityClient implements AuthorityLink {
     if (status < 300) return bytes;
     const sentence = errorSentence(bytes) ?? `The authority answered ${request} with HTTP ${status}.`;
     if (status === 507) throw new AuthorityStorageFull(sentence);
-    if (status >= 500) throw new AuthorityUnreachable(sentence);
+    if (status >= 500) throw new AuthorityUnreachable(sentence, { status });
     if (status === 401 || status === 403) throw new AuthorityDenied(status, sentence);
     throw new AuthorityRejected(status, sentence);
   }

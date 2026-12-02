@@ -126,7 +126,7 @@ function openStorage(): Promise<Storage> {
 function retainedFiles(): RetainedFiles {
   switch (ownership.kind) {
     case "local": return new LocalFiles(state);
-    case "replicated": return new ReplicatedFiles(ownership.log, { link: ownership.link, stateDirectory: state, signal: closed.signal });
+    case "replicated": return new ReplicatedFiles(ownership.log, { link: ownership.link, stateDirectory: state, signal: closed.signal, onRetry: ownership.onRetry });
     default: return ownership satisfies never;
   }
 }
