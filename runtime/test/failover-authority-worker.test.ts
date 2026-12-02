@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
+import { createSecureServer as createHttp2SecureServer } from "node:http2";
 import { createServer, type Server, type Socket } from "node:net";
 import test, { type TestContext } from "node:test";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { AuthorityClient, AuthorityDenied, AuthorityProtocolError, AuthorityRejected, AuthorityStorageFull } from "../src/failover/authority-client.js";
 import { AuthorityUnreachable, repeatUntilAnswered } from "../src/failover/authority-link.js";
 import { CoordinatorAuthority } from "../src/failover/authority-worker.js";
@@ -477,4 +479,98 @@ test("a full local workerd authority returns 507 without advancing head, and acc
   assert.equal(outcome(await client.command({ op: "checkpoint", holder: primaryHolder, epoch: 1, record: { through: head, manifest: sha256(later) } })), "accepted");
   assert.equal(outcome(await client.command(append(head + 1, { batch: { pi_seq: head + 1, body: { kind: "inline", json: batchOf(2048) } } }))), "accepted");
   assert.equal((await client.record())?.state.head, head + 1);
+});
+
+function derLength(length: number): Buffer {
+  if (length < 0x80) return Buffer.from([length]);
+  const bytes: number[] = [];
+  for (let n = length; n > 0; n >>= 8) bytes.unshift(n & 0xff);
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+const der = (tag: number, content: Buffer) => Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+const derSeq = (...items: Buffer[]) => der(0x30, Buffer.concat(items));
+const derSet = (...items: Buffer[]) => der(0x31, Buffer.concat(items));
+const derOid = (...bytes: number[]) => der(0x06, Buffer.from(bytes));
+const derBitString = (content: Buffer) => der(0x03, Buffer.concat([Buffer.from([0]), content]));
+
+/** Ephemeral self-signed P-256 certificate valid for 127.0.0.1, with no external openssl binary. */
+function loopbackTlsIdentity(): { readonly key: string; readonly cert: string } {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spki = publicKey.export({ type: "spki", format: "der" });
+  const ecdsaSha256 = derSeq(derOid(0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02));
+  const cn = derSeq(derSet(derSeq(derOid(0x55, 0x04, 0x03), der(0x0c, Buffer.from("127.0.0.1")))));
+  const validity = derSeq(der(0x17, Buffer.from("240101000000Z")), der(0x17, Buffer.from("350101000000Z")));
+  const basicConstraints = derSeq(derOid(0x55, 0x1d, 0x13), der(0x01, Buffer.from([0xff])), der(0x04, derSeq(der(0x01, Buffer.from([0xff])))));
+  const san = derSeq(derOid(0x55, 0x1d, 0x11), der(0x04, derSeq(der(0x87, Buffer.from([127, 0, 0, 1])))));
+  const tbs = derSeq(
+    der(0xa0, der(0x02, Buffer.from([2]))),
+    der(0x02, Buffer.from([1])),
+    ecdsaSha256,
+    cn,
+    validity,
+    cn,
+    spki,
+    der(0xa3, derSeq(basicConstraints, san)),
+  );
+  const signature = sign("sha256", tbs, privateKey);
+  const certDer = derSeq(tbs, ecdsaSha256, derBitString(signature));
+  const base64 = certDer.toString("base64").replace(/(.{64})/g, "$1\n");
+  return {
+    key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    cert: `-----BEGIN CERTIFICATE-----\n${base64}\n-----END CERTIFICATE-----\n`,
+  };
+}
+
+test("the client negotiates HTTP/1.1 rather than HTTP/2 over TLS", async (t) => {
+  const { key, cert } = loopbackTlsIdentity();
+  const previous = getCACertificates("default");
+  setDefaultCACertificates([...previous, cert]);
+  t.after(() => setDefaultCACertificates(previous));
+
+  const versions: string[] = [];
+  const sockets = new Set<Socket>();
+  const server = createHttp2SecureServer({ key, cert, allowHTTP1: true }, (request, response) => {
+    versions.push(request.httpVersion);
+    response.writeHead(404, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "This coordinator is not enrolled." }));
+  });
+  server.on("connection", (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    for (const socket of sockets) socket.destroy();
+  }));
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+
+  const client = new AuthorityClient({ url: `https://127.0.0.1:${address.port}`, coordinatorId: coordinatorIds[1]!, token: "invented-token" });
+  assert.equal(await client.record(), undefined);
+  assert.deepEqual(versions, ["1.1"]);
+});
+
+test("the client fails promptly on HTTP 101 upgrade close and includes inner errors on refused dual-stack connects", async (t) => {
+  const server = createServer((socket) => {
+    socket.once("data", () => {
+      socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+    });
+  });
+  const port = await listening(server, t);
+  const started = Date.now();
+  await assert.rejects(
+    new AuthorityClient({ url: `http://127.0.0.1:${port}`, coordinatorId: coordinatorIds[1]!, token: "invented-token", timeoutMs: 10_000 }).record(),
+    (error: unknown) => error instanceof AuthorityUnreachable && error.message.includes("closed the connection"),
+  );
+  assert.ok(Date.now() - started < 2_000, "HTTP 101 upgrade close must fail immediately rather than waiting for timeoutMs");
+
+  const dead = createServer();
+  const closedPort = await listening(dead, t);
+  await new Promise((resolve) => dead.close(resolve));
+  await assert.rejects(
+    new AuthorityClient({ url: `http://localhost:${closedPort}`, coordinatorId: coordinatorIds[1]!, token: "invented-token", timeoutMs: 2_000 }).record(),
+    (error: unknown) => error instanceof AuthorityUnreachable && !error.message.endsWith(": .") && error.message.includes("ECONNREFUSED"),
+  );
 });

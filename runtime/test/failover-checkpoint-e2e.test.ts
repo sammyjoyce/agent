@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { beginUpload, writeChunk } from "../src/attachment-upload.js";
 import type { CheckpointManifest } from "../src/generated/CheckpointManifest.js";
-import { startFaultProxy } from "./fixtures/failover-fault-proxy.js";
+import { blobs, startFaultProxy } from "./fixtures/failover-fault-proxy.js";
 import { exists, fingerprint, HOLDERS, ownerActivity, sha256, World, type CheckpointedReceipt, type EnrolledReceipt, type FollowedReceipt,
   type JoinedReceipt, type StatusReceipt } from "./fixtures/failover-hosts.js";
 import { logEntries, retainedFiles, tables } from "./fixtures/failover-state.js";
@@ -151,5 +151,24 @@ test("a checkpoint is stored in parts and replaces the log entries it covers", {
     const owned = await retainedFiles(owner.state);
     for (const [path, digest] of Object.entries(await retainedFiles(late.state))) assert.equal(digest, owned[path], path);
     assert.deepEqual(tables(late.state), tables(owner.state));
+  });
+
+  await t.test("checkpoint survives transient blob upload resets and fails cleanly when uploads stay unavailable", async (t) => {
+    const coordinator = world.coordinator(), proxy = await startFaultProxy(t, world.authorityUrl);
+    const owner = await world.host(coordinator, OWNER, proxy.url);
+    await owner.create();
+    await owner.receipt<EnrolledReceipt>("enroll");
+    await ownerActivity(owner, ["first", "second"]);
+
+    proxy.inject({ fault: { kind: "drop-after-apply" }, times: 2, match: (request) => request.method === "PUT" && blobs(request) });
+    proxy.inject({ fault: { kind: "unavailable" }, times: 2, match: (request) => request.method === "PUT" && blobs(request) });
+    const stored = await owner.receipt<CheckpointedReceipt>("checkpoint", "--part-bytes", "8192");
+    assert.equal(stored.checkpoint.through, (await owner.authorityState()).head);
+
+    await ownerActivity(owner, ["third"]);
+    proxy.inject({ fault: { kind: "unavailable" }, match: (request) => request.method === "PUT" && blobs(request) });
+    const failed = await owner.failover("checkpoint", "--part-bytes", "8192");
+    assert.notEqual(failed.code, 0, "persistent blob upload failure must fail instead of retrying forever");
+    assert.match(failed.stderr, /fault proxy refused/);
   });
 });

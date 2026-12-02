@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { AuthorityRejected } from "../src/failover/authority-client.js";
+import { AuthorityUnreachable } from "../src/failover/authority-link.js";
 import { fetchCheckpoint, parseCheckpointManifest, readCheckpointManifest, storeCheckpoint } from "../src/failover/checkpoint-store.js";
 import { sha256Hex } from "../src/failover/log-entry.js";
 import { CHECKPOINT_FORMAT, CHECKPOINT_PART_BYTES } from "../src/generated/failover-operator.js";
@@ -90,4 +92,80 @@ test("a checkpoint manifest is parsed strictly", () => {
     ["a coordinator that is no UUID", { ...manifest, coordinator_id: "invented" }],
   ];
   for (const [label, value] of refused) assert.throws(() => parseCheckpointManifest(value), /The checkpoint manifest/, label);
+});
+
+test("storeCheckpoint retries transient unreachable putBlob failures on parts and manifest, bounds retries, and does not retry rejected uploads", async (t) => {
+  const source = await archive(t);
+  const header = { through: 7, pi_seq: 41, coordinator_id: COORDINATOR };
+
+  const transient = new MemoryAuthority();
+  const attempts = new Map<string, number>();
+  let failedPart: string | undefined;
+  let manifestAttempts = 0;
+  const flakyStore = {
+    getBlob: (sha256: string) => transient.getBlob(sha256),
+    async putBlob(sha256: string, bytes: Uint8Array) {
+      const count = (attempts.get(sha256) ?? 0) + 1;
+      attempts.set(sha256, count);
+      const isManifest = Buffer.from(bytes).toString("utf8").startsWith('{"format":');
+      if (isManifest) {
+        manifestAttempts = count;
+        if (count <= 2) throw new AuthorityUnreachable("Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM");
+      } else if (failedPart === undefined || failedPart === sha256) {
+        failedPart = sha256;
+        if (count <= 2) throw new AuthorityUnreachable("Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM");
+      }
+      await transient.putBlob(sha256, bytes);
+    },
+  };
+  const fastRetry = { initialDelayMs: 5, maxDelayMs: 20 };
+  const stored = await storeCheckpoint(flakyStore, source, header, 100, fastRetry);
+  assert.ok(failedPart !== undefined && (attempts.get(failedPart) ?? 0) === 3, "the flaky part succeeded on its third attempt");
+  assert.equal(manifestAttempts, 3, "the manifest succeeded on its third attempt");
+  const target = join(await directory(t), "fetched");
+  await fetchCheckpoint(transient, await readCheckpointManifest(transient, stored.manifest), target);
+  assert.deepEqual(await fingerprint(target), await fingerprint(source));
+
+  let rejectedCalls = 0;
+  const rejectingStore = {
+    getBlob: (sha256: string) => transient.getBlob(sha256),
+    async putBlob() {
+      rejectedCalls += 1;
+      throw new AuthorityRejected(422, "The bytes do not match the SHA-256 in the path.");
+    },
+  };
+  await assert.rejects(storeCheckpoint(rejectingStore, source, header, 100, fastRetry), AuthorityRejected);
+  assert.ok(rejectedCalls >= 1 && rejectedCalls <= 4, `rejected uploads must not retry per part; saw ${rejectedCalls} calls`);
+
+  let siblingAttempts = 0;
+  let seenFirst = false;
+  const cancelSiblingStore = {
+    getBlob: (sha256: string) => transient.getBlob(sha256),
+    async putBlob() {
+      if (!seenFirst) {
+        seenFirst = true;
+        siblingAttempts += 1;
+        throw new AuthorityUnreachable("transient reset");
+      }
+      throw new AuthorityRejected(422, "invalid hash");
+    },
+  };
+  const startedAt = Date.now();
+  await assert.rejects(storeCheckpoint(cancelSiblingStore, source, header, 100, { maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 5_000 }), AuthorityRejected);
+  assert.ok(Date.now() - startedAt < 1_000, "sibling retry timers must abort promptly when another part fails");
+  assert.equal(siblingAttempts, 1, "aborted sibling must not retry after another part rejects");
+
+  const permanentCounts = new Map<string, number>();
+  const downStore = {
+    getBlob: (sha256: string) => transient.getBlob(sha256),
+    async putBlob(sha256: string) {
+      permanentCounts.set(sha256, (permanentCounts.get(sha256) ?? 0) + 1);
+      throw new AuthorityUnreachable("The authority is down.");
+    },
+  };
+  await assert.rejects(storeCheckpoint(downStore, source, header, 100, fastRetry), AuthorityUnreachable);
+  const maxSeen = Math.max(...permanentCounts.values());
+  assert.equal(maxSeen, 5, `persistent unreachable failures must stop after 5 attempts; saw ${maxSeen}`);
+
+  await assert.rejects(storeCheckpoint(transient, source, header, 100, { maxAttempts: Number.NaN }), /maxAttempts/);
 });
