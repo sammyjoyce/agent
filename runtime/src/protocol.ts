@@ -9,6 +9,7 @@ import type { ApnsConfig } from "./generated/ApnsConfig.js";
 import type { HumanLayerHandoff } from "./generated/HumanLayerHandoff.js";
 import type { ModelProvider } from "./generated/ModelProvider.js";
 import { AuthError } from "./auth.js";
+import { AUTHORITY_STORAGE_FULL_MESSAGE, AuthorityStorageFull } from "./failover/authority-link.js";
 import { ModelsError } from "@earendil-works/pi-ai/utils/models-error";
 
 const ajv = new Ajv2020({ strict: true });
@@ -117,8 +118,9 @@ export function errorEvent(error: unknown): Extract<RuntimeEventKind, { type: "f
 function storageFailure(error: unknown): string | undefined {
   const seen = new Set<unknown>();
   try {
-    for (let depth = 0; depth < 4 && object(error) && !seen.has(error); depth += 1) {
+    for (let depth = 0; depth < 8 && object(error) && !seen.has(error); depth += 1) {
       seen.add(error);
+      if (error instanceof AuthorityStorageFull) return AUTHORITY_STORAGE_FULL_MESSAGE;
       if (error.code === "ERR_SQLITE_ERROR" && typeof error.errcode === "number" && Number.isInteger(error.errcode)) {
         // Extended SQLite result codes retain the primary code in their low byte.
         switch (error.errcode & 0xff) {

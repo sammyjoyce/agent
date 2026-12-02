@@ -4,8 +4,9 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server, type Socket } from "node:net";
 import test, { type TestContext } from "node:test";
-import { AuthorityClient, AuthorityDenied, AuthorityProtocolError, AuthorityRejected } from "../src/failover/authority-client.js";
-import { AuthorityUnreachable } from "../src/failover/authority-link.js";
+import { AuthorityClient, AuthorityDenied, AuthorityProtocolError, AuthorityRejected, AuthorityStorageFull } from "../src/failover/authority-client.js";
+import { AuthorityUnreachable, repeatUntilAnswered } from "../src/failover/authority-link.js";
+import { CoordinatorAuthority } from "../src/failover/authority-worker.js";
 import { commandHolder } from "../src/failover/authority-wire.js";
 import type { AuthorityCommand } from "../src/generated/AuthorityCommand.js";
 import type { AuthorityReply } from "../src/generated/AuthorityReply.js";
@@ -366,4 +367,114 @@ test("the client refuses a 2xx body that is not the answer it asked for, and doe
   await assert.rejects(clientAt(port).command(enroll), (error: unknown) => error instanceof AuthorityProtocolError && error.message.includes("state"));
   await assert.rejects(clientAt(port).record(), (error: unknown) => error instanceof AuthorityProtocolError && error.message.includes("not JSON"));
   assert.equal(requests, 2);
+});
+
+test("HTTP 507 raises AuthorityStorageFull and repeatUntilAnswered stops immediately", async (t) => {
+  let requests = 0;
+  const server = createHttpServer((_, response) => {
+    requests += 1;
+    response.writeHead(507, { "content-type": "application/json" }).end(JSON.stringify({
+      error: "The failover authority database is full. Run `beep-boop failover checkpoint` to trim the replication log.",
+    }));
+  });
+  const port = await listening(server, t);
+  await assert.rejects(
+    repeatUntilAnswered(() => clientAt(port).command(enroll)),
+    (error: unknown) => error instanceof AuthorityStorageFull && !(error instanceof AuthorityUnreachable)
+      && error.message.includes("database is full") && error.message.includes("beep-boop failover checkpoint"),
+  );
+  assert.equal(requests, 1);
+});
+
+test("CoordinatorAuthority returns HTTP 507 when SQLite reports the database size limit", async () => {
+  const stored = JSON.stringify({ state: { kind: "active", epoch: 1, holder: primaryHolder, head: 0 }, checkpoint: { through: 0, manifest } });
+  const emptyCursor = { toArray: () => [], [Symbol.iterator]: function* () {} };
+  const object = new CoordinatorAuthority({
+    storage: {
+      sql: {
+        exec(query: string) {
+          if (query.startsWith("SELECT json FROM record")) return { toArray: () => [{ json: stored }], [Symbol.iterator]: function* () { yield { json: stored }; } };
+          if (query.startsWith("INSERT INTO log")) throw new Error("Exceeded the maximum database size.");
+          return emptyCursor;
+        },
+      },
+      transactionSync<T>(closure: () => T) { return closure(); },
+    },
+  }, {
+    AUTHORITY: { idFromName: () => ({ toString: () => "id" }), get: () => ({ fetch: () => Promise.reject(new Error("unused")) }) },
+    BLOBS: { head: async () => ({ size: 1 }), get: async () => null, put: async () => ({ size: 1 }) },
+    AUTHORITY_CREDENTIALS: "[]",
+  });
+  const response = await object.fetch(new Request("https://authority.internal/", {
+    method: "POST",
+    body: JSON.stringify({ name: "command", coordinator: coordinatorIds[1], command: append(1) }),
+  }));
+  assert.equal(response.status, 507);
+  const body = await response.json() as { error: string };
+  assert.match(body.error, /database is full/i);
+  assert.match(body.error, /beep-boop failover checkpoint/);
+});
+
+test("CoordinatorAuthority deletes trimmed log rows before updating record on checkpoint", async () => {
+  const stored = JSON.stringify({ state: { kind: "active", epoch: 1, holder: primaryHolder, head: 5 }, checkpoint: { through: 0, manifest } });
+  const emptyCursor = { toArray: () => [], [Symbol.iterator]: function* () {} };
+  let freedPages = false;
+  const object = new CoordinatorAuthority({
+    storage: {
+      sql: {
+        exec(query: string) {
+          if (query.startsWith("SELECT json FROM record")) return { toArray: () => [{ json: stored }], [Symbol.iterator]: function* () { yield { json: stored }; } };
+          if (query.startsWith("DELETE FROM log")) { freedPages = true; return emptyCursor; }
+          if (query.startsWith("INSERT INTO record") && !freedPages) throw new Error("Exceeded the maximum database size.");
+          return emptyCursor;
+        },
+      },
+      transactionSync<T>(closure: () => T) { return closure(); },
+    },
+  }, {
+    AUTHORITY: { idFromName: () => ({ toString: () => "id" }), get: () => ({ fetch: () => Promise.reject(new Error("unused")) }) },
+    BLOBS: { head: async () => ({ size: 1 }), get: async () => null, put: async () => ({ size: 1 }) },
+    AUTHORITY_CREDENTIALS: "[]",
+  });
+  const response = await object.fetch(new Request("https://authority.internal/", {
+    method: "POST",
+    body: JSON.stringify({
+      name: "command",
+      coordinator: coordinatorIds[1],
+      command: { op: "checkpoint", holder: primaryHolder, epoch: 1, record: { through: 5, manifest } },
+    }),
+  }));
+  assert.equal(response.status, 200);
+  const reply = await response.json() as AuthorityReply;
+  assert.equal(reply.result, "accepted");
+  assert.equal(freedPages, true);
+});
+
+test("a full local workerd authority returns 507 without advancing head, and accepts appends again after checkpoint", { timeout: 60_000 }, async (t) => {
+  const coordinator = coordinatorIds[1]!;
+  const authority = await startAuthority({ context: t, grants: [{ coordinator, holder: primaryHolder }], maxDatabaseBytes: 32_768 });
+  const client = new AuthorityClient({ url: authority.url, coordinatorId: coordinator, token: authority.credentials[0]!.token });
+  await client.putBlob(manifest, manifestBytes);
+  assert.equal(outcome(await client.command(enroll)), "accepted");
+
+  let head = 0;
+  let fullError: unknown;
+  for (let at = 1; at <= 40; at += 1) {
+    try {
+      assert.equal(outcome(await client.command(append(at, { batch: { pi_seq: at, body: { kind: "inline", json: batchOf(2048) } } }))), "accepted");
+      head = at;
+    } catch (error) {
+      fullError = error;
+      break;
+    }
+  }
+  assert.ok(fullError instanceof AuthorityStorageFull, `expected AuthorityStorageFull, got ${String(fullError)}`);
+  assert.ok(head >= 1, "at least one entry landed before reaching the ceiling");
+  assert.equal((await client.record())?.state.head, head, "the failed append rolled back without advancing head");
+
+  const later = Buffer.from("invented checkpoint manifest after full database");
+  await client.putBlob(sha256(later), later);
+  assert.equal(outcome(await client.command({ op: "checkpoint", holder: primaryHolder, epoch: 1, record: { through: head, manifest: sha256(later) } })), "accepted");
+  assert.equal(outcome(await client.command(append(head + 1, { batch: { pi_seq: head + 1, body: { kind: "inline", json: batchOf(2048) } } }))), "accepted");
+  assert.equal((await client.record())?.state.head, head + 1);
 });

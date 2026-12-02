@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { errorEvent, invalidHostReply, protocolLines, validEvent, validRequest } from "../src/protocol.js";
+import { AUTHORITY_STORAGE_FULL_MESSAGE, AuthorityStorageFull } from "../src/failover/authority-link.js";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,6 +26,14 @@ test("real SQLite failures retain storage classification through native cause wr
     assert.equal(validEvent({ version: 1, id: 1, event }), true);
     assert.equal(JSON.stringify(event).includes("private-path-and-content"), false);
   } finally { database.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("AuthorityStorageFull maps to storage_unavailable with the fixed checkpoint message", () => {
+  const secret = "private-authority-response-body";
+  const event = errorEvent(new Error("wrapped-session-failure", { cause: new AuthorityStorageFull(secret) }));
+  assert.deepEqual(event, { type: "failure", code: "storage_unavailable", message: `${AUTHORITY_STORAGE_FULL_MESSAGE} Saved state is retained.` });
+  assert.equal(validEvent({ version: 1, id: 1, event }), true);
+  assert.equal(JSON.stringify(event).includes(secret), false);
 });
 
 test("owned provider failures and unknown programming failures have distinct sanitized codes", () => {

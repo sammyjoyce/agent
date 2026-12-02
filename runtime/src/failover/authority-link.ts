@@ -10,6 +10,16 @@ const RETRY_CAP_MS = 5_000;
 /** The authority did not answer: a transport failure, a timeout or a server error. Only this rejection is safe to repeat. */
 export class AuthorityUnreachable extends Error {}
 
+export const AUTHORITY_STORAGE_FULL_MESSAGE = "The failover authority database is full. Run `beep-boop failover checkpoint` to trim the replication log.";
+
+/** The authority database reached its storage limit. Repeating the request will not succeed until a checkpoint trims the log. */
+export class AuthorityStorageFull extends Error {
+  constructor(message = AUTHORITY_STORAGE_FULL_MESSAGE, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "AuthorityStorageFull";
+  }
+}
+
 /**
  * Repeats an exchange until the authority answers, waiting longer after each
  * try. Use it only for an exchange the authority takes twice as once. Any

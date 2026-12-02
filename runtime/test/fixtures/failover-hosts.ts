@@ -147,14 +147,18 @@ export class World {
   private constructor(readonly directory: string, readonly authorityUrl: string, readonly binary: string, readonly runtime: string, private readonly bin: string,
     private readonly credentials: readonly { coordinator: string; holder: string | null; token: string }[], private readonly children: Set<ChildProcess>) {}
 
-  static async start(t: TestContext): Promise<World> {
+  static async start(t: TestContext, options: { readonly maxDatabaseBytes?: number } = {}): Promise<World> {
     const directory = await mkdtemp("/tmp/bb-failover-");
     const children = new Set<ChildProcess>();
     t.after(async () => {
       for (const child of children) if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* It already ended. */ }
       await rm(directory, { recursive: true, force: true });
     });
-    const authority = await startAuthority({ context: t, grants: COORDINATORS.flatMap((coordinator) => HOLDERS.map((holder) => ({ coordinator, holder }))) });
+    const authority = await startAuthority({
+      context: t,
+      grants: COORDINATORS.flatMap((coordinator) => HOLDERS.map((holder) => ({ coordinator, holder }))),
+      ...(options.maxDatabaseBytes === undefined ? {} : { maxDatabaseBytes: options.maxDatabaseBytes }),
+    });
     const bin = join(directory, "bin"), runtime = join(directory, "runtime");
     await mkdir(bin, { mode: 0o700 });
     await symlink(process.execPath, join(bin, "node"));
