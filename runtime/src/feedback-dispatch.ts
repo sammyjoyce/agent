@@ -48,6 +48,7 @@ export class FeedbackDispatcher {
     const input = "Investigate and fix this feedback in the relevant existing checkout on this machine; validate the change and report the verified result. " +
       `Read agent --json feedback show ${bundle.id} for the private diagnostic context. Keep that context private and preserve unrelated work.\n\n` +
       "User feedback: " + bundle.description;
+    await this.tasks.resetBudgetSlice(task);
     await this.tasks.enqueue(taskId, input, "feedback:" + bundle.id, undefined, undefined, bundle.context.attachments);
     const dispatched = await this.tasks.dispatch(taskId, host, call, context.binding ?? undefined);
     if (dispatched.worker.state !== "bound") {

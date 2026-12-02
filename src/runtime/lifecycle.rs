@@ -56,6 +56,7 @@ impl RequestLifecycle {
             | RuntimeCommand::ConnectWorker { .. }
             | RuntimeCommand::Native { .. } => return None,
             RuntimeCommand::ConversationUsage { .. }
+            | RuntimeCommand::CompactConversation { .. }
             | RuntimeCommand::Attachment { .. }
             | RuntimeCommand::SyncJobs { .. }
             | RuntimeCommand::JobStatus

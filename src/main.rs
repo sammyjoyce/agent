@@ -113,6 +113,19 @@ enum Action {
     Status,
     Logout,
     Usage,
+    /// Compact a conversation's active context into a durable summary checkpoint.
+    Compact {
+        /// Exact conversation ID to compact (defaults to Main chat, "1").
+        #[arg(
+            long,
+            default_value = "1",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        conversation: String,
+        /// Optional focus instructions for the compaction summary.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        instructions: Option<String>,
+    },
     /// Show background source coverage and checkpoints.
     Sources,
     /// Validate or reconcile Git-managed scheduled jobs, independently of sources.
@@ -1162,6 +1175,7 @@ async fn run(
                 jobs: startup_jobs(&config),
             }),
             observer_release_after_seconds: config.observer_release_after_seconds,
+            task_budget: config.task_budget,
         };
         let dreams = config.dreams_policy()?;
         return service::serve_configured(
@@ -1243,6 +1257,15 @@ async fn run(
         },
         Action::Logout => RuntimeCommand::Logout,
         Action::Sources => RuntimeCommand::SourceStates,
+        Action::Compact {
+            conversation,
+            instructions,
+        } => RuntimeCommand::CompactConversation {
+            conversation_id: conversation,
+            instructions: instructions
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+        },
         Action::Jobs { command } => match command {
             JobsAction::Run(args) => args.request(),
             JobsAction::Sync { directories } => {
@@ -6150,6 +6173,23 @@ fn display(event: &RuntimeEventKind, json: bool) -> Result<()> {
         }
         RuntimeEventKind::ConversationUsage { usage } => {
             println!("{}", usage::format_conversation(usage))
+        }
+        RuntimeEventKind::ConversationCompacted {
+            conversation_id,
+            compacted,
+            entry_id,
+        } => {
+            if *compacted {
+                println!(
+                    "Compacted conversation {conversation_id}{}.",
+                    entry_id
+                        .as_deref()
+                        .map(|id| format!(" (checkpoint entry {id})"))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!("Conversation {conversation_id} had nothing to compact.");
+            }
         }
         RuntimeEventKind::History { messages, .. } => {
             use agent_cli::protocol::HistoryRole;

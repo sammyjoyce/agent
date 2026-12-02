@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { AttachmentStore, AttachmentError, validateInput } from "./attachments.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AssistantEntry, createRegistry, Harness, ROOT_CONVERSATION_ID, type Conversation, type Storage, type Submission } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type Storage, type Submission } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
@@ -16,7 +16,8 @@ import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError, modelFailureMessage } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
 import { validRequest, validEvent, validApnsConfig, validHumanLayerHandoff, errorEvent, invalidHostReply, protocolLines, ModelTurnError } from "./protocol.js";
-import { TaskError, TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
+import { nativeConversationId, TaskError, TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
+import { TaskBudgetController } from "./task_budget.js";
 import { readTaskGraph, watchTaskGraph } from "./task-graph.js";
 import { HistoryStore } from "./history.js";
 import { HistoryImports } from "./importer.js";
@@ -253,7 +254,7 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
   return hostRequests.call(backgroundOwner, command, signal);
 }
 
-type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; sidechats: SidechatStore; resources: ResourceStore; notifications: Notifications;
+type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; taskBudget: TaskBudgetController; sidechats: SidechatStore; resources: ResourceStore; notifications: Notifications;
   histories: HistoryStore; catalog: ConversationCatalog; attachments: AttachmentStore; feedback: FeedbackStore; repairs: FeedbackDispatcher; background: BackgroundScheduler;
   telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; discovery: ToolDiscovery; serviceExecution: ActorExecution; goals: GoalStore; rexTools: RexTools | undefined;
   humanlayer: HumanLayerBridge | undefined; actions: ActionEngine };
@@ -279,6 +280,10 @@ async function openApplication(): Promise<Application> {
   // A HumanLayer notice about a task the user has open in HumanLayer is not pushed; it still shows, with its card and Active Work row.
   if (humanlayer !== undefined) notifications.useHold((entry, now) => humanlayer.holdsPush(entry, now));
   const tasks = new TaskStore(harness, inference);
+  const taskBudget = new TaskBudgetController(harness, tasks);
+  tasks.useTaskBudget(taskBudget);
+  const taskBudgetExtension = taskBudget.extension();
+  registry.install(taskBudgetExtension);
   tasks.useSidechats(sidechats);
   await startup.run("task_migration", () => tasks.prepare());
   const files = retainedFiles();
@@ -332,7 +337,7 @@ async function openApplication(): Promise<Application> {
     // still need its terminal receipts, exactly once per commit.
     if (!mirroredToObservers) publishToObservers(conversationId, event);
   });
-  const core = { stopInputDelivery, harness, tasks, sidechats, environment, executions, sources, resources, histories, catalog, imports, retrieval, attachments, feedback, repairs, notifications, telemetry };
+  const core = { stopInputDelivery, harness, tasks, taskBudget, sidechats, environment, executions, sources, resources, histories, catalog, imports, retrieval, attachments, feedback, repairs, notifications, telemetry };
   const background = new BackgroundScheduler(harness, registry, tasks, {
     ready: waitForBackground,
     async plan(cadence, after, now, signal) {
@@ -385,7 +390,7 @@ async function openApplication(): Promise<Application> {
   // Registered on every coordinator so a recovered call resolves; offered only under the assistant profile.
   const humanlayerTools = createHumanLayerTools(humanlayer, executions); registry.install(humanlayerTools);
   const { toolsets, installed } = applyToolSurfaces(withActorPolicies(createToolsets({ guidance, tools, sidechatTools, sourceTools, resourceTools, browserTools, jobTools, goalTools, rexTools,
-    profile, humanlayerTools: humanlayer === undefined ? undefined : humanlayerTools }), { responsePolicy, inputOrigins }), TOOL_SURFACES, discovery);
+    profile, humanlayerTools: humanlayer === undefined ? undefined : humanlayerTools }), { responsePolicy, inputOrigins, taskBudget: taskBudgetExtension }), TOOL_SURFACES, discovery);
   for (const extension of installed) registry.install(extension);
   const dreams = createDreamsTools(harness, tasks, executions); registry.install(dreams);
   const dreamsToolset = createDreamsToolset({ guidance, inputOrigins, dreams });
@@ -884,6 +889,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "run_job": emit(id, { type: "job_run", run: await (await app()).background.runJob(command) }); break;
       case "configure_coordinator": {
         const application = await app();
+        application.taskBudget.configure(command.bootstrap.task_budget);
         await application.startup.run("environment_configure", () => application.environment.configure(command.bootstrap));
         const releaseAfter = command.bootstrap.observer_release_after_seconds;
         if (releaseAfter !== undefined) application.tasks.useObserverReleaseAfter(releaseAfter * 1000);
@@ -916,6 +922,44 @@ async function handle(request: RuntimeRequest): Promise<void> {
         const application = await app();
         emit(id, { type: "conversation_usage", usage: await conversationUsage(application.harness,
           command.conversation_id, await application.telemetry.status()) });
+        break;
+      }
+      case "compact_conversation": {
+        const application = await app();
+        const native = nativeConversationId(command.conversation_id);
+        const conversation = await application.harness.conversation(native, BACKGROUND_CONTEXT);
+        if (conversation === undefined) throw new TaskError("The saved conversation is unavailable");
+        const taskId = await conversation.compact(command.instructions ?? undefined, BACKGROUND_CONTEXT);
+        const settled = await application.harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+        if (settled.state.outcome.status !== "completed") {
+          throw new TaskError("Context compaction did not complete; saved history is retained");
+        }
+        let entryId = settled.state.outcome.result.entryId?.toString();
+        const submissionId = settled.state.outcome.result.submissionId;
+        if (entryId === undefined && submissionId !== undefined) {
+          const submission = await application.harness.submission(submissionId, BACKGROUND_CONTEXT);
+          if (submission !== undefined) {
+            // An aborted/failed run leaves queued writes waiting until the next boundary.
+            while (true) {
+              const status = await submission.status(BACKGROUND_CONTEXT);
+              if (status.status !== "queued") break;
+              const run = (await application.harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT))?.run;
+              if (run !== undefined) await application.harness.waitForTask(run.taskId, BACKGROUND_CONTEXT);
+              else await conversation.submit({ type: "write", entry: { kind: "agent.inbox_boundary", model: [] } }, BACKGROUND_CONTEXT);
+            }
+            const placed = await submission.wait(BACKGROUND_CONTEXT);
+            if (placed.status === "unanswered") {
+              throw new TaskError(`Context compaction could not be placed (${placed.reason}); saved history is retained`);
+            }
+            if (placed.status === "done" && placed.entry !== undefined) entryId = placed.entry.toString();
+          }
+        }
+        emit(id, {
+          type: "conversation_compacted",
+          conversation_id: command.conversation_id,
+          compacted: entryId !== undefined,
+          ...(entryId === undefined ? {} : { entry_id: entryId }),
+        });
         break;
       }
       case "usage": {

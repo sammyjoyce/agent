@@ -890,6 +890,17 @@
         },
         "settings": {
           "$ref": "#/$defs/CoordinatorSettings"
+        },
+        "task_budget": {
+          "description": "Optional per-task autonomous execution caps.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskBudget"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3532,6 +3543,28 @@
         {
           "type": "object",
           "properties": {
+            "conversation_id": {
+              "type": "string"
+            },
+            "instructions": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "compact_conversation"
+            }
+          },
+          "required": [
+            "type",
+            "conversation_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "request": {
               "$ref": "#/$defs/AttachmentRequest"
             },
@@ -5927,6 +5960,48 @@
         "chats",
         "messages"
       ]
+    },
+    "TaskBudget": {
+      "description": "`[task_budget]`: bounds autonomous task work so a single PR or review loop\npauses for owner review instead of burning unbounded quota. A direct user\nmessage to the task begins a fresh budget slice.",
+      "type": "object",
+      "properties": {
+        "max_autonomous_dispatches": {
+          "description": "Maximum autonomous coordinator or peer-task dispatches admitted to a task\nsince its last direct user message.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_cost_usd": {
+          "description": "Maximum cumulative API-equivalent USD cost (when priced by the catalog)\nacross a task and its child agents since its last direct user message.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "max_model_calls": {
+          "description": "Maximum cumulative model calls across a task and its child agents since\nits last direct user message.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_turns_per_run": {
+          "description": "Maximum tool rounds inside a single worker or child-agent run.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     },
     "TaskId": {
       "type": "string",

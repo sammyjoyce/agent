@@ -438,6 +438,9 @@ impl Trace {
             }
             | RuntimeCommand::ConversationUsage {
                 conversation_id, ..
+            }
+            | RuntimeCommand::CompactConversation {
+                conversation_id, ..
             } => {
                 trace.conversation_id = token(conversation_id);
             }

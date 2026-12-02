@@ -43,15 +43,16 @@ export function createToolsets({ guidance, tools, sourceTools, resourceTools, br
   };
 }
 
-export function withActorPolicies(toolsets: Toolsets, { responsePolicy, inputOrigins }: {
-  responsePolicy: Extension; inputOrigins: Extension;
+export function withActorPolicies(toolsets: Toolsets, { responsePolicy, inputOrigins, taskBudget }: {
+  responsePolicy: Extension; inputOrigins: Extension; taskBudget?: Extension;
 }): Toolsets {
+  const budget = taskBudget === undefined ? [] : [taskBudget];
   return {
     ...toolsets,
     main: [...toolsets.main, responsePolicy, inputOrigins],
     sidechat: [...toolsets.sidechat, inputOrigins],
-    worker: [...toolsets.worker, inputOrigins],
-    agent: [...toolsets.agent, inputOrigins],
+    worker: [...toolsets.worker, inputOrigins, ...budget],
+    agent: [...toolsets.agent, inputOrigins, ...budget],
   };
 }
 

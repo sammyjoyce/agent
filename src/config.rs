@@ -91,6 +91,63 @@ pub struct HumanLayerHandoff {
     pub session_file: PathBuf,
 }
 
+/// `[task_budget]`: bounds autonomous task work so a single PR or review loop
+/// pauses for owner review instead of burning unbounded quota. A direct user
+/// message to the task begins a fresh budget slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct TaskBudget {
+    /// Maximum tool rounds inside a single worker or child-agent run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_turns_per_run: Option<u32>,
+    /// Maximum autonomous coordinator or peer-task dispatches admitted to a task
+    /// since its last direct user message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_autonomous_dispatches: Option<u32>,
+    /// Maximum cumulative model calls across a task and its child agents since
+    /// its last direct user message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_model_calls: Option<u32>,
+    /// Maximum cumulative API-equivalent USD cost (when priced by the catalog)
+    /// across a task and its child agents since its last direct user message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_cost_usd: Option<f64>,
+}
+
+impl TaskBudget {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(turns) = self.max_turns_per_run {
+            ensure!(
+                TASK_MAX_TURNS_PER_RUN.contains(&turns),
+                "Task budget max_turns_per_run must be between 1 and 500"
+            );
+        }
+        if let Some(dispatches) = self.max_autonomous_dispatches {
+            ensure!(
+                TASK_MAX_AUTONOMOUS_DISPATCHES.contains(&dispatches),
+                "Task budget max_autonomous_dispatches must be between 1 and 100"
+            );
+        }
+        if let Some(calls) = self.max_model_calls {
+            ensure!(
+                TASK_MAX_MODEL_CALLS.contains(&calls),
+                "Task budget max_model_calls must be between 1 and 5000"
+            );
+        }
+        if let Some(cost) = self.max_cost_usd {
+            ensure!(
+                cost.is_finite() && cost > 0.0 && cost <= TASK_MAX_COST_USD,
+                "Task budget max_cost_usd must be finite, greater than 0, and at most 10000"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
@@ -135,6 +192,9 @@ pub struct ClientConfig {
     /// Coordinator-local: where Dreams may propose edits and how it checks them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dreams: Option<crate::dreams::DreamsPolicyFile>,
+    /// Optional autonomous execution caps per task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_budget: Option<TaskBudget>,
 }
 
 impl ClientConfig {
@@ -189,11 +249,16 @@ impl Default for ClientConfig {
             observer_release_after_seconds: None,
             scrawl_feedback: false,
             dreams: None,
+            task_budget: None,
         }
     }
 }
 
 pub const OBSERVER_RELEASE_SECONDS: std::ops::RangeInclusive<u32> = 1..=86_400;
+pub const TASK_MAX_TURNS_PER_RUN: std::ops::RangeInclusive<u32> = 1..=500;
+pub const TASK_MAX_AUTONOMOUS_DISPATCHES: std::ops::RangeInclusive<u32> = 1..=100;
+pub const TASK_MAX_MODEL_CALLS: std::ops::RangeInclusive<u32> = 1..=5_000;
+pub const TASK_MAX_COST_USD: f64 = 10_000.0;
 
 fn default_poll_interval() -> u64 {
     60
@@ -213,6 +278,8 @@ pub struct ManagedSettings {
     pub profile: Option<Profile>,
     /// Where HumanLayer lives. The sign-in stays private to the host.
     pub humanlayer: Option<HumanLayerConfig>,
+    /// Declarative per-task autonomous execution limits.
+    pub task_budget: Option<TaskBudget>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -274,6 +341,9 @@ pub fn apply(path: &Path, settings_path: &Path) -> Result<ApplyResult> {
     }
     if let Some(humanlayer) = managed.humanlayer {
         config.humanlayer = Some(humanlayer);
+    }
+    if let Some(budget) = managed.task_budget {
+        config.task_budget = Some(budget);
     }
     // Path expansion is a runtime view; retain portable ~/ paths on disk.
     validate(&mut config.clone())?;
@@ -412,6 +482,9 @@ fn validate(config: &mut ClientConfig) -> Result<()> {
     }
     if let Some(humanlayer) = &config.humanlayer {
         humanlayer.validate()?;
+    }
+    if let Some(budget) = &config.task_budget {
+        budget.validate()?;
     }
     for repository in &mut config.context_repositories {
         *repository = context_repository_path(repository, home.as_deref())?;
@@ -1314,6 +1387,51 @@ credential_command = ["/example/with-credentials"]
             );
         }
         assert!(load(Some(&directory.path().join("missing.toml"))).is_err());
+    }
+
+    #[test]
+    fn task_budget_validates_bounds_and_applies_via_managed_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.toml");
+        let managed_path = directory.path().join("managed.toml");
+        std::fs::write(&config_path, "").unwrap();
+        std::fs::write(
+            &managed_path,
+            "[task_budget]\nmax_turns_per_run = 30\nmax_autonomous_dispatches = 3\nmax_model_calls = 80\nmax_cost_usd = 15.0\n",
+        )
+        .unwrap();
+
+        let applied = super::apply(&config_path, &managed_path).unwrap();
+        assert!(applied.changed);
+        let loaded = load(Some(&config_path)).unwrap();
+        assert_eq!(
+            loaded.task_budget,
+            Some(super::TaskBudget {
+                max_turns_per_run: Some(30),
+                max_autonomous_dispatches: Some(3),
+                max_model_calls: Some(80),
+                max_cost_usd: Some(15.0),
+            })
+        );
+
+        for invalid in [
+            "[task_budget]\nmax_turns_per_run = 0\n",
+            "[task_budget]\nmax_turns_per_run = 501\n",
+            "[task_budget]\nmax_autonomous_dispatches = 0\n",
+            "[task_budget]\nmax_autonomous_dispatches = 101\n",
+            "[task_budget]\nmax_model_calls = 0\n",
+            "[task_budget]\nmax_model_calls = 5001\n",
+            "[task_budget]\nmax_cost_usd = 0.0\n",
+            "[task_budget]\nmax_cost_usd = -1.0\n",
+            "[task_budget]\nmax_cost_usd = nan\n",
+            "[task_budget]\nmax_cost_usd = inf\n",
+            "[task_budget]\nmax_cost_usd = -inf\n",
+            "[task_budget]\nmax_cost_usd = 10001.0\n",
+            "[task_budget]\nunknown_cap = 1\n",
+        ] {
+            std::fs::write(&config_path, invalid).unwrap();
+            assert!(load(Some(&config_path)).is_err(), "{invalid}");
+        }
     }
 
     #[test]

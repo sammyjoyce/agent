@@ -204,6 +204,7 @@ impl Coordinator {
             },
             background: None,
             observer_release_after_seconds: None,
+            task_budget: None,
         };
         let runtime = Arc::new(
             Runtime::start(&script, OwnerClaim::acquire(files, &script, None).unwrap()).unwrap(),

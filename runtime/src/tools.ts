@@ -467,6 +467,8 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
         }
         const host = known !== undefined ? await tasks.workerHost(task.id)
           : args.cwd === undefined ? configured : { ...configured, cwd: args.cwd };
+        if (execution.role === "triage" || execution.role === "worker") await tasks.admitAutonomousDispatch(task);
+        else await tasks.resetBudgetSlice(task);
         await record(action === "create" ? { kind: "create", task_id: task.id, conversation_id: task.conversation_id, reason }
           : { kind: action, task_id: task.id, conversation_id: task.conversation_id });
         const inputId = await api.memo("input_id", randomUUID(), context);
@@ -483,6 +485,8 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
       const sender = await executions.sender(tasks, api.conversationId.toString());
       const task = await tasks.get(args.task_id);
       if (sender.type === "task" && sender.task_id === task.id) throw new TaskError("Use this task's existing child-agent tools");
+      if (execution.role === "triage" || execution.role === "worker") await tasks.admitAutonomousDispatch(task);
+      else await tasks.resetBudgetSlice(task);
       const inputId = await api.memo("input_id", randomUUID(), context);
       await tasks.enqueue(task.id, args.input, inputId, undefined, args.mode ?? "steer",
         await tasks.attachmentRefs(args.attachments), undefined, sender);

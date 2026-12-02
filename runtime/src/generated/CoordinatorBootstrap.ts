@@ -2,10 +2,15 @@
 import type { AgentNode } from "./AgentNode.js";
 import type { BackgroundSettings } from "./BackgroundSettings.js";
 import type { CoordinatorSettings } from "./CoordinatorSettings.js";
+import type { TaskBudget } from "./TaskBudget.js";
 
 export type CoordinatorBootstrap = { settings: CoordinatorSettings, node: AgentNode | null, background?: BackgroundSettings,
 /**
  * How long an interactive task terminal stays attached to finished work.
  * Without it, the runtime's default of 15 minutes applies.
  */
-observer_release_after_seconds?: number, };
+observer_release_after_seconds?: number,
+/**
+ * Optional per-task autonomous execution caps.
+ */
+task_budget?: TaskBudget, };

@@ -149,6 +149,10 @@ pub struct CoordinatorBootstrap {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub observer_release_after_seconds: Option<u32>,
+    /// Optional per-task autonomous execution caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_budget: Option<crate::config::TaskBudget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, JsonSchema, TS)]
@@ -398,6 +402,12 @@ pub struct RuntimeRequest {
 pub enum RuntimeCommand {
     ConversationUsage {
         conversation_id: String,
+    },
+    CompactConversation {
+        conversation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        instructions: Option<String>,
     },
     Attachment {
         request: crate::attachments::AttachmentRequest,
@@ -1846,6 +1856,13 @@ pub struct RuntimeEvent {
 pub enum RuntimeEventKind {
     ConversationUsage {
         usage: ConversationUsage,
+    },
+    ConversationCompacted {
+        conversation_id: String,
+        compacted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        entry_id: Option<String>,
     },
     Attachment {
         response: crate::attachments::AttachmentResponse,

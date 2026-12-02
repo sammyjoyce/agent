@@ -226,6 +226,7 @@ async fn stopping_one_background_actor_drains_its_real_process_and_preserves_the
         },
         background: None,
         observer_release_after_seconds: None,
+        task_budget: None,
     };
     let runtime = Arc::new(
         Runtime::start(

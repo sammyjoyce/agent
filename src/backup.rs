@@ -282,6 +282,7 @@ pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
         | RuntimeCommand::ConnectWorker { .. }
         | RuntimeCommand::Native { .. }
         | RuntimeCommand::ConversationUsage { .. }
+        | RuntimeCommand::CompactConversation { .. }
         | RuntimeCommand::Attachment { .. }
         | RuntimeCommand::SyncJobs { .. }
         | RuntimeCommand::JobStatus

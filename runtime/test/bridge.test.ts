@@ -409,3 +409,55 @@ test("real bridge offers the main conversation its adopted tool surface", { time
     assert.deepEqual(offered.filter((name) => TOOL_SURFACES.main?.deferred?.includes(name) === true), [], "Deferred tools wait for tool_search");
   } finally { lines.close(); child.stdin.end(); child.kill(); await closed; await rm(directory, { recursive: true, force: true }); }
 });
+
+test("compact_conversation handles nothing-to-compact and unknown conversations cleanly", { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-bridge-compact-")); await chmod(directory, 0o700);
+  const queue = join(directory, "responses.json");
+  await writeFile(queue, JSON.stringify({ "fixture-compact-short": [{ text: "Short answer." }] }));
+  const child = spawn(process.execPath, ["--no-warnings", fileURLToPath(new URL("./fixtures/coordinator-runtime.js", import.meta.url)), directory],
+    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, OPENAI_API_KEY: "sk-synthetic-fixture", AGENT_TEST_MODEL_QUEUE: queue } });
+  const closed = new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject); });
+  const lines = createInterface({ input: child.stdout });
+  const frames: RuntimeEvent[] = [];
+  const listeners = new Set<() => void>();
+  let errors = ""; child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
+  const send = (id: number, command: RuntimeCommand) => child.stdin.write(JSON.stringify({ version: 1, id, command }) + "\n");
+  lines.on("line", (line) => {
+    const frame: unknown = JSON.parse(line); assert.ok(validEvent(frame));
+    if (frame.event.type === "host_call") {
+      const command = frame.event.command;
+      if (command.type === "reload_guidance") send(frame.id, { type: "host_reply", call_id: frame.event.call_id,
+        result: { type: "shared_guidance", global: { text: "", sources: [] }, workflow_policy: "", context_repositories: [], context_sources: [] } });
+      else if (command.type === "project_guidance") send(frame.id, { type: "host_reply", call_id: frame.event.call_id,
+        result: { type: "project_guidance", snapshot: { text: "", sources: [] } } });
+    }
+    frames.push(frame); for (const listener of listeners) listener();
+  });
+  const waitDone = async (id: number) => {
+    if (!frames.some((frame) => frame.id === id && frame.event.type === "done")) {
+      await new Promise<void>((resolve) => {
+        const check = () => { if (frames.some((frame) => frame.id === id && frame.event.type === "done")) { listeners.delete(check); resolve(); } };
+        listeners.add(check); check();
+      });
+    }
+    return frames.filter((frame) => frame.id === id).map((frame) => frame.event);
+  };
+  try {
+    // Establish a configured model and one short turn on conversation 1.
+    send(1, { type: "chat", input: "fixture-compact-short", input_id: "compact-short-input", model: DEFAULT_MODEL, instructions: "", cwd: "/example/project", origin_host_id: null, hosts: [] });
+    const chatEvents = await waitDone(1);
+    assert.ok(chatEvents.some((event) => event.type === "answer" && event.text === "Short answer."), JSON.stringify(chatEvents) + errors);
+
+    // Short conversation has nothing below keepRecentTokens to compact -> compacted: false.
+    send(2, { type: "compact_conversation", conversation_id: "1" });
+    const compactEvents = await waitDone(2);
+    assert.ok(compactEvents.some((event) => event.type === "conversation_compacted" && event.conversation_id === "1" && event.compacted === false),
+      JSON.stringify(compactEvents) + errors);
+
+    // Unknown conversation ID fails explicitly.
+    send(3, { type: "compact_conversation", conversation_id: "99999" });
+    const missingEvents = await waitDone(3);
+    assert.ok(missingEvents.some((event) => event.type === "failure"), JSON.stringify(missingEvents));
+    child.stdin.end(); assert.equal(await closed, 0, errors);
+  } finally { lines.close(); child.kill(); await closed; await rm(directory, { recursive: true, force: true }); }
+});

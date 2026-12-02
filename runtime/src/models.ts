@@ -18,6 +18,10 @@ import { createCompaction, guardCompactionRequests } from "./compaction.js";
 
 const WIRE_PROVIDERS: readonly ModelProvider[] = getBuiltinProviders().filter((id) => validProvider(id));
 export const DEFAULT_MODEL: ModelSelection = { provider: "openai", model_id: "gpt-6.1-sol", reasoning: "xhigh", fast: false };
+// Cap active uncompacted context on large-window models (272k–1M) so long-lived
+// chats like Main do not re-read hundreds of thousands of tokens on every turn.
+export const DEFAULT_COMPACTION_CEILING_TOKENS = 160_000;
+const LARGE_CONTEXT_COMPACTION_THRESHOLD = 200_000;
 export class ModelError extends Error {}
 /** Allowlisted diagnostic categories, never raw provider bodies or credentials. */
 export function subscriptionSharingLimit(error: string): boolean {
@@ -274,7 +278,14 @@ export class ConversationModels {
     const native = await tx.doc(ProviderDoc, conversation.id);
     const policies = await tx.doc(Policies);
     policies.sessions[native.sessionId] = { ...selection };
-    await configure(tx, conversation.id, { ...change, model: { provider: selection.provider, modelId: selection.model_id },
+    const resolved = this.models.getModel(selection.provider, selection.model_id);
+    const compaction = change.compaction !== undefined
+      ? change.compaction
+      : resolved !== undefined && resolved.contextWindow > LARGE_CONTEXT_COMPACTION_THRESHOLD
+        ? { reserveTokens: resolved.contextWindow - DEFAULT_COMPACTION_CEILING_TOKENS }
+        : null;
+    await configure(tx, conversation.id, { ...change, compaction,
+      model: { provider: selection.provider, modelId: selection.model_id },
       thinkingLevel: selection.reasoning });
     // Keep explicit tool/extension selections while adding the internal policy.
     const agent = await tx.doc(AgentDoc, conversation.id), extensions = agent.extensions;

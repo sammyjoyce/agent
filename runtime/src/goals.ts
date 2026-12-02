@@ -182,6 +182,7 @@ export class GoalStore implements GoalPolicy {
     });
     if (admitted.type === "replayed") return this.replayed(selected, admitted.goal_id, call);
     if (admitted.created !== undefined) this.tasks.rememberConversation(admitted.created);
+    await this.tasks.resetBudgetSlice(await this.tasks.get(taskId));
     await this.ensureRunning(taskId, host, call);
     return this.status(selected);
   }
@@ -242,6 +243,7 @@ export class GoalStore implements GoalPolicy {
       return { value: undefined, input: { id: inputId(goal, 0), content: resumeText(goal), mode: "follow_up" } };
     });
     if (replay !== undefined) return this.replayed(selected, replay, call);
+    await this.tasks.resetBudgetSlice(await this.tasks.get(known.task_id));
     await this.ensureRunning(known.task_id, undefined, call);
     return this.status(selected);
   }

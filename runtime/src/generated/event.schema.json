@@ -5352,6 +5352,32 @@
         {
           "type": "object",
           "properties": {
+            "compacted": {
+              "type": "boolean"
+            },
+            "conversation_id": {
+              "type": "string"
+            },
+            "entry_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "conversation_compacted"
+            }
+          },
+          "required": [
+            "type",
+            "conversation_id",
+            "compacted"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "response": {
               "$ref": "#/$defs/AttachmentResponse"
             },

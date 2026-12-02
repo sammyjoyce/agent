@@ -128,6 +128,8 @@ export class ConversationViews {
         evidence: await app.tasks.readConversation(summary.conversation_id, 24_000), model: await app.inference.peek(conversation, await app.environment.model(null)) });
     }
     if (task === undefined) throw new TaskError("This saved conversation has no task");
+    if (sender?.type === "task") await app.tasks.admitAutonomousDispatch(task);
+    else await app.tasks.resetBudgetSlice(task);
     if (summary.agent_id === null) {
       await app.tasks.enqueue(task.id, command.input, command.input_id, undefined, command.mode, command.attachments, command.origin, sender);
       emit({ type: "input_accepted", input_id: command.input_id });

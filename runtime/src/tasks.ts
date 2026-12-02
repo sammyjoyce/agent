@@ -52,6 +52,21 @@ import type { GoalPolicy, GoalProof } from "./goals.js";
 
 export type HostCall = (command: HostCommand) => Promise<HostResult>;
 export type SearchQuery = (query: string, sourceRefs: string[], limit: number, mode?: SearchMode) => Promise<SearchResult>;
+export type TaskBudgetPolicy = {
+  maxTurnsPerRun(): number | undefined;
+  currentSlice(taskId: string): Promise<number>;
+  resetSlice(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void>;
+  admitAutonomousDispatch(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void>;
+  pausedReason(taskId: string, expectedSlice?: number): Promise<string | undefined>;
+  recordPause(taskId: string, reason: string, expectedSlice: number): Promise<number | undefined>;
+  claimNotice(taskId: string, slice: number): Promise<boolean>;
+  formatPause(reason: string): string;
+};
+function entryHasToolCalls(entry: EntryRecord | undefined): boolean {
+  return entry?.model?.some((message) =>
+    message.role === "assistant" && Array.isArray(message.content) && message.content.some((part) => part.type === "toolCall"),
+  ) === true;
+}
 export function sourceReference(source: SourceRef): string { return JSON.stringify([source.provider, source.account, source.thread_id]); }
 type TaskIndex = { tasks: TaskRecord[] };
 type TaskCreate = { id?: string; title: string; outcome: string; sources?: SourceRef[]; job_id?: string; model?: ModelSelection; scheduled_run?: JobRunReceipt; delivery_conversation_id?: string };
@@ -301,6 +316,7 @@ export class TaskStore {
   private execution: ActorExecution | undefined;
   private claimReceiptWait = CLAIM_RECEIPT_WAIT_MS;
   private goals: GoalPolicy | undefined;
+  private budget: TaskBudgetPolicy | undefined;
   private confinement: ActorConfinement = () => undefined;
   private observerReleaseAfter = OBSERVER_RELEASE_AFTER_MS;
   constructor(readonly session: Harness, readonly inference = new ConversationModels()) { inference.bind(session); }
@@ -614,6 +630,13 @@ export class TaskStore {
   }
   trackOutcomes(outcomes: OutcomeSink): void { this.outcomes = outcomes; }
   useGoals(goals: GoalPolicy): void { this.goals = goals; }
+  useTaskBudget(budget: TaskBudgetPolicy): void { this.budget = budget; }
+  async admitAutonomousDispatch(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void> {
+    await this.budget?.admitAutonomousDispatch(task);
+  }
+  async resetBudgetSlice(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void> {
+    await this.budget?.resetSlice(task);
+  }
   private outcome(task: TaskRecord, conversationId: string, entryId: string | null, callId: string | null,
     failure?: string): TaskOutcome {
     return { task_id: task.id, conversation_id: conversationId, entry_id: entryId, tool_call_id: callId,
@@ -1314,11 +1337,14 @@ export class TaskStore {
     return this.enqueueActor(id, content, inputId, undefined, delivered, mode, attachments, undefined, origin, sender);
   }
   async enqueueScheduled(id: string, content: string, occurrence: ScheduledOccurrence): Promise<TaskRecord> {
+    await this.budget?.resetSlice(await this.get(id));
     return this.enqueueActor(id, content, occurrence.id, undefined, undefined, undefined, undefined, occurrence);
   }
   async input(input: WorkerInput, content: string, inputId: string, mode?: InputMode, attachments?: AttachmentRef[], origin?: InputOrigin): Promise<TaskRecord> {
     const active = this.running.get(this.actorKey(input.task_id, input.agent_id));
     if (active?.turn.phase === "stopping") await active.turn.finished.catch(() => {});
+    // A direct user message begins a fresh budget slice for this task.
+    await this.budget?.resetSlice(await this.get(input.task_id));
     return this.enqueueActor(input.task_id, content, inputId, input.agent_id, undefined, mode, attachments, undefined, origin);
   }
   async continueAgent(id: string, agentId: string, content: string, inputId: string, call?: HostCall, mode?: InputMode, admitted?: () => void, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
@@ -2294,6 +2320,93 @@ export class TaskStore {
       }
     }
   }
+  private async pauseTaskForBudget(
+    taskId: string,
+    agentId: string | undefined,
+    conversation: Conversation,
+    rawReason: string,
+    expectedSlice: number,
+    active: TaskActor,
+    entry?: EntryRecord,
+  ): Promise<void> {
+    const slice = this.budget === undefined ? expectedSlice : await this.budget.recordPause(taskId, rawReason, expectedSlice);
+    if (slice === undefined) {
+      await conversation.waitForIdle(BACKGROUND_CONTEXT);
+      return;
+    }
+    const noticeText = this.budget?.formatPause(rawReason) ?? rawReason;
+    // Drain any queued Pi inputs before settling the budget pause so endToolRound
+    // or a retained inbox cannot immediately start another model call.
+    await conversation.abort(BACKGROUND_CONTEXT);
+    if (this.budget !== undefined && await this.budget.currentSlice(taskId) !== slice) return;
+    let originEntry = entry;
+    if (originEntry === undefined) {
+      for await (const entries of this.historyPages(conversation, { order: "descending" }, 16)) {
+        originEntry = entries.find((candidate) => AssistantEntry.is(candidate));
+        if (originEntry !== undefined) break;
+      }
+    }
+    const withdrawnInteractive = await this.session.commit(async (tx) => {
+      const currentActor = this.actor(await this.taskIn(tx, taskId) ?? await this.get(taskId), agentId);
+      const interactiveIds = currentActor.pending.filter((item) => item.mode !== undefined).map((item) => item.id);
+      const removed = await this.withdrawIn(tx, taskId, agentId, () => true);
+      if (agentId !== undefined) await this.withdrawIn(tx, taskId, undefined, () => true);
+      await this.updateIn(tx, taskId, (current) => {
+        if (agentId !== undefined) {
+          const child = current.agents.find((item) => item.id === agentId);
+          if (child !== undefined && child.state.state === "open") {
+            child.state = { state: "failed", reason: noticeText };
+            child.summary = noticeText.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
+          }
+        }
+        if (current.state.state === "open" || (current.state.state === "waiting" && current.state.target !== "owner")) {
+          current.state = { state: "waiting", actor: "user", next_check: null, target: "owner" };
+          current.summary = noticeText.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
+          current.updated_at = Date.now();
+        }
+      });
+      const current = await this.taskIn(tx, taskId);
+      if (current !== undefined) {
+        await this.outcomes?.recordIn(tx, this.outcome(current, conversation.id.toString(), originEntry?.id.toString() ?? null, null), true);
+      }
+      return interactiveIds.filter((id) => removed.includes(id));
+    }, BACKGROUND_CONTEXT);
+    for (const inputId of withdrawnInteractive) {
+      this.publish(active, (session) => session.rejected?.(inputId, noticeText));
+    }
+    const updated = await this.get(taskId);
+    const shouldNotify = this.budget === undefined || await this.budget.claimNotice(updated.id, slice);
+    if (originEntry !== undefined && shouldNotify) {
+      if (this.hasSidechatDelivery(updated)) {
+        const sidechatId = updated.delivery_conversation_id!;
+        await this.sidechats?.unarchiveIfNeeded(sidechatId).catch(() => {});
+        await publishConversationNotice(this.session, nativeConversationId(sidechatId), conversation, originEntry, updated.id, updated.sources, {
+          key: `task-budget:${updated.id}:${slice}`,
+          text: noticeText,
+          events: [],
+          taskTitle: updated.title,
+        }).catch(() => {});
+        await this.sidechats?.touchUpdatedAt(sidechatId).catch(() => {});
+        if (!await this.isIsolatedTask(updated)) {
+          await publishMainNotice(this.session, conversation, originEntry, updated.id, updated.sources, {
+            key: `task-budget-main:${updated.id}:${slice}`,
+            text: noticeText,
+            events: [],
+            taskTitle: updated.title,
+          }).catch(() => {});
+        }
+      } else {
+        await publishConversationNotice(this.session, ROOT_CONVERSATION_ID, conversation, originEntry, updated.id, updated.sources, {
+          key: `task-budget:${updated.id}:${slice}`,
+          text: noticeText,
+          events: [],
+          taskTitle: updated.title,
+        }).catch(() => {});
+      }
+    }
+    active.answer = { conversation_id: conversation.id.toString(), text: noticeText, ...(originEntry === undefined ? {} : { entry_id: originEntry.id.toString() }) };
+    this.publish(active, (session) => session.answer(conversation.id.toString(), noticeText, originEntry?.id.toString()));
+  }
   private async runActor(active: TaskActor): Promise<ActorAnswer> {
     const input = active.ref, execution = active.execution;
     const actorKey = this.actorKey(input.task_id, input.agent_id);
@@ -2351,9 +2464,11 @@ export class TaskStore {
               (active.mode === "job" ? "Agents run in the coordinator using this task's execution host; wait for their results before resolving it."
                 : "Agents share this task's Rex session; wait for their results before resolving it.")
             : "\nComplete this bounded assignment and return the final evidence. Use report_result for an explicit failure or a structured report. The parent owns the overall task.");
+      const maxTurns = this.budget?.maxTurnsPerRun();
       const initial = {
         instructions: await instructions(bootstrap?.job.prompt ?? actor.outcome),
         cwd: executionHost.cwd, extensions: extensions(),
+        maxTurns: maxTurns ?? null,
       };
       if (bootstrap === undefined) selected = await this.inference.configureCurrent(conversation, selected, initial);
       else await this.inference.configure(conversation, selected, initial);
@@ -2469,7 +2584,9 @@ export class TaskStore {
           await conversation.waitForIdle(BACKGROUND_CONTEXT);
           await execution.prepare?.(job.model);
           if (isAbortedJob(active)) break;
-          await this.inference.configure(conversation, job.model, { instructions: await instructions(job.prompt), cwd: job.cwd, extensions: extensions() });
+          const scheduledMaxTurns = this.budget?.maxTurnsPerRun();
+          await this.inference.configure(conversation, job.model, { instructions: await instructions(job.prompt), cwd: job.cwd, extensions: extensions(),
+            maxTurns: scheduledMaxTurns ?? null });
           await this.session.commit(async (tx) => {
             (await tx.doc(NoticeLineage, conversation.id)).origin = readNoticeOrigin({ job_id: job.id, title: job.title }) ?? null;
             await this.updateIn(tx, task.id, (current) => {
@@ -2498,6 +2615,7 @@ export class TaskStore {
           childResultPending = false;
           continue;
         }
+        const turnSlice = await this.budget?.currentSlice(input.task_id) ?? 0;
         const submission = await conversation.submit({ type: "input", ...prepared, requestId: next.id,
           whenBusy: next.mode === "steer" ? "steer" : "followUp" }, BACKGROUND_CONTEXT);
         active.nativeActive = true;
@@ -2514,6 +2632,20 @@ export class TaskStore {
             await this.goals?.stopped(input.task_id, next.id) === true) {
           await conversation.waitForIdle(BACKGROUND_CONTEXT);
           continue;
+        }
+        if (settled.type === "input" && settled.status === "unanswered" && settled.reason === "turn_limit") {
+          const limit = this.budget?.maxTurnsPerRun();
+          await this.pauseTaskForBudget(task.id, input.agent_id, conversation, `${limit ?? "configured"} tool rounds`, turnSlice, active);
+          childResultPending = false;
+          continue;
+        }
+        if (settled.type === "input" && settled.status === "unanswered" && settled.reason === "aborted") {
+          const budgetReason = await this.budget?.pausedReason(input.task_id, turnSlice);
+          if (budgetReason !== undefined) {
+            await this.pauseTaskForBudget(task.id, input.agent_id, conversation, budgetReason, turnSlice, active);
+            childResultPending = false;
+            continue;
+          }
         }
         if (settled.type === "input" && settled.status === "unanswered" && settled.reason === "aborted" &&
             (active.mode === "interactive" || settled.entry === undefined)) {
@@ -2535,6 +2667,12 @@ export class TaskStore {
         }
         published.add(settled.answer.toString());
         childResultPending = input.agent_id !== undefined;
+        const postTurnBudgetPause = entryHasToolCalls(entry) ? await this.budget?.pausedReason(input.task_id, turnSlice) : undefined;
+        if (postTurnBudgetPause !== undefined) {
+          await this.pauseTaskForBudget(task.id, input.agent_id, conversation, postTurnBudgetPause, turnSlice, active, entry);
+          childResultPending = false;
+          continue;
+        }
         if (entry !== undefined && input.agent_id === undefined) {
           await this.finishOutcome(task.id, conversation.id.toString(), entry.id.toString(), answer);
         }
