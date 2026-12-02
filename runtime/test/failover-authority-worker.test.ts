@@ -696,7 +696,98 @@ test("CoordinatorAuthority trims checkpointed log rows in bounded batches across
   db.close();
 });
 
-test("batched checkpoint trim on local workerd returns 503 while draining and reclaims full capacity via alarms", { timeout: 60_000 }, async (t) => {
+test("CoordinatorAuthority append catch-up trim returns 503 while stale rows remain, 200 once space frees, and 507 when no stale rows remain", async () => {
+  const db = new DatabaseSync(":memory:");
+  const rowCount = () => Number((db.prepare("SELECT COUNT(*) AS count FROM log").get() as { count: number }).count);
+  let enforceCap = false;
+  let extraBytes = 0;
+  let alarms = 0;
+  const object = new CoordinatorAuthority({
+    storage: {
+      sql: {
+        exec(query: string, ...bindings: (string | number | null)[]) {
+          const statement = db.prepare(query);
+          const rows = /^\s*SELECT\b/i.test(query)
+            ? statement.all(...bindings) as Record<string, string | number | null>[]
+            : (statement.run(...bindings), []);
+          return {
+            toArray: () => rows,
+            [Symbol.iterator]: function* () { yield* rows; },
+          };
+        },
+        get databaseSize() {
+          return enforceCap ? rowCount() * 1_000 + extraBytes : 1_000;
+        },
+      },
+      transactionSync<T>(closure: () => T) {
+        db.exec("BEGIN");
+        try {
+          const result = closure();
+          db.exec("COMMIT");
+          return result;
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      },
+      async setAlarm() { alarms += 1; },
+    },
+  }, {
+    AUTHORITY: { idFromName: () => ({ toString: () => "id" }), get: () => ({ fetch: () => Promise.reject(new Error("unused")) }) },
+    BLOBS: { head: async () => ({ size: 1 }), get: async () => null, put: async () => ({ size: 1 }) },
+    AUTHORITY_CREDENTIALS: "[]",
+    AUTHORITY_MAX_DATABASE_BYTES: "4000",
+    AUTHORITY_TRIM_BATCH_ROWS: "2",
+  });
+  const call = (body: unknown) => object.fetch(new Request("https://authority.internal/", { method: "POST", body: JSON.stringify(body) }));
+
+  await call({ name: "command", coordinator: coordinatorIds[1], command: enroll });
+  for (let at = 1; at <= 14; at += 1) {
+    assert.equal(((await (await call({ name: "command", coordinator: coordinatorIds[1], command: append(at) })).json()) as AuthorityReply).result, "accepted");
+  }
+  enforceCap = true;
+
+  // Checkpoint trims 1 batch (2 rows -> 12 stale rows remain) and schedules alarm #1.
+  const checkpointed = await call({
+    name: "command",
+    coordinator: coordinatorIds[1],
+    command: { op: "checkpoint", holder: primaryHolder, epoch: 1, record: { through: 14, manifest } },
+  });
+  assert.equal(checkpointed.status, 200);
+  assert.equal(rowCount(), 12);
+  assert.equal(alarms, 1);
+
+  // Branch (a): append catch-up trims 4 batches (8 rows -> 4 stale rows still remain), retry exceeds 4000 -> HTTP 503 + alarm #2.
+  const draining = await call({ name: "command", coordinator: coordinatorIds[1], command: append(15) });
+  assert.equal(draining.status, 503);
+  assert.equal(rowCount(), 4);
+  assert.equal(alarms, 2);
+
+  // Branch (b): next append catch-up trims the remaining 4 stale rows -> retry succeeds with HTTP 200.
+  const unblocked = await call({ name: "command", coordinator: coordinatorIds[1], command: append(15) });
+  assert.equal(unblocked.status, 200);
+  assert.equal(((await unblocked.json()) as AuthorityReply).result, "accepted");
+  assert.equal(rowCount(), 1);
+
+  // Branch (c): when catch-up drains all remaining stale rows (`moreToTrim === false`) and space is still full -> HTTP 507.
+  for (let at = 16; at <= 18; at += 1) {
+    assert.equal(((await (await call({ name: "command", coordinator: coordinatorIds[1], command: append(at) })).json()) as AuthorityReply).result, "accepted");
+  }
+  const secondCheckpoint = await call({
+    name: "command",
+    coordinator: coordinatorIds[1],
+    command: { op: "checkpoint", holder: primaryHolder, epoch: 1, record: { through: 18, manifest } },
+  });
+  assert.equal(secondCheckpoint.status, 200);
+  assert.equal(rowCount(), 2, "two stale rows remain after checkpoint batch");
+  extraBytes = 4_000;
+  const stillFull = await call({ name: "command", coordinator: coordinatorIds[1], command: append(19) });
+  assert.equal(stillFull.status, 507);
+  assert.equal(rowCount(), 0, "all stale rows were drained before returning 507");
+  db.close();
+});
+
+test("batched checkpoint trim on local workerd drains via alarms without returning 507 and reclaims full capacity", { timeout: 60_000 }, async (t) => {
   const coordinator = coordinatorIds[1]!;
   const authority = await startAuthority({
     context: t,
@@ -726,14 +817,7 @@ test("batched checkpoint trim on local workerd returns 503 while draining and re
   assert.deepEqual((await client.log(0, 64)).entries, [], "log is empty immediately after checkpoint");
   assert.equal((await client.record())?.checkpoint.through, head, "record answers immediately after checkpoint");
 
-  // While alarms are still draining (> 1 + 4 batches left), a large append that still exceeds
-  // the limit must get retryable HTTP 503 rather than final HTTP 507.
-  await assert.rejects(
-    client.command(append(head + 1, { batch: { pi_seq: head + 1, body: { kind: "inline", json: batchOf(16_384) } } })),
-    (error: unknown) => error instanceof AuthorityUnreachable && error.status === 503,
-  );
-
-  // Wait for alarms to drain the remaining stale rows and verify full DB capacity is reclaimed.
+  // While alarms drain remaining stale rows, appends either succeed or receive retryable HTTP 503 (never final 507).
   const deadline = Date.now() + 15_000;
   for (;;) {
     try {

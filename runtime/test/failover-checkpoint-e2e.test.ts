@@ -181,6 +181,11 @@ test("a checkpoint is stored in parts and replaces the log entries it covers", {
     const firstHead = (await owner.authorityState()).head;
 
     proxy.inject({ fault: { kind: "drop-after-apply" }, times: 1, match: commands("checkpoint") });
+    proxy.inject({
+      fault: { kind: "unavailable" },
+      times: 1,
+      match: (request) => request.method === "GET" && request.path.endsWith("/record") && proxy.seen.some(commands("checkpoint")),
+    });
     const recovered = await owner.receipt<CheckpointedReceipt>("checkpoint");
     assert.equal(recovered.checkpoint.through, firstHead);
     assert.deepEqual((await owner.record())?.checkpoint, recovered.checkpoint);
