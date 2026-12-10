@@ -7,7 +7,7 @@ cc621d61544d7df04c9a9c99f64e66c4122e1ff995847ced4cf8daf1bda8bef2  ./pi/rex-tool-
 a938da6516ed1c1e51d2a7667dfc810a441fbc6aaa5b78cc840823e2bdd2eddb  ./src/client-service.ts
 353ffeb8eeacde25bf575d32fc41532fad1c6fe27a75478963db973ec1142b84  ./src/creator-service.ts
 2f94faaa80ccec1be902824b30d6c39b54392b948a61ace6f4c6b8020e4759a3  ./src/event-service.ts
-0b547adeeda7bca482770e004039d43e3f0360d03630311932b225c2da1a0d2d  ./src/generated/rex-wire-schemas.ts
+60c0236448d89487548d44e8d28e77c474567ee46d093bc3138fe189f4716770  ./src/generated/rex-wire-schemas.ts
 efdc5df0acfbd2a7f35c11a8761fff146324520170ed837d97907f834d50f94d  ./src/host-service.ts
 262a45c5c2cf6f3945660c812153cfbad81ca8616e0e10ea2ad472d2a2f4e7f4  ./src/index.ts
 493ef3ca55358e1f48b12826d0efa5b0c11446fd2754c077c40f79b317ebd11c  ./src/layer-service.ts
@@ -28,7 +28,7 @@ b47870989c9b44203f84a826ce9e2a8f69bf4a5c3f95565077cf57e515d85866  ./src/rex-outp
 e0b26b9efdabd131b436f6f15742958098b46cdd692d990cf0ae58c9a1dc4060  ./src/rex-schema-helpers.ts
 8d2124962fc0b0f13948b75448934f807ef2c42345c6b17aab2e32b2b9246f59  ./src/rex-sdk.ts
 43f178f4609e6391db6447d18a2b95ae9118d55a1ff7d2483f785e0f70f25f3d  ./src/rex-terminal-activity.ts
-671d74ad588c4c56215ef1684dadd0031ca0a5de5a2931912dad5bc721fc6aa3  ./src/rex-terminal-stream.ts
+fc1237ddf6efade1dd817c4249773f57c43d6be166f1344eef6c5ca1d24577d4  ./src/rex-terminal-stream.ts
 4d7ff9c87a302193343120a7af76f45642363f24e670d0509b9791b16605649c  ./src/rex-terminal-text.ts
 e2141206d51cf003ee8236d118dabf264ca449fc52c72b2b8200e9fc3e07eecd  ./src/rex-terminal-watch.ts
 60e7bf498c9583a3d77a2f2a17e632e6ec649742c59f5ee2d798fcacafab258a  ./src/rex-tunnel-forward.ts

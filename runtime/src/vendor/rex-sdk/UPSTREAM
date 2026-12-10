@@ -1,5 +1,6 @@
-Vendored from https://github.com/dmmulroy/rex-sdk
-Commit: 55f8b98c28f2a8b525b24bc1a42bdf69511e4e0e
+Vendored from https://github.com/sammyjoyce/rex-sdk, a fork of https://github.com/dmmulroy/rex-sdk
+Commit: 7ebb8065ac800d464f121ea6c106ae0df0968f57 (branch fix/pi-jiti-concurrent-import)
+The files vendored here are the same at dmmulroy/rex-sdk commit 3abc1b2183b511d9241a1216b0f10bb4aef3de0c. The fork's one commit after it changes pi/index.ts, which is not vendored.
 Files: src/**/*.ts without tests or src/testing, and pi/rex-tool-{operations,marks,schemas,runtime}.ts, byte for byte.
 Not vendored: pi/index.ts and pi/rex-tool-search.ts (the Pi CLI extension and its registration of every operation).
 Runtime dependencies pinned in runtime/package.json: effect 4.1.0, ws 8.22.0.
