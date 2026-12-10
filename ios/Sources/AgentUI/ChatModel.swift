@@ -424,23 +424,6 @@ final class ChatModel {
     pendingContext = .work(.init(reference: reference, laneEpoch: target.laneEpoch))
     return await saveDraft()
   }
-  /// The request "Summarize here" sends, quoted with its work item like any response.
-  static let summarizeRequest = "Summarize this HumanLayer task's latest artifact here."
-
-  /// Sends the work item's coordinator a request to summarize its latest artifact, through the
-  /// same quoted path as a typed response. Only from an empty composer, so no draft is replaced.
-  /// False when nothing was sent; a refused Send leaves the request in the composer.
-  @discardableResult
-  func summarize(inChatTo target: WorkResponseTarget) async -> Bool {
-    guard composerIsEmpty, workResponseTarget == nil, await respond(inChatTo: target) else {
-      return false
-    }
-    draft = Self.summarizeRequest
-    guard let sending = startSend() else { return false }
-    await sending.value
-    return true
-  }
-
   func reply(to row: RowModel) {
     guard !selectingWorkResponse, !producingWorkResponse, let entryID = row.row.entryID else {
       return
@@ -1171,10 +1154,6 @@ final class ChatModel {
     -> NativeEventDreamsApplied
   {
     try await onLane(lane) { try await $0.dreamsApply(run: run, approve: approve) }
-  }
-  /// Decides an action card on the lane whose conversation shows it.
-  func resolveActionCard(auditId: String, decision: ActionDecision, lane: ProfileID) async throws {
-    try await onLane(lane) { try await $0.resolveActionCard(auditId: auditId, decision: decision) }
   }
   /// Reads the lane's conversation settings, or changes them. The value lands in the lane's
   /// snapshot through its session's own publish.

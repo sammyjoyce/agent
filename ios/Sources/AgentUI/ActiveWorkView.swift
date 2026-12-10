@@ -20,31 +20,14 @@ struct ActiveWorkRow: Identifiable, Equatable, Sendable {
       sourceThreadId: nil, taskId: item.taskId, title: child.title, updatedAt: item.startedAt)
   }
 
-  /// The HumanLayer task the row stands for, when it comes from HumanLayer.
-  var humanLayer: ActiveWorkSourceHumanlayer? {
-    if case .humanlayer(let source) = item.source { return source }
-    return nil
-  }
-
-  /// A condition of the coordinator itself, such as an expired HumanLayer sign-in.
-  var isSystemAlert: Bool {
-    if case .systemAlert = item.source { return true }
-    return false
-  }
-
-  /// Beep Boop's own work takes a response while it waits on the owner. A HumanLayer task takes
-  /// one in any state, since the coordinator passes it to the task's session.
   func responseTarget(for child: ActiveWorkChild? = nil) -> WorkResponseTarget? {
-    guard !isSystemAlert else { return nil }
-    guard (humanLayer != nil && child == nil) || (child?.status ?? item.status) == .waitingOwner
-    else { return nil }
+    guard (child?.status ?? item.status) == .waitingOwner else { return nil }
     return WorkResponseTarget(
       reference: WorkResponseReference(
         lane: lane, coordinator: laneName, itemID: item.id,
         conversationID: child?.conversationId ?? item.conversationId, taskID: item.taskId,
         agentID: child?.agentId, sidechatSlug: item.sidechatSlug, isJob: item.isJob,
-        title: child?.title ?? item.title, detail: child == nil ? item.detail : child?.detail,
-        humanLayerTaskID: humanLayer?.taskId),
+        title: child?.title ?? item.title, detail: child == nil ? item.detail : child?.detail),
       laneEpoch: laneEpoch)
   }
 }
@@ -132,8 +115,6 @@ extension ActiveWorkStatus {
 struct ActiveWorkSheet: View {
   let model: ChatModel
   var openSidechat: ((ProfileID, String) -> Void)? = nil
-  /// Asks the coordinator, in chat, to summarize a HumanLayer task's latest artifact.
-  var summarize: ((WorkResponseTarget) -> Void)? = nil
   let respond: (WorkResponseTarget) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var inspection: ActiveWorkInspectionTarget?
@@ -192,95 +173,12 @@ struct ActiveWorkSheet: View {
     }
   }
 
-  @ViewBuilder
   private func rowButtons(_ row: ActiveWorkRow) -> some View {
-    if let source = row.humanLayer {
-      HumanLayerWorkRow(
-        row: row, source: source, showLaneName: model.namesLanes, summarize: summarize,
-        respond: respond, responseEnabled: model.canSelectWorkResponse)
-    } else if row.isSystemAlert {
-      ActiveWorkRowContent(row: row, showLaneName: model.namesLanes)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("activeWorkRow:\(row.id)")
-    } else {
-      ActiveWorkRowButtons(
-        row: row, showLaneName: model.namesLanes, openSidechat: openSidechat,
-        inspect: { lane, conversation in
-          inspection = ActiveWorkInspectionTarget(lane: lane, conversation: conversation)
-        }, respond: respond, responseEnabled: model.canSelectWorkResponse)
-    }
-  }
-}
-
-/// A HumanLayer Coding task. It has no Beep Boop conversation to inspect, so its actions ask
-/// the coordinator about it in chat or open it in HumanLayer.
-private struct HumanLayerWorkRow: View {
-  let row: ActiveWorkRow
-  let source: ActiveWorkSourceHumanlayer
-  let showLaneName: Bool
-  let summarize: ((WorkResponseTarget) -> Void)?
-  let respond: (WorkResponseTarget) -> Void
-  let responseEnabled: Bool
-  @Environment(\.openURL) private var openURL
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      ActiveWorkRowContent(row: row, showLaneName: showLaneName)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("activeWorkRow:\(row.id)")
-      ViewThatFits(in: .horizontal) {
-        actions(
-          summarizeTitle: "Summarize here", respondTitle: "Respond in chat",
-          openTitle: "Open in HumanLayer")
-        actions(summarizeTitle: "Summarize", respondTitle: "Respond", openTitle: "Open")
-      }
-    }
-  }
-
-  /// Borderless, so each button in the list row takes its own tap.
-  private func actions(summarizeTitle: String, respondTitle: String, openTitle: String) -> some View
-  {
-    HStack(spacing: 16) {
-      if let target = row.responseTarget() {
-        if let summarize {
-          Button {
-            summarize(target)
-          } label: {
-            Label(summarizeTitle, systemImage: "text.alignleft")
-          }
-          .disabled(!responseEnabled)
-          .accessibilityLabel("Summarize here")
-          .accessibilityHint(
-            "Ask \(row.laneName) to summarize \(row.item.title)'s latest artifact in chat"
-          )
-          .accessibilityIdentifier("activeWorkSummarize:\(row.id)")
-        }
-        Button {
-          respond(target)
-        } label: {
-          Label(respondTitle, systemImage: "arrowshape.turn.up.left")
-        }
-        .disabled(!responseEnabled)
-        .accessibilityLabel("Respond in chat")
-        .accessibilityHint("Respond to \(row.item.title) in \(row.laneName) chat")
-        .accessibilityIdentifier("activeWorkRespond:\(row.id)")
-      }
-      if let url = URL(string: source.deepLink) {
-        Button {
-          openURL(url)
-        } label: {
-          Label(openTitle, systemImage: "arrow.up.right.square")
-        }
-        .accessibilityLabel("Open in HumanLayer")
-        .accessibilityIdentifier("activeWorkOpen:\(row.id)")
-      }
-    }
-    .labelStyle(.titleAndIcon)
-    .font(.footnote.weight(.medium))
-    .foregroundStyle(Color.accentColor)
-    .buttonStyle(.borderless)
-    .padding(.leading, 16)
-    .fixedSize(horizontal: true, vertical: false)
+    ActiveWorkRowButtons(
+      row: row, showLaneName: model.namesLanes, openSidechat: openSidechat,
+      inspect: { lane, conversation in
+        inspection = ActiveWorkInspectionTarget(lane: lane, conversation: conversation)
+      }, respond: respond, responseEnabled: model.canSelectWorkResponse)
   }
 }
 
@@ -366,17 +264,13 @@ private struct ActiveWorkRowContent: View {
 
   private var subtitle: String {
     var parts: [String] = []
-    // A HumanLayer row leads with where it runs, as HumanLayer's own task list does.
-    if row.humanLayer != nil, let host = row.item.host, !host.isEmpty {
-      parts.append(host)
-    }
     if let detail = row.item.detail, !detail.isEmpty {
       parts.append(detail)
     } else if row.item.status == .waitingOwner {
       parts.append("Needs your reply")
     } else if row.item.status == .waitingExternal {
       parts.append("Waiting")
-    } else if row.humanLayer == nil, let host = row.item.host, !host.isEmpty {
+    } else if let host = row.item.host, !host.isEmpty {
       parts.append(host)
     }
     if showLaneName {
@@ -395,23 +289,7 @@ private struct ActiveWorkRowContent: View {
           Text(row.item.title)
             .font(.subheadline.weight(.medium))
             .lineLimit(1)
-          if let source = row.humanLayer {
-            Text("HumanLayer")
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(.blue)
-              .padding(.horizontal, 5)
-              .padding(.vertical, 1)
-              .background(.blue.opacity(0.12), in: Capsule())
-              .accessibilityLabel(
-                source.projectName.map { "HumanLayer task in \($0)" } ?? "HumanLayer task")
-          } else if row.isSystemAlert {
-            Text("Alert")
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(.red)
-              .padding(.horizontal, 5)
-              .padding(.vertical, 1)
-              .background(.red.opacity(0.12), in: Capsule())
-          } else if row.item.sidechatSlug != nil {
+          if row.item.sidechatSlug != nil {
             Text("Side chat")
               .font(.caption2.weight(.semibold))
               .padding(.horizontal, 5)

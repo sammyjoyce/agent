@@ -399,13 +399,6 @@ public struct MainChatView: View {
                     target: ScopedEntityID(profile: lane, item: conversationID),
                     request: UUID(), initial: nil)))
             },
-            summarize: { target in
-              Task {
-                guard await model.summarize(inChatTo: target), case .activeWork? = presentedSheet
-                else { return }
-                presentedSheet = nil
-              }
-            },
             respond: { target in
               Task {
                 guard await model.respond(inChatTo: target), case .activeWork? = presentedSheet
@@ -913,14 +906,6 @@ public struct MainChatView: View {
           historyRequest = .entry(UUID(), entryID: targetEntryID, scope: model.scope)
         },
         onStartSidechat: onStartSidechat,
-        onResolveCard: model.inspectedConversation != nil
-          ? nil
-          : (row.lane ?? model.profiles.first?.id).map { lane in
-            { decision in
-              guard let auditID = row.row.actionCard?.auditId else { return }
-              try await model.resolveActionCard(auditId: auditID, decision: decision, lane: lane)
-            }
-          },
         badges: badges, implied: model.scope.coordinator)
     case .activity(let group):
       let isLiveTailGroup =
@@ -1844,8 +1829,6 @@ struct MessageRow: View {
   let onReply: (() -> Void)?
   let onTapReplyQuote: ((String) -> Void)?
   let onStartSidechat: (() -> Void)?
-  /// Decides the row's action card. Nil where no decision can be sent from here.
-  let onResolveCard: ((ActionDecision) async throws -> Void)?
   /// Names and colors with two or more coordinators. Empty draws the one-coordinator row.
   let badges: [ProfileID: CoordinatorBadge]
   let implied: ProfileID?
@@ -1858,7 +1841,6 @@ struct MessageRow: View {
     discard: @escaping (String) -> Void, preview: @escaping (AttachmentRef) -> Void = { _ in },
     onReply: (() -> Void)? = nil, onTapReplyQuote: ((String) -> Void)? = nil,
     onStartSidechat: (() -> Void)? = nil,
-    onResolveCard: ((ActionDecision) async throws -> Void)? = nil,
     badges: [ProfileID: CoordinatorBadge] = [:], implied: ProfileID? = nil
   ) {
     self.model = model
@@ -1869,7 +1851,6 @@ struct MessageRow: View {
     self.onReply = onReply
     self.onTapReplyQuote = onTapReplyQuote
     self.onStartSidechat = onStartSidechat
-    self.onResolveCard = onResolveCard
     self.badges = badges
     self.implied = implied
   }
@@ -2019,10 +2000,6 @@ struct MessageRow: View {
           .accessibilityIdentifier("replyQuoteCard:\(reply.entryId)")
         }
         RichMessage(blocks: blocks)
-        if model.row.role == .notice, let card = model.row.actionCard {
-          // Under its notice, where an older build shows the notice alone.
-          ActionCardView(card: card, resolve: onResolveCard)
-        }
       }
       ForEach(model.row.attachments, id: \.id) { reference in
         Button {

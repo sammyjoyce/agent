@@ -23,17 +23,6 @@
     "command"
   ],
   "$defs": {
-    "ActionDecision": {
-      "description": "A person's decision on an action card. `Approve` and `Deny` answer approvals; `Confirm` and\n`Cancel` answer the other kinds.",
-      "type": "string",
-      "enum": [
-        "confirm",
-        "approve",
-        "deny",
-        "cancel",
-        "undo"
-      ]
-    },
     "AgentNode": {
       "type": "object",
       "properties": {
@@ -2389,13 +2378,6 @@
         {
           "type": "object",
           "properties": {
-            "action_cards": {
-              "description": "The app merges action card updates by audit ID, so the coordinator re-sends a card's\nnotice whenever the card changes. A build without it gets each notice once.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
             "input_ids": {
               "type": "array",
               "items": {
@@ -2949,28 +2931,6 @@
           "required": [
             "type",
             "request"
-          ]
-        },
-        {
-          "description": "A tap on an action card's button. It carries no origin: the coordinator takes it from\nthe connection the tap arrived on, so a client cannot claim to be someone it is not.",
-          "type": "object",
-          "properties": {
-            "audit_id": {
-              "type": "string"
-            },
-            "decision": {
-              "$ref": "#/$defs/ActionDecision"
-            },
-            "type": {
-              "type": "string",
-              "const": "resolve_action_card"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "audit_id",
-            "decision"
           ]
         },
         {
@@ -3958,13 +3918,6 @@
           "description": "Long-lived, read-only observation of the existing root conversation.",
           "type": "object",
           "properties": {
-            "action_cards": {
-              "description": "The client merges action card updates by audit ID, so it is sent each card's notice\nagain whenever the card changes. A client without it gets each notice once.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
             "input_ids": {
               "type": "array",
               "items": {
@@ -4610,13 +4563,6 @@
           "description": "Observe a saved conversation without claiming its execution.",
           "type": "object",
           "properties": {
-            "action_cards": {
-              "description": "As on `ObserveMain`: card updates for a client that merges them.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
             "conversation_id": {
               "type": "string"
             },
@@ -4759,37 +4705,6 @@
           "required": [
             "type",
             "host_id"
-          ]
-        },
-        {
-          "description": "A person's decision on an action card, made without a model turn. The coordinator sets\n`origin` from the connection the frame arrived on, whatever the frame says (see\n`NativeTransport::card_origin`), and none resolves nothing.",
-          "type": "object",
-          "properties": {
-            "audit_id": {
-              "type": "string"
-            },
-            "decision": {
-              "$ref": "#/$defs/ActionDecision"
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "resolve_action_card"
-            }
-          },
-          "required": [
-            "type",
-            "audit_id",
-            "decision"
           ]
         },
         {

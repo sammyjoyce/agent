@@ -269,7 +269,6 @@ fn spawn_mock_coordinator(directory: &Path) -> tokio::task::JoinHandle<()> {
                                         RuntimeEventKind::History {
                                             conversation_id,
                                             messages: vec![HistoryMessage {
-                                                action_card: None,
                                                 entry_id: "entry-1".into(),
                                                 role: HistoryRole::Final,
                                                 text: marker.into(),
@@ -330,7 +329,6 @@ fn spawn_mock_coordinator(directory: &Path) -> tokio::task::JoinHandle<()> {
                                         RuntimeEventKind::History {
                                             conversation_id: "99".into(),
                                             messages: vec![HistoryMessage {
-                                                action_card: None,
                                                 entry_id: "worker-1".into(),
                                                 role: HistoryRole::Final,
                                                 text: "Worker pane ready.".into(),

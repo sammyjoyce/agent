@@ -255,9 +255,6 @@ pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
         RuntimeCommand::RunBackground { .. } => {
             Some("Background work is held after a restore until `backup release`")
         }
-        RuntimeCommand::ResolveActionCard { .. } => {
-            Some("Action cards are held after a restore until `backup release`")
-        }
         RuntimeCommand::Login
         | RuntimeCommand::Chat { .. }
         | RuntimeCommand::AttachMain

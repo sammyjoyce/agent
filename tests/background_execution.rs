@@ -326,7 +326,6 @@ async fn stopping_one_background_actor_drains_its_real_process_and_preserves_the
         .request(RuntimeCommand::AttachConversation {
             conversation_id: alpha_task.conversation_id.clone(),
             input_ids: vec![],
-            action_cards: None,
         })
         .await
         .unwrap();

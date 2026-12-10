@@ -94,16 +94,11 @@ enum VoicePhrase: Equatable {
     "stop", "goodbye", "bye", "that's all", "that's it", "never mind", "nothing", "end",
   ]
 
-  /// The words as the car matches them: lowercase, no punctuation but apostrophes, single spaces.
-  static func normalized(_ heard: String) -> String {
+  init(_ heard: String) {
     let kept = heard.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
       .unicodeScalars.filter { $0 == "'" || !CharacterSet.punctuationCharacters.contains($0) }
-    return String(String.UnicodeScalarView(kept)).split(whereSeparator: \.isWhitespace)
+    let phrase = String(String.UnicodeScalarView(kept)).split(whereSeparator: \.isWhitespace)
       .joined(separator: " ")
-  }
-
-  init(_ heard: String) {
-    let phrase = Self.normalized(heard)
     self =
       if Self.yesPhrases.contains(phrase) {
         .yes
@@ -114,61 +109,6 @@ enum VoicePhrase: Equatable {
       } else {
         .other
       }
-  }
-}
-
-/// What the car does with words that answer an action card. A driver hears the exact command read
-/// back before anything is answered, so the car never approves one too long to read aloud, nor one
-/// the card says needs a screen. A driver may always deny. One card at a time: with several
-/// waiting, the car cannot tell which is meant.
-enum CarCardAnswer: Equatable {
-  /// The words answer no card; the car sends them as a message.
-  case none
-  /// The car reads `sentence` back, and on yes sends `message`, which names the card exactly.
-  case readBack(sentence: String, message: String)
-  /// The car says this and sends nothing.
-  case refuse(String)
-
-  static let approvePhrases: Set<String> = [
-    "approve", "approve it", "approve that", "approve the command", "yes approve", "approve this",
-  ]
-  static let denyPhrases: Set<String> = [
-    "deny", "deny it", "deny that", "deny the command", "reject it", "don't approve",
-    "do not approve", "deny this",
-  ]
-  /// How much of a command the car reads aloud.
-  static let spokenCommand = 200
-  static let unreadable =
-    "That command is too long to read aloud. Approve it on a screen: the iPhone or iPad app, or HumanLayer."
-
-  static func plan(words: String, cards: [ActionCard], host name: String) -> CarCardAnswer {
-    let phrase = VoicePhrase.normalized(words)
-    let decision: ActionDecision
-    if approvePhrases.contains(phrase) {
-      decision = .approve
-    } else if denyPhrases.contains(phrase) {
-      decision = .deny
-    } else {
-      return .none
-    }
-    let waiting = cards.filter { $0.decisions.contains(decision) }
-    guard let card = waiting.first else { return .none }
-    guard waiting.count == 1 else {
-      return .refuse(
-        "\(waiting.count) approvals are waiting. Answer them on a screen: the iPhone or iPad app, or HumanLayer."
-      )
-    }
-    if decision == .approve, let refusal = card.voiceRefusal { return .refuse(refusal) }
-    let readable = card.summary.count <= spokenCommand
-    // A driver approves only what they heard.
-    if decision == .approve, !readable { return .refuse(unreadable) }
-    let verb = decision == .approve ? "Approve" : "Deny"
-    let place = card.host ?? name
-    let sentence =
-      readable
-      ? "\(verb) on \(place): \(card.summary)?"
-      : "\(verb) the command on \(place)? It's too long to read aloud; it's in the chat."
-    return .readBack(sentence: sentence, message: "\(verb) the approval on card \(card.auditId).")
   }
 }
 

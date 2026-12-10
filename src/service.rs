@@ -245,7 +245,7 @@ async fn serve_owner(
     let owner = Runtime::start_with_notifications(
         script,
         claim,
-        crate::runtime::CoordinatorLocal::for_config(config.as_ref()),
+        config.as_ref().and_then(|config| config.apns.as_ref()),
         StartRecord::for_config(config.as_ref()),
         rex.sdk_server(),
     )?;
@@ -446,36 +446,13 @@ async fn authenticated(
         return Err(error);
     }
     crate::tailnet::keepalive(&stream)?;
-    handle_on(
-        stream,
-        runtime,
-        broker,
-        crate::native::NativeTransport::Tailnet,
-    )
-    .await
+    handle(stream, runtime, broker).await
 }
 
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     runtime: Arc<Runtime>,
     broker: Arc<Broker>,
-) -> Result<()> {
-    handle_on(
-        stream,
-        runtime,
-        broker,
-        crate::native::NativeTransport::Local,
-    )
-    .await
-}
-
-/// One client connection. `transport` is where it arrived, which is the only source of the
-/// origin a native action card decision carries.
-async fn handle_on<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    runtime: Arc<Runtime>,
-    broker: Arc<Broker>,
-    transport: crate::native::NativeTransport,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(BufReader::new(reader));
@@ -577,20 +554,6 @@ async fn handle_on<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         }
-        command => command,
-    };
-    // A card decision resolves with no model turn, so its origin is the only proof a person made
-    // it. Whatever a frame claims, the connection decides it.
-    let command = match command {
-        RuntimeCommand::ResolveActionCard {
-            audit_id,
-            decision,
-            origin,
-        } => RuntimeCommand::ResolveActionCard {
-            audit_id,
-            decision,
-            origin: transport.card_origin(native, origin),
-        },
         command => command,
     };
     if let RuntimeCommand::ConnectWorker { node } = command {
@@ -929,10 +892,6 @@ mod tests {
           emit(id,{type:'sources',sources:[{source:{provider:'google',account:'mail-primary'},checkpoint:null,
             coverage:{status:'unavailable',message:'Provider read failed'},checked_at:1}]});
           emit(id,{type:'worker_idle'}); emit(id,{type:'done'});
-        } else if(command.type==='resolve_action_card') {
-          publish('card-'+command.audit_id+'.json',JSON.stringify(command));
-          if(command.origin===undefined) emit(id,{type:'failure',code:'invalid_request',message:'Only a person at a client can decide an action card'});
-          emit(id,{type:'done'});
         } else if(command.type==='submit_input') {
           publish('input-'+command.input_id+'.json',JSON.stringify({id,input:command.input,mode:command.mode}));
           emit(id,{type:'input_accepted',input_id:command.input_id});
@@ -1192,7 +1151,6 @@ mod tests {
                     input_ids: vec![],
                     source_status,
                     task_graph: None,
-                    action_cards: None,
                 },
             };
             write_frame(&mut socket, &command).await.unwrap();
@@ -1226,7 +1184,6 @@ mod tests {
             &RuntimeCommand::ObserveMain {
                 input_ids: vec![],
                 task_graph: None,
-                action_cards: None,
             },
         )
         .await
@@ -1524,7 +1481,6 @@ mod tests {
                 input_ids: vec![],
                 source_status: None,
                 task_graph: None,
-                action_cards: None,
             })
         };
         let plain = exchange(service.client().await, &[observe()], false).await;
@@ -1796,143 +1752,6 @@ mod tests {
             .unwrap()
             .unwrap();
         drop((reader, writer));
-        Arc::try_unwrap(runtime)
-            .ok()
-            .unwrap()
-            .close()
-            .await
-            .unwrap();
-    }
-
-    /// A card decision's origin is the connection's, whatever the frame claims. The phone's
-    /// tailnet envelope is `ios`; a raw frame on the tailnet claims nothing; the local socket
-    /// allows `cli` at most. Where the origin is dropped, the runtime resolves nothing.
-    #[tokio::test]
-    async fn a_card_decision_takes_its_origin_from_the_connection_whatever_the_frame_claims() {
-        use crate::native::NativeTransport::{Local, Tailnet};
-        use crate::protocol::{ActionDecision, InputOrigin};
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("fixture.mjs");
-        fs::write(&script, FIXTURE).unwrap();
-        let runtime = Arc::new(
-            Runtime::start(
-                &script,
-                OwnerClaim::acquire(directory.path(), &script, None).unwrap(),
-            )
-            .unwrap(),
-        );
-        let broker = Arc::new(
-            crate::broker::Broker::new(
-                None,
-                directory.path(),
-                crate::rex::RexClient::for_process(None).unwrap(),
-            )
-            .unwrap(),
-        );
-        let native = |audit_id: &str| RuntimeCommand::Native {
-            request: NativeRequest::ResolveActionCard {
-                audit_id: audit_id.into(),
-                decision: ActionDecision::Approve,
-            },
-        };
-        let raw = |audit_id: &str, origin: InputOrigin| RuntimeCommand::ResolveActionCard {
-            audit_id: audit_id.into(),
-            decision: ActionDecision::Approve,
-            origin: Some(origin),
-        };
-        let cases = [
-            (
-                Tailnet,
-                native("aud_0000000000000000000000000000000a"),
-                Some("ios"),
-            ),
-            (Local, native("aud_0000000000000000000000000000000b"), None),
-            (
-                Tailnet,
-                raw("aud_0000000000000000000000000000000c", InputOrigin::Cli),
-                None,
-            ),
-            (
-                Tailnet,
-                raw("aud_0000000000000000000000000000000d", InputOrigin::Ios),
-                None,
-            ),
-            (
-                Local,
-                raw("aud_0000000000000000000000000000000e", InputOrigin::Cli),
-                Some("cli"),
-            ),
-            (
-                Local,
-                raw("aud_0000000000000000000000000000000f", InputOrigin::Ios),
-                None,
-            ),
-            (
-                Local,
-                raw("aud_00000000000000000000000000000010", InputOrigin::Carplay),
-                None,
-            ),
-        ];
-        for (transport, command, expected) in cases {
-            let audit_id = match &command {
-                RuntimeCommand::ResolveActionCard { audit_id, .. }
-                | RuntimeCommand::Native {
-                    request: NativeRequest::ResolveActionCard { audit_id, .. },
-                } => audit_id.clone(),
-                _ => unreachable!(),
-            };
-            let (client, server) = tokio::io::duplex(1 << 16);
-            let handled = tokio::spawn(super::handle_on(
-                server,
-                runtime.clone(),
-                broker.clone(),
-                transport,
-            ));
-            let (reader, mut writer) = tokio::io::split(client);
-            write_frame(&mut writer, &command).await.unwrap();
-            let mut reader = FrameReader::new(BufReader::new(reader));
-            let mut refused = false;
-            while let Some(frame) = timeout(TEST_HANG_LIMIT, reader.next_frame())
-                .await
-                .unwrap()
-                .unwrap()
-            {
-                let event: serde_json::Value = serde_json::from_slice(&frame).unwrap();
-                refused |= event["type"] == "failure";
-                if event["type"] == "done" {
-                    break;
-                }
-            }
-            drop(writer);
-            timeout(TEST_HANG_LIMIT, handled)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let received: serde_json::Value = serde_json::from_slice(
-                &fs::read(directory.path().join(format!("card-{audit_id}.json"))).unwrap(),
-            )
-            .unwrap();
-            let case = format!("{transport:?} {command:?}");
-            assert_eq!(
-                received["origin"],
-                expected.map_or(serde_json::Value::Null, serde_json::Value::from),
-                "{case}: {received}"
-            );
-            assert_eq!(
-                refused,
-                expected.is_none(),
-                "{case}: a dropped origin resolves nothing"
-            );
-        }
-        // The native request has no origin field, so a client cannot name one there either.
-        let smuggled: Result<NativeRequest, _> = serde_json::from_value(serde_json::json!({
-            "type": "resolve_action_card",
-            "audit_id": "aud_0000000000000000000000000000000c",
-            "decision": "approve",
-            "origin": "ios",
-        }));
-        assert!(smuggled.is_err());
         Arc::try_unwrap(runtime)
             .ok()
             .unwrap()
@@ -2699,7 +2518,6 @@ mod tests {
                     input_ids: vec![],
                     source_status: None,
                     task_graph: None,
-                    action_cards: None,
                 },
             },
         )

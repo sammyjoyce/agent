@@ -650,8 +650,7 @@ fn runtime_script(explicit: Option<PathBuf>) -> PathBuf {
 /// terminal, unless an actor's effect started this process. The executor sets
 /// the actor's conversation in the environment of every program an actor runs,
 /// main's own included, so a `beep-boop chat` or `tasks send` a task or turn
-/// runs is that actor's message, never the user's, and carries no origin. Only
-/// a turn with an origin may approve, merge or change permissions in HumanLayer.
+/// runs is that actor's message, never the user's, and carries no origin.
 fn cli_origin() -> Option<agent_cli::protocol::InputOrigin> {
     env::var_os(agent_cli::host::ACTOR_CONVERSATION_ENV)
         .is_none()
@@ -2936,14 +2935,6 @@ struct UiSession {
     view_events: tokio::sync::mpsc::UnboundedReceiver<(uuid::Uuid, RuntimeEventKind)>,
 }
 impl UiSession {
-    /// Runs a terminal control beside the others, after reaping those already finished.
-    fn spawn_control(
-        &mut self,
-        control: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> tokio::task::AbortHandle {
-        while self.controls.try_join_next().is_some() {}
-        self.controls.spawn(control)
-    }
     fn new(handle: TuiHandle, inputs: tokio::sync::mpsc::UnboundedReceiver<TuiInput>) -> Self {
         let (view_sender, view_events) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -4559,9 +4550,6 @@ async fn chat_tui(
                     .await??;
                 }
                 TuiInput::ToolDetails(request) => tool_details_from_ui(client, &mut ui, None, request),
-                TuiInput::ResolveActionCard { audit_id, decision } => {
-                    resolve_card_from_ui(client, &mut ui, audit_id, decision)
-                }
                 TuiInput::History => {} // All native pages are already being replayed in the background.
                 TuiInput::Exit => {
                     user_exit = true;
@@ -4724,57 +4712,6 @@ fn tool_details_from_ui(
             .map_err(|error| error.to_string());
         let _ = handle.tool_details(request, details);
     }));
-}
-
-/// A decision made on an action card in the terminal. It runs beside the terminal's other
-/// controls and carries this command line's origin, which an actor's program does not have, so a
-/// task cannot decide a card by driving `beep-boop chat`. The coordinator answers with the card's
-/// notice, which the terminal merges like any other update.
-fn resolve_card_from_ui(
-    client: ClientContext<'_>,
-    ui: &mut UiSession,
-    audit_id: String,
-    decision: agent_cli::protocol::ActionDecision,
-) {
-    let config = client.config.clone();
-    let coordinator = client.coordinator.map(str::to_owned);
-    let script = client.script.to_owned();
-    let directory = client.directory.to_owned();
-    let rex = client.rex.clone();
-    let terminal = client.terminal.clone();
-    let handle = ui.handle.clone();
-    ui.spawn_control(async move {
-        let client = ClientContext {
-            config: &config,
-            coordinator: coordinator.as_deref(),
-            script: &script,
-            directory: &directory,
-            rex: &rex,
-            terminal: &terminal,
-        };
-        let command = RuntimeCommand::ResolveActionCard {
-            audit_id,
-            decision,
-            origin: cli_origin(),
-        };
-        match tokio::time::timeout(Duration::from_secs(60), exchange(client, command)).await {
-            Ok(Ok(events)) => {
-                for event in events {
-                    if matches!(event, RuntimeEventKind::Message { .. }) {
-                        let _ = handle.event(event);
-                    }
-                }
-            }
-            Ok(Err(error)) => {
-                let _ = handle.notice(format!("The card was not decided: {error:#}"));
-            }
-            Err(_) => {
-                let _ = handle.notice(
-                    "The card's decision timed out; its card shows whether it went through.".into(),
-                );
-            }
-        }
-    });
 }
 
 #[cfg(test)]
@@ -5695,11 +5632,6 @@ async fn request_presented(
                     TuiInput::ToolDetails(request) => {
                         if let Some(ui) = presentation.as_mut().and_then(|view| view.session.as_deref_mut()) {
                             tool_details_from_ui(client, ui, history_target.clone(), request);
-                        }
-                    }
-                    TuiInput::ResolveActionCard { audit_id, decision } => {
-                        if let Some(ui) = presentation.as_mut().and_then(|view| view.session.as_deref_mut()) {
-                            resolve_card_from_ui(client, ui, audit_id, decision);
                         }
                     }
                     TuiInput::History => {

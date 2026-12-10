@@ -70,11 +70,6 @@ pub enum TuiInput {
     Command(ChatCommand),
     History,
     ToolDetails(Option<ToolDetailRequest>),
-    /// A decision on an action card, made with its key in the decision mode Ctrl+O opens.
-    ResolveActionCard {
-        audit_id: String,
-        decision: crate::protocol::ActionDecision,
-    },
     Interrupt,
     Exit,
 }
@@ -503,8 +498,6 @@ struct Message {
     presentation: Option<Box<crate::protocol::MessagePresentation>>,
     notice_origin: Option<crate::protocol::NoticeOrigin>,
     notice_details: Option<Box<crate::protocol::NoticeDetails>>,
-    /// The action card this notice shows, as last merged by revision.
-    action_card: Option<Box<crate::protocol::ActionCard>>,
     tool_name: String,
     body_entry: Option<String>,
     base_dir: Option<String>,
@@ -703,7 +696,6 @@ impl Message {
             presentation: None,
             notice_origin: None,
             notice_details: None,
-            action_card: None,
             tool_name: String::new(),
             body_entry: None,
             base_dir: None,
@@ -769,7 +761,6 @@ impl Message {
             kind: &self.kind,
             presentation: self.presentation.as_deref(),
             notice_title: notice_label.as_deref(),
-            action_card: self.action_card.as_deref(),
             tool_name: &self.tool_name,
             attachments: &self.attachments,
             cwd: self.base_dir.as_deref(),
@@ -822,8 +813,6 @@ struct State {
     compacting: bool,
     interrupting: bool,
     exiting: bool,
-    /// The waiting action card Ctrl+O chose, whose decision keys are live.
-    deciding: Option<String>,
     worker: bool,
     observation: Option<ObservationState>,
     source_warning: Option<String>,
@@ -886,7 +875,6 @@ impl State {
             compacting: false,
             interrupting: false,
             exiting: false,
-            deciding: None,
             worker: false,
             observation: None,
             source_warning: None,
@@ -997,7 +985,6 @@ impl State {
         let presentation = message.presentation.take();
         let notice_origin = message.notice_origin.take();
         let notice_details = message.notice_details.take();
-        let action_card = message.action_card.take();
         let reply_to = message.reply_to.take();
         let role = Role::from_history(&message.role);
         if role == Role::User
@@ -1160,21 +1147,6 @@ impl State {
             self.messages[index].rendered = None;
             self.invalidate(index);
         }
-        if role == Role::Notice
-            && let Some(card) = action_card
-            && let Some(index) = self
-                .messages
-                .iter()
-                .rposition(|saved| saved.id.as_ref() == Some(&entry_id) && saved.role == role)
-            && self.messages[index]
-                .action_card
-                .as_ref()
-                .is_none_or(|saved| saved.revision < card.revision)
-        {
-            self.messages[index].action_card = Some(card);
-            self.messages[index].rendered = None;
-            self.invalidate(index);
-        }
         if presentation.is_some()
             && let Some(index) = self
                 .messages
@@ -1190,124 +1162,6 @@ impl State {
             }
         }
         self.changed = true;
-    }
-    /// Merges a card into the notice that shows it: by its audit ID, else onto that entry's
-    /// notice. A lower or equal revision is a stale copy and changes nothing. A notice already in
-    /// terminal scrollback cannot change, so a new state there prints one line saying what
-    /// changed. False when no row shows the entry yet.
-    fn merge_card(&mut self, entry_id: &str, card: &crate::protocol::ActionCard) -> bool {
-        let index = self
-            .messages
-            .iter()
-            .position(|saved| {
-                saved
-                    .action_card
-                    .as_ref()
-                    .is_some_and(|saved| saved.audit_id == card.audit_id)
-            })
-            .or_else(|| {
-                self.messages.iter().position(|saved| {
-                    saved.role == Role::Notice
-                        && saved.id.as_deref() == Some(entry_id)
-                        && saved.action_card.is_none()
-                })
-            });
-        let Some(index) = index else {
-            return false;
-        };
-        let message = &mut self.messages[index];
-        if message
-            .action_card
-            .as_ref()
-            .is_some_and(|saved| saved.revision >= card.revision)
-        {
-            return true;
-        }
-        let before = message.action_card.as_ref().map(|saved| saved.state);
-        let printed = matches!(message.output, CellOutput::Printed | CellOutput::Retained);
-        message.action_card = Some(Box::new(card.clone()));
-        message.rendered = None;
-        self.invalidate(index);
-        if self.deciding.as_deref() == Some(card.audit_id.as_str()) && card.decisions.is_empty() {
-            self.deciding = None;
-        }
-        if printed
-            && before != Some(card.state)
-            && card.state != crate::protocol::ActionCardState::Executing
-        {
-            self.push(Role::Notice, cells::card_update(card));
-        }
-        true
-    }
-    /// Cards still waiting on a decision, newest first.
-    fn waiting_cards(&self) -> Vec<&crate::protocol::ActionCard> {
-        self.messages
-            .iter()
-            .rev()
-            .filter_map(|message| message.action_card.as_deref())
-            .filter(|card| {
-                !card.decisions.is_empty()
-                    && card
-                        .decisions
-                        .iter()
-                        .all(|decision| *decision != crate::protocol::ActionDecision::Undo)
-            })
-            .collect()
-    }
-    fn deciding_card(&self) -> Option<&crate::protocol::ActionCard> {
-        let audit_id = self.deciding.as_deref()?;
-        self.messages
-            .iter()
-            .filter_map(|message| message.action_card.as_deref())
-            .find(|card| card.audit_id == audit_id)
-    }
-    /// Ctrl+O chooses the newest waiting card, then each older one in turn. The chosen card's
-    /// decision keys act once; Esc or any other key leaves the mode.
-    fn decide_input(&mut self, key: crossterm::event::KeyEvent) -> Option<Option<TuiInput>> {
-        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            let waiting: Vec<String> = self
-                .waiting_cards()
-                .iter()
-                .map(|card| card.audit_id.clone())
-                .collect();
-            if waiting.is_empty() {
-                self.deciding = None;
-                self.push(
-                    Role::Notice,
-                    "No action card is waiting on a decision.".into(),
-                );
-                return Some(None);
-            }
-            let next = self
-                .deciding
-                .as_ref()
-                .and_then(|current| waiting.iter().position(|id| id == current))
-                .map_or(0, |index| (index + 1) % waiting.len());
-            self.deciding = waiting.get(next).cloned();
-            self.changed = true;
-            return Some(None);
-        }
-        let Some(card) = self.deciding_card().cloned() else {
-            // The chosen card is gone from this view: leave the mode and let the key through.
-            self.deciding = None;
-            return None;
-        };
-        self.deciding = None;
-        self.changed = true;
-        let chosen = match key.code {
-            KeyCode::Char(character)
-                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
-            {
-                card.decisions.iter().copied().find(|decision| {
-                    cells::decision_key(*decision) == character.to_ascii_lowercase()
-                })
-            }
-            _ => None,
-        };
-        Some(chosen.map(|decision| TuiInput::ResolveActionCard {
-            audit_id: card.audit_id,
-            decision,
-        }))
     }
     fn finish_thinking(&mut self) {
         if let Some(id) = self.thinking.take()
@@ -1594,25 +1448,6 @@ impl State {
             }
             RuntimeEventKind::Message { message } => {
                 self.output.banner.ready();
-                // A card update names an entry this view may already show, from history or live.
-                if let Some(card) = message.action_card.as_deref()
-                    && self.merge_card(&message.entry_id, card)
-                {
-                    self.changed = true;
-                    return;
-                }
-                if message.role == HistoryRole::Notice
-                    && !message.continuation
-                    && message.action_card.is_none()
-                    && self.messages.iter().any(|saved| {
-                        saved.role == Role::Notice
-                            && saved.id.as_deref() == Some(message.entry_id.as_str())
-                            && saved.action_card.is_some()
-                    })
-                {
-                    // The card's own message brought this notice first.
-                    return;
-                }
                 if matches!(message.role, HistoryRole::Assistant | HistoryRole::Final | HistoryRole::Commentary | HistoryRole::PartialAnswer)
                     || (matches!(message.role, HistoryRole::Tool) && message.tool.as_ref().is_some_and(|tool| tool.status == ToolStatus::Running))
                 {
@@ -2026,17 +1861,6 @@ impl State {
         self.changed = true;
     }
     fn input(&mut self, event: Event) -> Option<TuiInput> {
-        if let Event::Key(key) = event
-            && key.kind != KeyEventKind::Release
-            && self.picker.is_none()
-            && !self.has_panel_overlay()
-            && (self.deciding.is_some()
-                || (key.code == KeyCode::Char('o')
-                    && key.modifiers.contains(KeyModifiers::CONTROL)))
-            && let Some(decided) = self.decide_input(key)
-        {
-            return decided;
-        }
         if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
             && self.picker.is_none()
@@ -2763,18 +2587,8 @@ impl State {
         ));
         status.extend(self.work.footer_spans());
         frame.render_widget(Paragraph::new(Line::from(status)), areas[4]);
-        let deciding = self.deciding_card().map(|card| {
-            format!(
-                "{}: {} · ctrl+o next card · esc to leave",
-                markdown::plain(&card.title),
-                cells::decision_hints(&card.decisions)
-            )
-        });
-        let waiting = self.waiting_cards().len();
         let hint = if self.exiting {
             "ctrl+c again to force-close this client"
-        } else if let Some(deciding) = deciding.as_deref() {
-            deciding
         } else if self.completion.is_some() {
             "enter to run · tab to complete · esc to cancel"
         } else if self.working {
@@ -2783,10 +2597,6 @@ impl State {
             "enter to send · backspace to remove file · ? for shortcuts"
         } else if self.editor.lines().iter().any(|line| !line.is_empty()) {
             "enter to send · shift+enter for newline"
-        } else if waiting == 1 {
-            "ctrl+o to decide the waiting card · ? for shortcuts"
-        } else if waiting > 1 {
-            "ctrl+o to decide a waiting card · ? for shortcuts"
         } else {
             "? for shortcuts"
         };
@@ -3256,7 +3066,6 @@ enum Shortcut {
     History,
     Activity,
     Work,
-    Decide,
     Recall,
     RemoveFile,
     Help,
@@ -3292,11 +3101,6 @@ impl Shortcut {
                 "Ctrl+G",
                 "work",
                 "Inspect running and waiting coordinator work",
-            ),
-            Self::Decide => (
-                "Ctrl+O",
-                "decide",
-                "Choose the newest waiting action card, then press its decision key",
             ),
             Self::Recall => (
                 "Up/Down",
@@ -3497,7 +3301,6 @@ fn send_key_input(state: &mut State, inputs: &UnboundedSender<TuiInput>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    mod action_cards;
     mod tool_merge;
     use crate::{
         models::{ModelSelection, Reasoning},
@@ -3842,7 +3645,6 @@ mod tests {
         view.event(RuntimeEventKind::History {
             conversation_id: "selected".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -3940,7 +3742,6 @@ mod tests {
         reopened.event(RuntimeEventKind::History {
             conversation_id: "main".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -4017,7 +3818,6 @@ mod tests {
         let frame = |text: &str, continuation| RuntimeEventKind::History {
             conversation_id: "saved".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -4054,7 +3854,6 @@ mod tests {
         assert!(!rendered(&mut history, 80, 20).contains("Queued follow-up inputs"));
         history.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -4071,7 +3870,6 @@ mod tests {
         rendered(&mut history, 80, 20);
         history.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -4407,7 +4205,6 @@ mod tests {
     #[test]
     fn scheduled_notice_headings_use_native_metadata_live_and_in_history() {
         let message = HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: Some(crate::protocol::NoticeOrigin {
@@ -4453,7 +4250,6 @@ mod tests {
     #[test]
     fn task_notice_headings_use_snapshot_metadata_live_and_in_history() {
         let message = HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: Some(Box::new(crate::protocol::NoticeDetails {
                 task_id: Some("invented-task".into()),
@@ -4528,7 +4324,6 @@ mod tests {
         ] {
             for historical in [false, true] {
                 let message = HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: Some(Box::new(crate::protocol::NoticeDetails {
                         task_id: None,
@@ -4570,7 +4365,6 @@ mod tests {
         let mut view = state();
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -4627,7 +4421,6 @@ mod tests {
             let mut view = state();
             view.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -4706,7 +4499,6 @@ mod tests {
                 conversation_id: "saved".into(),
                 messages: vec![
                     HistoryMessage {
-                        action_card: None,
                         reply_to: None,
                         notice_details: None,
                         notice_origin: None,
@@ -4720,7 +4512,6 @@ mod tests {
                         attachments: None,
                     },
                     HistoryMessage {
-                        action_card: None,
                         reply_to: None,
                         notice_details: None,
                         notice_origin: None,
@@ -4734,7 +4525,6 @@ mod tests {
                         attachments: None,
                     },
                     HistoryMessage {
-                        action_card: None,
                         reply_to: None,
                         notice_details: None,
                         notice_origin: None,
@@ -4783,7 +4573,6 @@ mod tests {
     fn reconnect_backfill_keeps_a_disjoint_newest_page_after_the_retained_history() {
         let mut view = state();
         let saved = |index| HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: None,
@@ -5305,7 +5094,6 @@ mod tests {
             state.event(RuntimeEventKind::History {
                 conversation_id: "one".into(),
                 messages: vec![HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -5415,7 +5203,6 @@ mod tests {
             page_complete: false,
         };
         let message = |id: &str, role, text: &str, continuation| HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: None,
@@ -5474,7 +5261,6 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, (role, text))| HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -5520,7 +5306,6 @@ mod tests {
         let frame = |id: &str, text: &str| RuntimeEventKind::History {
             conversation_id: "main".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -5641,7 +5426,6 @@ mod tests {
         view.event(RuntimeEventKind::History {
             conversation_id: "main".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -5676,7 +5460,6 @@ mod tests {
         view.event(RuntimeEventKind::History {
             conversation_id: "main".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -5735,7 +5518,6 @@ mod tests {
         });
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -5795,7 +5577,6 @@ mod tests {
         ] {
             view.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -5875,7 +5656,6 @@ mod tests {
             conversation_id: "main".into(),
             messages: vec![
                 HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -5893,7 +5673,6 @@ mod tests {
                     }),
                 },
                 HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -5913,7 +5692,6 @@ mod tests {
         view.event(RuntimeEventKind::Done);
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6009,7 +5787,6 @@ mod tests {
         let mut view = state();
         let old = vec![
             HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6023,7 +5800,6 @@ mod tests {
                 tool: None,
             },
             HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6037,7 +5813,6 @@ mod tests {
                 tool: None,
             },
             HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6051,7 +5826,6 @@ mod tests {
                 tool: None,
             },
             HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6074,7 +5848,6 @@ mod tests {
         view.event(RuntimeEventKind::Done);
         let mut refreshed = old;
         refreshed.push(HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: None,
@@ -6170,7 +5943,6 @@ mod tests {
         });
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6211,7 +5983,6 @@ mod tests {
         for (text, continuation) in [("Complete ", false), ("local input", true)] {
             chunked.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -6315,7 +6086,6 @@ mod tests {
         ] {
             view.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -6339,7 +6109,6 @@ mod tests {
         view.event(RuntimeEventKind::History {
             conversation_id: "fixture".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6370,7 +6139,6 @@ mod tests {
         for historical in [false, true] {
             let mut view = state();
             let command = HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6403,7 +6171,6 @@ mod tests {
             }
             view.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -6456,7 +6223,6 @@ mod tests {
             })
         };
         let call = HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: None,
@@ -6550,7 +6316,6 @@ mod tests {
             let mut view = state();
             view.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -6591,7 +6356,6 @@ mod tests {
             (HistoryRole::Tool, ""),
             (HistoryRole::Final, "## Result\n\nA **bold** result with `code`.\n\n- The saved history remains available."),
         ].into_iter().enumerate().map(|(index, (role, text))| HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: None,
@@ -6714,7 +6478,6 @@ mod tests {
         use crate::protocol::{MessagePresentation, ToolHistory, ToolStatus};
         let mut view = state();
         let result = |text: &str, continuation, final_chunk| HistoryMessage {
-            action_card: None,
             reply_to: None,
             notice_details: None,
             notice_origin: None,
@@ -6751,7 +6514,6 @@ mod tests {
         view.event(RuntimeEventKind::History {
             conversation_id: "saved".into(),
             messages: vec![HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6857,7 +6619,6 @@ mod tests {
         for (index, (presentation, text, _)) in cases.iter().enumerate() {
             view.event(RuntimeEventKind::Message {
                 message: HistoryMessage {
-                    action_card: None,
                     reply_to: None,
                     notice_details: None,
                     notice_origin: None,
@@ -6918,7 +6679,6 @@ mod tests {
         let mut view = state();
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -6942,7 +6702,6 @@ mod tests {
         });
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -7142,7 +6901,6 @@ mod tests {
 
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -7171,7 +6929,6 @@ mod tests {
         });
         view.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 reply_to: None,
                 notice_details: None,
                 notice_origin: None,
@@ -7224,7 +6981,6 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
-                source: None,
             }],
         }
     }
@@ -7311,7 +7067,6 @@ mod tests {
                         started_at: None,
                         tools: Some(vec!["exec: rg --files".into()]),
                         children: None,
-                        source: None,
                     },
                     crate::protocol::ActiveWorkItem {
                         id: "task:2".into(),
@@ -7326,7 +7081,6 @@ mod tests {
                         started_at: None,
                         tools: None,
                         children: None,
-                        source: None,
                     },
                 ],
             },
@@ -7381,7 +7135,6 @@ mod tests {
                     started_at: None,
                     tools: Some(vec!["exec: rg".into()]),
                     children: None,
-                    source: None,
                 }],
             },
         });
@@ -7443,7 +7196,6 @@ mod tests {
                     started_at: None,
                     tools: Some(vec!["exec: rg".into()]),
                     children: None,
-                    source: None,
                 }],
             },
         });
