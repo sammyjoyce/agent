@@ -925,6 +925,9 @@ separately with:
 beep-boop rex install-actions
 ```
 
+Run it again after you upgrade Beep Boop. Only this command writes the module,
+so an installed copy stays as the older release wrote it.
+
 These UI actions require an attached Rex app with Remote Control enabled and stay
 independent of headless core execution and durable approvals.
 

@@ -94,7 +94,7 @@ rex.action {
   run = function(ctx, args)
     local session_id = type(args) == "table" and args.session_id or nil
     if session_id == nil or session_id == "" then
-      local res = rex.exec.run({ "beep-boop", "--json", "tasks", "list" }, { timeout = 10 })
+      local res = rex.exec({ "beep-boop", "--json", "tasks", "list" }, { timeout = 10 })
       if not res.ok then
         return { error = "Could not list Beep Boop tasks" }
       end
@@ -146,7 +146,7 @@ rex.action {
     if prompt == "" then
       return { empty = true }
     end
-    local res = rex.exec.run({ "beep-boop", "--json", "chat", "--", prompt }, { timeout = 30 })
+    local res = rex.exec({ "beep-boop", "--json", "chat", "--", prompt }, { timeout = 30 })
     if not res.ok then
       return { error = "Beep Boop chat command failed", exit_code = res.code }
     end
