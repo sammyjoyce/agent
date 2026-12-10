@@ -51,137 +51,6 @@
         "subject"
       ]
     },
-    "ActionCard": {
-      "description": "An action Beep Boop holds for a decision, or took, as its notice shows it now. The notice\nentry stays immutable and records only `audit_id`; the runtime joins the ledger record at\nrender time, and re-sends the notice's message with a higher `revision` after each change.",
-      "type": "object",
-      "properties": {
-        "action_kind": {
-          "$ref": "#/$defs/ActionKind"
-        },
-        "audit_id": {
-          "type": "string"
-        },
-        "decisions": {
-          "description": "The decisions the card's state allows now, in the order a client offers them. Empty once\nnothing is left to decide.",
-          "type": "array",
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/ActionDecision"
-          }
-        },
-        "delivery_status": {
-          "description": "What happened, as the person reads it: \"Approved from the iPhone or iPad app\".",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "expires_at": {
-          "description": "Epoch milliseconds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "host": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rate_budget": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reversal": {
-          "$ref": "#/$defs/ReversalKind"
-        },
-        "revision": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "state": {
-          "$ref": "#/$defs/ActionCardState"
-        },
-        "summary": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "voice_refusal": {
-          "description": "Why no decision on this card may be made by voice in the car. The car says it and decides\nnothing; absent when a driver may decide.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "audit_id",
-        "revision",
-        "action_kind",
-        "state",
-        "title",
-        "summary",
-        "reversal"
-      ]
-    },
-    "ActionCardState": {
-      "description": "Where an action card's action stands. Each change bumps the card's revision.",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "queued_for_orion",
-            "completed",
-            "undone",
-            "failed"
-          ]
-        },
-        {
-          "description": "Waiting on a person's decision; nothing has happened yet.",
-          "type": "string",
-          "const": "paused"
-        },
-        {
-          "description": "The effect is under way. A card still executing after a restart is marked failed.",
-          "type": "string",
-          "const": "executing"
-        },
-        {
-          "description": "Declined, cancelled, or withdrawn before it ran.",
-          "type": "string",
-          "const": "cancelled"
-        }
-      ]
-    },
-    "ActionDecision": {
-      "description": "A person's decision on an action card. `Approve` and `Deny` answer approvals; `Confirm` and\n`Cancel` answer the other kinds.",
-      "type": "string",
-      "enum": [
-        "confirm",
-        "approve",
-        "deny",
-        "cancel",
-        "undo"
-      ]
-    },
-    "ActionKind": {
-      "description": "What an action card acts on. One variant per kind of action the runtime's action engine runs.",
-      "oneOf": [
-        {
-          "description": "A HumanLayer tool approval: approving or denying it answers the coding agent waiting on it.",
-          "type": "string",
-          "const": "humanlayer_approval"
-        }
-      ]
-    },
     "ActiveWorkChild": {
       "type": "object",
       "properties": {
@@ -263,17 +132,6 @@
             "null"
           ]
         },
-        "source": {
-          "description": "Where the row comes from. Absent means Beep Boop's own work, so a client\nthat predates the field still renders every row from its title and status.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ActiveWorkSource"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "started_at": {
           "type": [
             "integer",
@@ -314,90 +172,6 @@
         "title",
         "status",
         "is_job"
-      ]
-    },
-    "ActiveWorkSource": {
-      "description": "Who owns an active work row. A row from outside Beep Boop has no Beep Boop\nconversation: its `conversation_id` only names the row, and opening it means\nfollowing `deep_link`.",
-      "oneOf": [
-        {
-          "description": "A Beep Boop task, job, side chat or Main.",
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "assistant"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "A HumanLayer Coding task, as the coordinator's HumanLayer bridge last saw it.",
-          "type": "object",
-          "properties": {
-            "deep_link": {
-              "description": "Opens the task in HumanLayer.",
-              "type": "string"
-            },
-            "pending_approval_id": {
-              "description": "The newest approval waiting on the owner, when one is.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "project_name": {
-              "description": "The HumanLayer project; a task created outside any project has none.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "queued_reason": {
-              "description": "Why the task waits in Beep Boop before reaching HumanLayer, when it does.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "task_id": {
-              "description": "HumanLayer's task ID, which the Coding task tools take.",
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "humanlayer"
-            },
-            "workflow": {
-              "description": "HumanLayer's `workflow_type`, such as `freeform` or `outline_only`.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "deep_link",
-            "workflow"
-          ]
-        },
-        {
-          "description": "A condition of the coordinator itself the owner must act on, such as\n`humanlayer_auth_expired`.",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "system_alert"
-            }
-          },
-          "required": [
-            "type",
-            "kind"
-          ]
-        }
       ]
     },
     "ActiveWorkStatus": {
@@ -2751,17 +2525,6 @@
     "HistoryMessage": {
       "type": "object",
       "properties": {
-        "action_card": {
-          "description": "Joined from the action ledger at render time; absent on every other message. Older\nclients ignore it and show the notice text.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ActionCard"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "attachments": {
           "type": [
             "array",
@@ -5267,59 +5030,6 @@
             "registry_absent",
             "branch_absent",
             "reason"
-          ]
-        }
-      ]
-    },
-    "ReversalKind": {
-      "description": "How honest an undo the action allows once it completed.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "label": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "undo"
-            }
-          },
-          "required": [
-            "type",
-            "label"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "caveat": {
-              "type": "string"
-            },
-            "label": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "retract"
-            }
-          },
-          "required": [
-            "type",
-            "label",
-            "caveat"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "no_undo"
-            }
-          },
-          "required": [
-            "type"
           ]
         }
       ]

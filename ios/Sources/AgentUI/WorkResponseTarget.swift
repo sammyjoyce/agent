@@ -16,7 +16,6 @@ extension WorkResponseReference {
       ("Work item ID", itemID),
       ("Conversation ID", conversationID),
       ("Task ID", taskID),
-      ("HumanLayer task ID", humanLayerTaskID),
       ("Child agent ID", agentID),
       ("Job", isJob ? "yes" : nil),
       ("Side chat", sidechatSlug),

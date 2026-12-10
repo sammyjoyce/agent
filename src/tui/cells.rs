@@ -4,9 +4,8 @@
 
 use crate::{
     protocol::{
-        ActionCard, ActionCardState, ActionDecision, AgentAction, AgentActivityState, AgentState,
-        MediaOperation, MessagePresentation, ReversalKind, ReviewStage, ToolStatus,
-        WebSearchAction,
+        AgentAction, AgentActivityState, AgentState, MediaOperation, MessagePresentation,
+        ReviewStage, ToolStatus, WebSearchAction,
     },
     tui::{AttachmentLabel, InputDelivery, MessageKind, Role, markdown, transcript::CachedText},
 };
@@ -21,7 +20,6 @@ pub(super) struct Content<'a> {
     pub(super) kind: &'a MessageKind,
     pub(super) presentation: Option<&'a MessagePresentation>,
     pub(super) notice_title: Option<&'a str>,
-    pub(super) action_card: Option<&'a ActionCard>,
     pub(super) tool_name: &'a str,
     pub(super) attachments: &'a [AttachmentLabel],
     pub(super) cwd: Option<&'a str>,
@@ -97,122 +95,12 @@ pub(super) fn render(message: Content<'_>) -> CachedText {
     if message.role == Role::PartialAnswer {
         rendered.append_line(Line::styled("Response incomplete", dim()));
     }
-    if message.role == Role::Notice
-        && let Some(card) = message.action_card
-    {
-        for line in card_lines(card) {
-            rendered.append_line(line);
-        }
-    }
     if !rendered.is_tool_preview() {
         for file in message.attachments {
             rendered.append_line(Line::styled(attachment(file), dim()));
         }
     }
     rendered
-}
-
-/// The key that makes `decision` in the decision mode Ctrl+O opens.
-pub(super) fn decision_key(decision: ActionDecision) -> char {
-    match decision {
-        ActionDecision::Approve => 'a',
-        ActionDecision::Deny => 'd',
-        ActionDecision::Confirm => 'y',
-        ActionDecision::Cancel => 'n',
-        ActionDecision::Undo => 'u',
-    }
-}
-
-fn decision_word(decision: ActionDecision) -> &'static str {
-    match decision {
-        ActionDecision::Approve => "approve",
-        ActionDecision::Deny => "deny",
-        ActionDecision::Confirm => "confirm",
-        ActionDecision::Cancel => "cancel",
-        ActionDecision::Undo => "undo",
-    }
-}
-
-/// "a approve · d deny": the keys for the decisions a card allows.
-pub(super) fn decision_hints(decisions: &[ActionDecision]) -> String {
-    decisions
-        .iter()
-        .map(|decision| format!("{} {}", decision_key(*decision), decision_word(*decision)))
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
-fn card_state(state: ActionCardState) -> &'static str {
-    match state {
-        ActionCardState::Paused => "waiting on you",
-        ActionCardState::QueuedForOrion => "queued for Orion",
-        ActionCardState::Executing => "in progress",
-        ActionCardState::Completed => "completed",
-        ActionCardState::Undone => "undone",
-        ActionCardState::Cancelled => "cancelled",
-        ActionCardState::Failed => "failed",
-    }
-}
-
-/// The card under its notice: its state and what happened, then how to decide or undo it.
-fn card_lines(card: &ActionCard) -> Vec<Line<'static>> {
-    let mut status = vec![card_state(card.state).to_owned()];
-    if let Some(host) = &card.host {
-        status.push(markdown::plain(host));
-    }
-    if let Some(delivery) = &card.delivery_status {
-        status.push(markdown::plain(delivery));
-    }
-    if let Some(budget) = &card.rate_budget {
-        status.push(markdown::plain(budget));
-    }
-    let style = match card.state {
-        ActionCardState::Paused | ActionCardState::QueuedForOrion => Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-        ActionCardState::Completed => Style::default().fg(Color::Green),
-        ActionCardState::Failed => Style::default().fg(Color::Red),
-        _ => dim(),
-    };
-    let mut lines = vec![Line::styled(format!("└ {}", status.join(" · ")), style)];
-    let reversal = match &card.reversal {
-        ReversalKind::Undo { label } => Some(markdown::plain(label)),
-        ReversalKind::Retract { label, caveat } => Some(format!(
-            "{} ({})",
-            markdown::plain(label),
-            markdown::plain(caveat)
-        )),
-        ReversalKind::NoUndo => None,
-    };
-    let footer = if card.decisions.is_empty() {
-        reversal.map_or_else(
-            || card.audit_id.clone(),
-            |label| format!("{} · {label}", card.audit_id),
-        )
-    } else {
-        format!(
-            "{} · ctrl+o then {}",
-            card.audit_id,
-            decision_hints(&card.decisions)
-        )
-    };
-    lines.push(Line::styled(format!("  {footer}"), dim()));
-    lines
-}
-
-/// One line for a card whose notice is already in terminal scrollback and cannot change.
-pub(super) fn card_update(card: &ActionCard) -> String {
-    let mut text = format!("{} is {}", card.title, card_state(card.state));
-    if let Some(delivery) = &card.delivery_status {
-        text.push_str(&format!(": {delivery}"));
-    }
-    if !card.decisions.is_empty() {
-        text.push_str(&format!(
-            " (ctrl+o then {})",
-            decision_hints(&card.decisions)
-        ));
-    }
-    text
 }
 
 fn attachment(file: &AttachmentLabel) -> String {
@@ -663,7 +551,6 @@ mod tests {
         });
         state.event(RuntimeEventKind::Message {
             message: HistoryMessage {
-                action_card: None,
                 notice_details: None,
                 notice_origin: None,
                 entry_id: "entry".into(),

@@ -484,7 +484,6 @@ mod tests {
         tool: Option<ToolHistory>,
     ) -> HistoryMessage {
         HistoryMessage {
-            action_card: None,
             notice_details: None,
             notice_origin: None,
             presentation: None,

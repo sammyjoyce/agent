@@ -32,12 +32,6 @@ fn main() -> Result<()> {
         output.join("apns.schema.json"),
         serde_json::to_string_pretty(&schema_for!(agent_cli::notifications::ApnsConfig))?,
     )?;
-    agent_cli::config::Profile::export_all(&config)?;
-    agent_cli::config::HumanLayerHandoff::export_all(&config)?;
-    fs::write(
-        output.join("humanlayer.schema.json"),
-        serde_json::to_string_pretty(&schema_for!(agent_cli::config::HumanLayerHandoff))?,
-    )?;
     agent_cli::background::BackgroundTaskInput::export_all(&config)?;
     agent_cli::background::BackgroundCheckpoint::export_all(&config)?;
     TaskOutcome::export_all(&config)?;
@@ -261,7 +255,6 @@ fn validate_tool_merge_traces(fixtures: &Path) -> Result<()> {
         }
         let expected = protocol::RuntimeEventKind::Message {
             message: protocol::HistoryMessage {
-                action_card: None,
                 entry_id: case.expected.entry_id,
                 text: case.expected.text,
                 tool: Some(case.expected.tool),

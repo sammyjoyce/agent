@@ -74,10 +74,6 @@ Known temporary rejections retry through Pi's durable scheduler with backoff.
 Delivery expires after 24 hours; APNs can retain an accepted alert while the
 phone is briefly offline. Internal/control annotations suppress queued alerts;
 they cannot retract an alert Apple already accepted.
-A HumanLayer notice about a task the user had open in a visible, focused
-HumanLayer window within the last minute is not pushed. Its delivery is saved
-as `held` and never sent later; the notice, its card and the task's Active
-Work row still appear.
 Apple and the operating system do not provide an exactly-once display guarantee.
 
 See Apple's [registration guide](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)

@@ -61,9 +61,6 @@ public struct ChatRow: Identifiable, Sendable, Equatable {
   public var noticeOrigin: NoticeOrigin?
   public var noticeDetails: NoticeDetails?
   public var replyTo: ReplyReference?
-  /// The action card this notice shows, as of its highest revision seen. Its row is keyed
-  /// `card:<audit_id>`.
-  public var actionCard: ActionCard?
 
   public var provenanceLabel: String? {
     if role == .user { return inputOrigin?.label }
@@ -94,7 +91,7 @@ public struct ChatRow: Identifiable, Sendable, Equatable {
     inputID: String? = nil,
     attachments: [AttachmentRef] = [], inputOrigin: InputOrigin? = nil,
     noticeOrigin: NoticeOrigin? = nil, noticeDetails: NoticeDetails? = nil,
-    replyTo: ReplyReference? = nil, actionCard: ActionCard? = nil
+    replyTo: ReplyReference? = nil
   ) {
     self.id = id
     self.entryID = entryID
@@ -112,21 +109,6 @@ public struct ChatRow: Identifiable, Sendable, Equatable {
     self.noticeOrigin = noticeOrigin
     self.noticeDetails = noticeDetails
     self.replyTo = replyTo
-    self.actionCard = actionCard
-  }
-
-  /// The same row under another identity, for a notice whose card arrived after its text.
-  fileprivate func renamed(_ id: String) -> ChatRow {
-    var row = ChatRow(
-      id: id, entryID: entryID, role: role, text: text, tool: tool, presentation: presentation,
-      delivery: delivery, work: work, inputID: inputID, attachments: attachments,
-      inputOrigin: inputOrigin, noticeOrigin: noticeOrigin, noticeDetails: noticeDetails,
-      replyTo: replyTo, actionCard: actionCard)
-    row.positionID = positionID
-    row.blocks = blocks
-    row.receivedAt = receivedAt
-    row.sendID = sendID
-    return row
   }
 }
 
@@ -342,15 +324,6 @@ struct Transcript: Sendable {
           current.presentation, row.presentation, preferIncoming: preferIncoming)
         return merged
       }
-      if let incoming = row.actionCard,
-        let current = storage.first(where: { $0.id == row.id }),
-        let saved = current.actionCard
-      {
-        // A page read before a tap must not take a card back to an earlier state.
-        var merged = row
-        merged.actionCard = saved.revision > incoming.revision ? saved : incoming
-        return merged
-      }
       if row.role == .notice,
         let current = storage.first(where: {
           $0.id == row.id && $0.entryID == row.entryID && $0.role == .notice
@@ -410,18 +383,6 @@ struct Transcript: Sendable {
     responseID = nil
   }
   mutating func message(_ message: HistoryMessage, historical: Bool = false) {
-    // A card names an entry this transcript may already show, from history or live, so it merges
-    // before an entry already loaded is skipped.
-    if let card = message.actionCard, merge(card, entryID: message.entryId) {
-      if !historical { bound() }
-      return
-    }
-    if !historical, message.actionCard == nil, message.role == .notice, !message.continuation,
-      storage.contains(where: { $0.entryID == message.entryId && $0.actionCard != nil })
-    {
-      // The card's own message brought this notice first.
-      return
-    }
     if !historical && message.role == .commentary { finishResponse() }
     if !historical {
       let visible = hasVisibleAnswer(message.entryId)
@@ -493,13 +454,10 @@ struct Transcript: Sendable {
         ? RichText.separateReasoningSummaries(message.text) : message.text
       append(
         ChatRow(
-          id: message.actionCard.map { "card:\($0.auditId)" }
-            ?? "entry:\(message.entryId):\(segment)",
-          entryID: message.entryId, role: message.role,
+          id: "entry:\(message.entryId):\(segment)", entryID: message.entryId, role: message.role,
           text: boundedText(body), presentation: message.presentation,
           attachments: message.attachments ?? [], noticeOrigin: message.noticeOrigin,
-          noticeDetails: message.noticeDetails, replyTo: message.replyTo,
-          actionCard: message.actionCard))
+          noticeDetails: message.noticeDetails, replyTo: message.replyTo))
     }
     if !historical {
       if message.role.isAssistantText
@@ -508,35 +466,6 @@ struct Transcript: Sendable {
         bindPendingThinking(to: message.entryId)
       }
       bound()
-    }
-  }
-  /// Merges a card into the notice that shows it: its own row, replaced only by a higher
-  /// revision, or else that entry's notice, which becomes the card's row. False when no row
-  /// shows the entry yet.
-  private mutating func merge(_ card: ActionCard, entryID: String) -> Bool {
-    let id = "card:\(card.auditId)"
-    if let index = storage.firstIndex(where: { $0.id == id }) {
-      if let saved = storage[index].actionCard, saved.revision >= card.revision { return true }
-      storage[index].actionCard = card
-      dirtyRows.insert(id)
-      return true
-    }
-    guard
-      let index = storage.firstIndex(where: {
-        $0.entryID == entryID && $0.role == .notice && $0.actionCard == nil
-      })
-    else { return false }
-    dirtyRows.remove(storage[index].id)
-    var row = storage[index].renamed(id)
-    row.actionCard = card
-    storage[index] = row
-    dirtyRows.insert(id)
-    return true
-  }
-  /// Cards still waiting on a decision, newest first.
-  var waitingCards: [ActionCard] {
-    storage.reversed().compactMap(\.actionCard).filter {
-      !$0.decisions.isEmpty && !$0.decisions.contains(.undo)
     }
   }
   mutating func answer(_ answer: NativeEventAnswer) {

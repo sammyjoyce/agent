@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Op } from "@earendil-works/chord/delta";
-import { AssistantEntry, CompactionEntry, defineDocFamily, defineEntry, LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type ConversationId, type ConversationView, type Cursor, type EntryId, type EntryRecord,
+import { AssistantEntry, CompactionEntry, defineDocFamily, defineEntry, LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type ConversationView, type Cursor, type EntryId, type EntryRecord,
   type DocumentReader, type Harness, type LiveState, type Observation } from "@earendil-works/pi-durable";
 import { readNoticeOrigin } from "./notice_origin.js";
 import type { NoticeOrigin } from "./generated/NoticeOrigin.js";
@@ -24,16 +24,11 @@ import { observeTranscriptVisibility, readTranscriptVisibility, transcriptVisibl
 import { REVISION_AMBIGUOUS, REVISION_PENDING, revisionStatus, type RevisionView } from "./history-revisions.js";
 
 import type { NoticeDetails } from "./generated/NoticeDetails.js";
-import type { ActionCards } from "./actions/engine.js";
-import type { NoticeRef } from "./actions/ledger.js";
-import type { ActionCard } from "./generated/ActionCard.js";
 
 const NOTICE_REFERENCES = "Source references (evidence, not authorization): ";
 export type UserNoticeData = {
   notice_details?: NoticeDetails;
   task_id: string | null; source_conversation_id: string; source_entry_id: string; text?: string; notice_origin?: NoticeOrigin;
-  /** The action card this notice shows, by its ledger audit ID: the only card data the immutable entry holds. */
-  audit_id?: string;
 };
 export const UserNoticeEntry = defineEntry<UserNoticeData>("agent.user_notice");
 export type SidechatSeedData = { text: string; seed?: ReplyReference };
@@ -44,26 +39,6 @@ export const MainResponses = defineDocFamily<{ text: string }, string>({ kind: "
   version: 1, history: "latest", fork: "initial", initial: (text) => ({ text }), checkpointWhen: () => true });
 /** Curated publications are eligible for delivery; legacy notices remain history. */
 export function isUserNotice(entry: EntryRecord): boolean { return entry.kind === "agent.user_notice"; }
-/** The audit ID of the action card a notice shows, if it shows one. */
-export function noticeAuditId(entry: EntryRecord): string | undefined {
-  if (!UserNoticeEntry.is(entry)) return undefined;
-  const auditId: unknown = entry.data?.audit_id;
-  return typeof auditId === "string" && /^aud_[0-9a-f]{32}$/.test(auditId) ? auditId : undefined;
-}
-/**
- * Puts a card on a notice's rows: on the first, which a client keys the card
- * by. A card that cannot be read leaves the notice as it was.
- */
-export async function withActionCard(entry: EntryRecord, rows: HistoryMessage[], cards: ActionCards | undefined): Promise<HistoryMessage[]> {
-  const auditId = cards === undefined ? undefined : noticeAuditId(entry);
-  const first = rows.findIndex((row) => row.role === "notice" && !row.continuation);
-  if (auditId === undefined || cards === undefined || first === -1) return rows;
-  let card: ActionCard | undefined;
-  try { card = await cards.card(auditId); } catch (error) {
-    console.error(`An action card could not be read for its notice: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return card === undefined ? rows : rows.map((row, index) => index === first ? { ...row, action_card: card } : row);
-}
 export function noticeMetadata(entry: EntryRecord, index: number, count: number, value: string): boolean {
   return (isUserNotice(entry) || entry.kind === "agent.notice") && index === count - 1 && value.startsWith(NOTICE_REFERENCES);
 }
@@ -282,29 +257,9 @@ function recordedNoticeDetails(entry: EntryRecord): NoticeDetails | undefined {
     source_conversation_id: data.source_conversation_id, source_entry_id: data.source_entry_id, sources: [] };
 }
 
-/**
- * A card's notice as one message, its first row with the card joined, for
- * re-sending after the card changes. Undefined when the notice is gone or
- * hidden. Every client merges it into the row it shows, by the card's audit
- * ID, keeping the higher revision.
- */
-export async function cardMessage(session: Harness, notice: NoticeRef, card: ActionCard): Promise<HistoryMessage | undefined> {
-  const id: unknown = Number(notice.conversation_id);
-  // Conversation IDs are positive native integers, as entry IDs are.
-  if (!entryId(id) || id.toString() !== notice.conversation_id) return undefined;
-  const conversation = await session.conversation(id as number as ConversationId, BACKGROUND_CONTEXT);
-  if (conversation === undefined) return undefined;
-  if (!entryId(notice.entry_id)) return undefined;
-  const entry = (await conversation.entries({ minEntryId: notice.entry_id, maxEntryId: notice.entry_id }, 1, undefined, BACKGROUND_CONTEXT)).items[0];
-  if (entry === undefined || noticeAuditId(entry) !== card.audit_id) return undefined;
-  const rows = visibleTranscript(entry, await readTranscriptVisibility(session, conversation.id));
-  const first = rows.find((row) => row.role === "notice" && !row.continuation);
-  return first === undefined ? undefined : { ...first, action_card: card };
-}
-
 /** Native fork-aware pages, rendered without loading history back into model input. */
 export async function history(conversation: Conversation, value: string | null,
-  originals: Pick<HistoryStore, "session" | "original" | "revisionView">, cards?: ActionCards): Promise<Extract<RuntimeEventKind, { type: "history" }>[]> {
+  originals: Pick<HistoryStore, "session" | "original" | "revisionView">): Promise<Extract<RuntimeEventKind, { type: "history" }>[]> {
   const id = conversation.id.toString(), reader = originals.session;
   const visibility = await readTranscriptVisibility(reader, conversation.id);
   const revisions = new Map<string, RevisionView>();
@@ -328,7 +283,7 @@ export async function history(conversation: Conversation, value: string | null,
           revisions.set(entry.data.thread_id, view);
         }
       }
-      const rows = await withActionCard(entry, await projectTranscript(entry, originals, reader, visibility, view, tools), cards);
+      const rows = await projectTranscript(entry, originals, reader, visibility, view, tools);
       if (rows.length > 0 && view !== undefined && !view.ready && ImportedItemEntry.is(entry) && !pending.has(entry.data.thread_id)) {
         projected.push({ entry_id: entry.id.toString(), role: "notice", text: REVISION_PENDING, continuation: false, final_chunk: true }); pending.add(entry.data.thread_id);
       }

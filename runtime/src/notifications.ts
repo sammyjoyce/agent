@@ -37,9 +37,8 @@ type State = {
   pending: { key: string; due: number }[];
   active: TaskId<null> | null;
 };
-/** `held`: a push hold said the user was already looking at what the entry is about, so it was never sent and never will be. */
 type Delivery = { installation_id: string; generation: string; conversation_id: string; entry_id: string; apns_id: string;
-  state: "queued" | "attempting" | "retrying" | "accepted" | "rejected" | "uncertain" | "superseded" | "expired" | "held";
+  state: "queued" | "attempting" | "retrying" | "accepted" | "rejected" | "uncertain" | "superseded" | "expired";
   status: number | null; attempts: number; retry_at: number | null; expires_at: number };
 type Checkpoint = { phase: "deliver"; last: { key: string; state: Delivery["state"]; attempts: number } | null };
 type Sent = { state: "accepted" | "rejected" | "retrying" | "uncertain"; status: number | null; invalid_device: boolean };
@@ -50,12 +49,6 @@ export const NotificationState = defineDoc<State>({ kind: "agent.notifications",
 export const NotificationDeliveries = defineDocFamily<{ delivery: Delivery | null }, null>({ kind: "agent.notification-delivery", scope: "session", family: true, version: 1,
   initial: () => ({ delivery: null }), checkpointWhen: () => true });
 export class NotificationError extends Error {}
-/**
- * Whether the user is already looking at what an entry is about, elsewhere,
- * so a push would only interrupt them. Asked at the send gate, in memory and
- * synchronously, with the dispatcher's clock.
- */
-export type PushHold = (entry: EntryRecord, now: number) => boolean;
 function terminal(): NextTaskState<Checkpoint, null> { return { status: "terminal", outcome: { status: "completed", result: null } }; }
 export function notificationDeliveryKey(installation: string, entry: string): string { return createHash("sha256").update(JSON.stringify([installation, entry])).digest("hex"); }
 function eligible(entry: EntryRecord): boolean {
@@ -174,7 +167,6 @@ export class Notifications {
   private serial: Promise<void> = Promise.resolve();
   private closed = false;
   private readonly sidechatIds = new Set<string>();
-  private hold: PushHold | undefined;
   constructor(private readonly session: Harness, registry: Registry, config?: ApnsConfig, origin?: string, gate?: OwnerGate,
     private readonly sidechats?: SidechatStore) {
     this.client = config === undefined ? undefined : new ApnsClient(config, origin, gate);
@@ -223,14 +215,11 @@ export class Notifications {
             const body = entry?.conversationId === targetCid ? preview(entry) : undefined;
             if (delivery.expires_at <= runtime.now()) delivery.state = "expired";
             else if (body !== undefined) {
-              if (entry !== undefined && this.holds(entry, runtime.now())) delivery.state = "held";
-              else if (delivery.retry_at !== null && delivery.retry_at > runtime.now()) return {
+              if (delivery.retry_at !== null && delivery.retry_at > runtime.now()) return {
                 status: "sleeping", until: Math.min(delivery.retry_at, delivery.expires_at), checkpoint: task.state.checkpoint,
               };
-              else {
-                delivery.state = "attempting"; delivery.attempts += 1;
-                attempt = { key, token: device.token, delivery: { ...delivery }, preview: body, title: alertTitle }; return;
-              }
+              delivery.state = "attempting"; delivery.attempts += 1;
+              attempt = { key, token: device.token, delivery: { ...delivery }, preview: body, title: alertTitle }; return;
             }
           }
           if (delivery?.state === "attempting") delivery.state = "uncertain";
@@ -303,20 +292,6 @@ export class Notifications {
     return this.configured;
   }
   close(): void { this.closed = true; this.stop?.(); this.stop = undefined; this.client?.close(); }
-  /**
-   * Holds the push of any entry `hold` says the user is already looking at.
-   * The entry, its place in history and everything else a client shows are
-   * unchanged; only the push is never sent.
-   */
-  useHold(hold: PushHold): void { this.hold = hold; }
-  /** A hold that fails cannot vouch for the user's attention, so the push goes out. */
-  private holds(entry: EntryRecord, now: number): boolean {
-    try { return this.hold?.(entry, now) === true; }
-    catch (error) {
-      console.error(`A push hold failed, so the push is sent: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
-  }
   private schedule(): void {
     this.serial = this.serial.then(() => this.reconcile()).catch(() => { if (!this.closed) console.error("Notification admission could not be saved; retained entries will be reconciled on reconnect."); });
   }

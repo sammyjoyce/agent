@@ -219,9 +219,6 @@ actor FixtureCoordinator {
     case closedOnSourceStatus
     /// The coordinator accepts `source_status`, but closes on `task_graph` (`deny_unknown_fields`).
     case closedOnTaskGraph
-    /// The coordinator accepts `task_graph`, but closes on `action_cards`, as one from before action
-    /// cards does (`deny_unknown_fields`).
-    case closedOnActionCards
     /// The network resets the socket.
     case reset
     /// Nothing arrives, and the socket stays open until the phone closes it, as on a stalled network.
@@ -427,9 +424,6 @@ actor FixtureCoordinator {
         case .closedOnTaskGraph where request.taskGraph != nil:
           socket.cancel()
           return
-        case .closedOnActionCards where request.actionCards != nil:
-          socket.cancel()
-          return
         case .reset:
           socket.forceCancel()
           return
@@ -440,7 +434,7 @@ actor FixtureCoordinator {
             }
           }
           return
-        case .closedOnSourceStatus, .closedOnTaskGraph, .closedOnActionCards, nil: break
+        case .closedOnSourceStatus, .closedOnTaskGraph, nil: break
         }
         observer = socket
         try await emit(

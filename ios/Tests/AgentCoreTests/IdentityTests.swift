@@ -156,7 +156,7 @@ func aNameThatReturnsToItsCoordinatorReconnectsAndReconciles() async throws {
     #expect(await right.count() == 1, "Reconciliation never resends")
     #expect(
       await right.received().contains(
-        .observe(.init(actionCards: true, inputIds: [id], sourceStatus: true, taskGraph: true))))
+        .observe(.init(inputIds: [id], sourceStatus: true, taskGraph: true))))
     #expect(await wrong.received().allSatisfy { $0 == .identify })
   }
 }

@@ -55,25 +55,6 @@ impl StartRecord {
     }
 }
 
-/// Coordinator-local settings the runtime starts with. A worker never
-/// receives any of them.
-#[derive(Default)]
-pub(crate) struct CoordinatorLocal<'a> {
-    pub(crate) apns: Option<&'a crate::notifications::ApnsConfig>,
-    pub(crate) profile: crate::config::Profile,
-    pub(crate) humanlayer: Option<crate::config::HumanLayerHandoff>,
-}
-
-impl<'a> CoordinatorLocal<'a> {
-    pub(crate) fn for_config(config: Option<&'a crate::config::ClientConfig>) -> Self {
-        Self {
-            apns: config.and_then(|config| config.apns.as_ref()),
-            profile: config.map(|config| config.profile).unwrap_or_default(),
-            humanlayer: config.and_then(crate::config::ClientConfig::humanlayer_handoff),
-        }
-    }
-}
-
 pub struct RuntimeCall {
     pub request_id: u32,
     pub events: mpsc::Receiver<RuntimeEventKind>,
@@ -191,19 +172,13 @@ struct Pending {
 
 impl Runtime {
     pub fn start(script: &Path, claim: OwnerClaim) -> Result<Self> {
-        Self::start_with_notifications(
-            script,
-            claim,
-            CoordinatorLocal::default(),
-            StartRecord::BestEffort,
-            None,
-        )
+        Self::start_with_notifications(script, claim, None, StartRecord::BestEffort, None)
     }
 
     pub(crate) fn start_with_notifications(
         script: &Path,
         claim: OwnerClaim,
-        local: CoordinatorLocal<'_>,
+        apns: Option<&crate::notifications::ApnsConfig>,
         start_record: StartRecord,
         rex_sdk_server: Option<&str>,
     ) -> Result<Self> {
@@ -244,17 +219,9 @@ impl Runtime {
         // This is a local child bootstrap, never a public command or shared
         // setting. Workers and ad-hoc runtimes must not inherit this capability.
         command.env_remove("AGENT_APNS_CONFIG");
-        if let Some(config) = local.apns.filter(|_| !restore_held) {
+        if let Some(config) = apns.filter(|_| !restore_held) {
             config.validate()?;
             command.env("AGENT_APNS_CONFIG", serde_json::to_string(config)?);
-        }
-        // A held restore keeps its profile but reaches no HumanLayer, as it
-        // sends no pushes.
-        command.env("AGENT_PROFILE", local.profile.as_str());
-        command.env_remove("AGENT_HUMANLAYER_CONFIG");
-        if let Some(handoff) = local.humanlayer.filter(|_| !restore_held) {
-            handoff.section.validate()?;
-            command.env("AGENT_HUMANLAYER_CONFIG", serde_json::to_string(&handoff)?);
         }
         // Only the coordinator's own Rex server, never one inherited. The
         // SDK reads a terminal's ambient IDs, which mean nothing to the runtime.
@@ -871,9 +838,7 @@ mod tests {
     use tokio::time::timeout;
 
     #[tokio::test]
-    async fn a_restored_store_starts_its_runtime_with_its_profile_but_without_apns_or_humanlayer_until_released()
-     {
-        use crate::config::{HumanLayerConfig, HumanLayerHandoff, Profile};
+    async fn a_restored_store_starts_its_runtime_without_the_apns_capability_until_released() {
         use crate::notifications::{ApnsConfig, ApnsEnvironment};
         let apns = ApnsConfig {
             team_id: "TEAM000001".into(),
@@ -882,26 +847,16 @@ mod tests {
             key_file: "/tmp/invented-apns/AuthKey.p8".into(),
             environment: ApnsEnvironment::Sandbox,
         };
-        let handoff = HumanLayerHandoff {
-            section: HumanLayerConfig {
-                api_origin: "https://humanlayer-api.example.invalid".into(),
-                sync_origin: "https://humanlayer-sync.example.invalid".into(),
-                app_origin: "https://humanlayer.example.invalid".into(),
-                workos_client_id: "client_01EXAMPLE".into(),
-            },
-            session_file: "/tmp/invented-agent/humanlayer-session.json".into(),
-        };
-        for held in [true, false] {
+        for (held, expected) in [(true, "absent"), (false, "present")] {
             let state = tempfile::tempdir().unwrap();
             if held {
                 std::fs::write(state.path().join("restore-hold.json"), "{}").unwrap();
             }
-            let script = state.path().join("local.mjs");
+            let script = state.path().join("apns.mjs");
             std::fs::write(
                 &script,
                 r#"import {writeFileSync} from 'node:fs';import {join} from 'node:path';
-writeFileSync(join(process.argv[2],'local.json'),JSON.stringify({apns:process.env.AGENT_APNS_CONFIG!==undefined,
-  profile:process.env.AGENT_PROFILE??null,humanlayer:process.env.AGENT_HUMANLAYER_CONFIG??null}));
+writeFileSync(join(process.argv[2],'apns'),process.env.AGENT_APNS_CONFIG===undefined?'absent':'present');
 setInterval(()=>{},1000);
 "#,
             )
@@ -909,77 +864,28 @@ setInterval(()=>{},1000);
             let runtime = crate::runtime::Runtime::start_with_notifications(
                 &script,
                 crate::runtime::OwnerClaim::acquire(state.path(), &script, None).unwrap(),
-                crate::runtime::CoordinatorLocal {
-                    apns: Some(&apns),
-                    profile: Profile::Assistant,
-                    humanlayer: Some(handoff.clone()),
-                },
+                Some(&apns),
                 crate::runtime::StartRecord::BestEffort,
                 None,
             )
             .unwrap();
-            let reported = state.path().join("local.json");
+            let reported = state.path().join("apns");
             let seen = timeout(TEST_HANG_LIMIT, async {
                 loop {
                     if let Ok(text) = std::fs::read_to_string(&reported)
-                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                        && !text.is_empty()
                     {
-                        return value;
+                        return text;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
             .unwrap();
-            assert_eq!(seen["apns"], !held, "held: {held}");
-            assert_eq!(seen["profile"], "assistant", "held: {held}");
-            if held {
-                assert!(seen["humanlayer"].is_null());
-            } else {
-                let received: HumanLayerHandoff =
-                    serde_json::from_str(seen["humanlayer"].as_str().unwrap()).unwrap();
-                assert_eq!(received, handoff);
-            }
+            assert_eq!(seen, expected, "held: {held}");
             assert_eq!(runtime.restore_held(), held);
             drop(runtime);
         }
-    }
-
-    #[tokio::test]
-    async fn a_runtime_started_without_coordinator_settings_runs_the_full_profile_without_humanlayer()
-     {
-        let state = tempfile::tempdir().unwrap();
-        let script = state.path().join("local.mjs");
-        std::fs::write(
-            &script,
-            r#"import {writeFileSync} from 'node:fs';import {join} from 'node:path';
-writeFileSync(join(process.argv[2],'local.json'),JSON.stringify({profile:process.env.AGENT_PROFILE??null,
-  humanlayer:process.env.AGENT_HUMANLAYER_CONFIG??null}));
-setInterval(()=>{},1000);
-"#,
-        )
-        .unwrap();
-        let runtime = crate::runtime::Runtime::start(
-            &script,
-            crate::runtime::OwnerClaim::acquire(state.path(), &script, None).unwrap(),
-        )
-        .unwrap();
-        let reported = state.path().join("local.json");
-        let seen = timeout(TEST_HANG_LIMIT, async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(&reported)
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                {
-                    return value;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(seen["profile"], "full");
-        assert!(seen["humanlayer"].is_null());
-        drop(runtime);
     }
 
     #[tokio::test]
@@ -1727,7 +1633,7 @@ createInterface({input:process.stdin}).on('line',line=>{
         let Err(error) = Runtime::start_with_notifications(
             &script,
             OwnerClaim::acquire(state.path(), &script, None).unwrap(),
-            crate::runtime::CoordinatorLocal::default(),
+            None,
             StartRecord::RequiredByDreams,
             None,
         ) else {

@@ -185,29 +185,14 @@ public final class CarConversation {
       guard case .words(let words) = try await take(timings.message, in: &listening),
         VoicePhrase(words) != .end
       else { return }
-      var message: SiriMessage
+      let message: SiriMessage
       do { message = try SiriMessage(parsing: words) } catch {
         enter(.speaking)
         try await say(CarSentence.refusal(error))
         continue
       }
-      var readBack = CarSentence.readBack(message, to: name)
-      switch CarCardAnswer.plan(
-        words: words, cards: await session.waitingActionCards(), host: name)
-      {
-      case .none: break
-      case .refuse(let sentence):
-        enter(.speaking)
-        try await say(sentence)
-        continue
-      case .readBack(let sentence, let text):
-        // The driver hears the command itself, and the message names its card exactly.
-        guard let named = try? SiriMessage(parsing: text) else { break }
-        message = named
-        readBack = sentence
-      }
       let reply: VoiceReply
-      switch try await confirm(readBack) {
+      switch try await confirm(message, to: name) {
       case .yes where protectedDataAvailable():
         enter(.working)
         reply = try await send(message, on: session)
@@ -230,10 +215,10 @@ public final class CarConversation {
 
   private enum Confirmation { case yes, no, unclear, interrupted, locked }
 
-  /// Reads `readBack` aloud, then listens for yes or no. Send is a yes at any point.
-  private func confirm(_ readBack: String) async throws -> Confirmation {
+  /// Reads `message` back, then listens for yes or no. Send is a yes at any point.
+  private func confirm(_ message: SiriMessage, to name: String) async throws -> Confirmation {
     var step = enter(.confirming)
-    switch try await say(readBack, in: &step) {
+    switch try await say(CarSentence.readBack(message, to: name), in: &step) {
     case .pressed: return .yes
     case .interrupted: return .interrupted
     case .said: break

@@ -1,4 +1,4 @@
-use crate::protocol::{ActiveWorkItem, ActiveWorkSource, ActiveWorkStatus, TaskGraphSnapshot};
+use crate::protocol::{ActiveWorkItem, ActiveWorkStatus, TaskGraphSnapshot};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
@@ -383,9 +383,6 @@ fn render_work_item(item: &ActiveWorkItem, now_ms: u64, lines: &mut Vec<Line<'st
             Style::default().fg(Color::Magenta),
         ));
     }
-    if let Some(badge) = source_badge(item.source.as_ref()) {
-        header.push(badge);
-    }
     if let Some(host) = &item.host {
         header.push(Span::styled(format!(" @{host}"), dim));
     }
@@ -413,9 +410,6 @@ fn render_work_item(item: &ActiveWorkItem, now_ms: u64, lines: &mut Vec<Line<'st
             lines.push(Line::styled(format!("  └ {tool}"), dim));
         }
     }
-    if let Some(ActiveWorkSource::HumanLayer { deep_link, .. }) = &item.source {
-        lines.push(Line::styled(format!("  └ {deep_link}"), dim));
-    }
     if let Some(children) = &item.children {
         for child in children {
             let (bullet, bullet_style) = match child.status {
@@ -440,23 +434,6 @@ fn render_work_item(item: &ActiveWorkItem, now_ms: u64, lines: &mut Vec<Line<'st
                 }
                 lines.push(Line::styled(format!("    └ {tool}"), dim));
             }
-        }
-    }
-}
-
-/// Names where a row comes from when it is not Beep Boop's own work.
-fn source_badge(source: Option<&ActiveWorkSource>) -> Option<Span<'static>> {
-    match source? {
-        ActiveWorkSource::Assistant => None,
-        ActiveWorkSource::HumanLayer { project_name, .. } => Some(Span::styled(
-            match project_name {
-                Some(project) => format!(" [HumanLayer: {project}]"),
-                None => " [HumanLayer]".to_owned(),
-            },
-            Style::default().fg(Color::Blue),
-        )),
-        ActiveWorkSource::SystemAlert { .. } => {
-            Some(Span::styled(" [Alert]", Style::default().fg(Color::Red)))
         }
     }
 }
@@ -543,7 +520,6 @@ mod tests {
                         detail: Some("read: src/protocol.rs".into()),
                         tools: vec!["read: src/protocol.rs".into()],
                     }]),
-                    source: None,
                 },
                 ActiveWorkItem {
                     id: "task:owner".into(),
@@ -558,7 +534,6 @@ mod tests {
                     started_at: Some(now_ms - 15_000),
                     tools: None,
                     children: None,
-                    source: None,
                 },
                 ActiveWorkItem {
                     id: "task:ext".into(),
@@ -573,7 +548,6 @@ mod tests {
                     started_at: Some(now_ms - 7_200_000),
                     tools: None,
                     children: None,
-                    source: None,
                 },
             ],
         });
@@ -657,7 +631,6 @@ mod tests {
                     started_at: None,
                     tools: None,
                     children: None,
-                    source: None,
                 },
                 ActiveWorkItem {
                     id: "task:run".into(),
@@ -672,7 +645,6 @@ mod tests {
                     started_at: None,
                     tools: None,
                     children: None,
-                    source: None,
                 },
                 ActiveWorkItem {
                     id: "sidechat:42".into(),
@@ -687,7 +659,6 @@ mod tests {
                     started_at: None,
                     tools: None,
                     children: None,
-                    source: None,
                 },
             ],
         });
@@ -738,7 +709,6 @@ mod tests {
                     detail: Some("exec: cargo test".into()),
                     tools: vec!["exec: cargo test".into()],
                 }]),
-                source: None,
             }],
         });
         assert_eq!(panel.counts().running, 1);
@@ -764,7 +734,6 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
-                source: None,
             }],
         });
         assert!(panel.counts().is_empty());
@@ -790,7 +759,6 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
-                source: None,
             }],
         }
     }
@@ -817,85 +785,6 @@ mod tests {
             rendered.push('\n');
         }
         rendered
-    }
-
-    #[test]
-    fn humanlayer_rows_name_their_source_project_and_host_and_link_to_the_task() {
-        let row = |id: &str, title: &str, status, host: Option<&str>, source| ActiveWorkItem {
-            id: id.into(),
-            task_id: None,
-            conversation_id: id.into(),
-            title: title.into(),
-            status,
-            host: host.map(Into::into),
-            is_job: false,
-            sidechat_slug: None,
-            detail: None,
-            started_at: None,
-            tools: None,
-            children: None,
-            source: Some(source),
-        };
-        let mut panel = WorkPanel::default();
-        panel.set_current_conversation("1".into());
-        panel.set_graph(TaskGraphSnapshot {
-            nodes: vec![],
-            conversations: vec![],
-            omitted: 0,
-            work: vec![
-                row(
-                    "humanlayer:task-a",
-                    "Fix the README",
-                    ActiveWorkStatus::Running,
-                    Some("desktop"),
-                    ActiveWorkSource::HumanLayer {
-                        task_id: "task-a".into(),
-                        project_name: Some("web-app".into()),
-                        deep_link: "https://humanlayer.example.invalid/tasks/task-a".into(),
-                        workflow: "freeform".into(),
-                        pending_approval_id: None,
-                        queued_reason: None,
-                    },
-                ),
-                row(
-                    "humanlayer:sign-in",
-                    "HumanLayer sign-in expired",
-                    ActiveWorkStatus::WaitingOwner,
-                    None,
-                    ActiveWorkSource::SystemAlert {
-                        kind: "humanlayer_auth_expired".into(),
-                    },
-                ),
-            ],
-        });
-        assert_eq!(panel.counts().running, 1);
-        assert_eq!(panel.counts().waiting_owner, 1);
-        panel.open();
-        let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
-        terminal
-            .draw(|frame| panel.draw_at(frame, frame.area(), 0))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let rendered: String = (0..10)
-            .map(|y| {
-                (0..100)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect();
-        assert!(
-            rendered.contains("Fix the README [HumanLayer: web-app] @desktop"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("└ https://humanlayer.example.invalid/tasks/task-a"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("HumanLayer sign-in expired · Needs you [Alert]"),
-            "{rendered}"
-        );
     }
 
     #[test]

@@ -13,7 +13,6 @@ const WRITE_CALLS = ["writeFile", "appendFile", "rename", "copyFile", "cp", "mkd
 /** Files that write on purpose without the log, and why. A file named here that writes nothing is a stale entry and fails. */
 const LOCAL_ON_PURPOSE: Record<string, string> = {
   "auth.ts": "Credentials stay on the host that holds them and never replicate.",
-  "humanlayer/session.ts": "The HumanLayer sign-in stays on the host that signed in, beside its private config, and never replicates.",
   "search.ts": "The search index is a projection that each host rebuilds from the session.",
   "telemetry.ts": "Diagnostics belong to the host that recorded them.",
   "startup-diagnostics.ts": "Diagnostics belong to the host that recorded them.",

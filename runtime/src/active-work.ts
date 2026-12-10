@@ -200,22 +200,11 @@ function taskRow(
   };
 }
 
-/**
- * Work that runs outside Beep Boop and shows beside its own, such as
- * HumanLayer Coding tasks. Its rows carry their `source`.
- */
-export interface ExternalWork {
-  activeWork(): ActiveWorkItem[];
-  /** Calls `changed` whenever `activeWork()` would return something different; returns the unsubscribe. */
-  watch(changed: () => void): () => void;
-}
-
 export function buildActiveWork(
   nodes: readonly TaskGraphNode[],
   records: readonly TaskRecord[],
   actors: ReadonlyMap<string, TaskGraphActor>,
   sidechats?: ReadonlyMap<string, TaskGraphSidechat>,
-  external: readonly ActiveWorkItem[] = [],
 ): ActiveWorkItem[] {
   const visibleNodes = nodes.filter((node) => !node.background);
   const nodesByConv = new Map<string, TaskGraphNode[]>();
@@ -253,7 +242,6 @@ export function buildActiveWork(
       sidechatSlug === undefined ? `conv:${conversationId}` : `sidechat:${conversationId}`,
       conversationId, title, convNodes, sidechatSlug));
   }
-  items.push(...external);
 
   const rank = (status: ActiveWorkStatus): number => status === "running" ? 0 : status === "waiting_owner" ? 1 : 2;
   items.sort((left, right) => {
