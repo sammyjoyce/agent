@@ -175,8 +175,9 @@ async fn terminal_feedback_reports_the_pane_from_the_rex_server_that_owns_the_te
     }
 }
 
-/// Rex 0.1.0-snapshot.2506 gives a worker's direct-command pane `REX_SESSION`;
-/// 0.1.0-snapshot.2629 gives it only `REX_BLOCK`.
+/// Rex 0.1.0-snapshot.2506 gives a worker's direct-command pane `REX_SESSION`.
+/// Rex 0.1.0-snapshot.2629, 1.0.0-snapshot.2913 and 1.0.2-snapshot.3101 give it
+/// only `REX_BLOCK`.
 #[tokio::test]
 async fn worker_feedback_reports_its_pane_on_the_private_rex_server_that_started_it() {
     for rex_session in [Some(fake_rex::ORIGIN_SESSION), None] {

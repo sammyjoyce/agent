@@ -176,8 +176,8 @@ pub struct BlockView {
     pub label: Option<String>,
 }
 /// The Rex pane this process runs in, as Rex names it to a pane's program.
-/// Rex 0.1.0-snapshot.2629 sets `REX_BLOCK` but no `REX_SESSION` for a
-/// direct-command pane.
+/// Rex sets `REX_BLOCK` but no `REX_SESSION` for a pane's program, as seen in
+/// 0.1.0-snapshot.2629, 1.0.0-snapshot.2913 and 1.0.2-snapshot.3101.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RexPane {
     block: BlockId,
@@ -2907,7 +2907,7 @@ printf '%s\n' "$value"
         Ok(())
     }
 
-    fn private_test_server() -> anyhow::Result<(RexClient, String)> {
+    pub(super) fn private_test_server() -> anyhow::Result<(RexClient, String)> {
         let server = std::env::var("AGENT_TEST_REX_SERVER")
             .ok()
             .filter(|server| server.starts_with("unix://"))

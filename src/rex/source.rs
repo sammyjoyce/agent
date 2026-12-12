@@ -429,6 +429,7 @@ mod tests {
         rex::{
             personal_messages,
             source::{MODULE, Start, read_with},
+            tests::private_test_server,
         },
         sources::messages_read::{Capture, Request},
     };
@@ -520,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the native Rex CLI; runs local Lua only, without installing actions or connecting to a server"]
+    #[ignore = "requires the native Rex CLI and a private Rex server; runs Lua in the CLI only, without installing actions"]
     fn native_admission_serializes_readers_and_retains_finished_output_until_release() {
         #[derive(serde::Serialize)]
         struct Inputs<'a> {
@@ -585,9 +586,12 @@ rex.invoke('agent_messages_cancel', {id=rex.args.second.id})
 return {first=a.state,busy=b.state,retained=retained.state,second=c.state,first_bytes=result.total_bytes,second_code=last.code}
 "#
         );
+        let (_, server) = private_test_server().unwrap();
         let output = std::process::Command::new("rex")
             .args([
                 "--autostart=false",
+                "--server",
+                &server,
                 "do",
                 "-e",
                 &script,
@@ -612,7 +616,7 @@ return {first=a.state,busy=b.state,retained=retained.state,second=c.state,first_
     }
 
     #[test]
-    #[ignore = "requires the native Rex CLI; runs local Lua only, without installing actions or connecting to a server"]
+    #[ignore = "requires the native Rex CLI and a private Rex server; runs Lua in the CLI only, without installing actions"]
     fn native_running_cancellation_releases_the_slot_after_cleanup() {
         #[derive(serde::Serialize)]
         struct Inputs<'a> {
@@ -715,9 +719,12 @@ end
 return {busy_during_cleanup=busy.state,successor=next.state,old_stopped=exists(rex.args.marker .. '.stopped'),successor_code=code}
 "#
         );
+        let (_, server) = private_test_server().unwrap();
         let output = std::process::Command::new("rex")
             .args([
                 "--autostart=false",
+                "--server",
+                &server,
                 "do",
                 "-e",
                 &script,

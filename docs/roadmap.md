@@ -319,6 +319,14 @@ capability discovery. Keep `rex_instance_id` restart fencing in `src/rex.rs`:
 `block.close` still has no conditional precondition and native agent-session
 restore is not shipped yet.
 
+Checked again on Dec 10, 2026 against private servers of Rex
+`1.0.0-snapshot.2913` (revision 31) and `1.0.2-snapshot.3101` (revision 39).
+Every control method and CLI command that `src/rex.rs`, `runtime/src/rex.ts`
+and the Rex lab use keeps its request and reply fields at both revisions.
+`block.close` still has no conditional precondition. The Lua function
+`rex.exec.run` is gone at both revisions, so `src/rex/actions.lua` calls
+`rex.exec`.
+
 ### Terminal, host and CLI integration
 
 - [x] **Program Status Protocol (`OSC 7501`) in the TUI.** Emit `OSC 7501`
@@ -368,6 +376,13 @@ restore is not shipped yet.
   quick prompt to main chat. Keep it separate from core execution and durable
   approvals since `client.perform` requires Remote Control and `rex.ui` needs an
   attached Rex app.
+- [ ] **Idempotent creation (`idempotency_key`).** `session.create`,
+  `session.new_window` and `session.new_split` accept a caller-chosen
+  `idempotency_key` at revisions 31 and 39. A call that repeats the key a short
+  time later creates nothing and returns the first reply. `src/rex.rs` does not
+  send it. It reports `CreationUncertain` and the caller reconciles the first
+  allocation before it retries. The vendored Rex SDK (revision 18) has no field
+  for the key.
 - [ ] **Maturing secondary Rex surfaces.** Evaluate clickable localhost URLs /
   `rex forward open` for remote dev servers; floating/minimized panes
   (`session.new_layer`, `session.set_layer_state`) as an optional host for
