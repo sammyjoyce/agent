@@ -63,9 +63,7 @@ try {
   }
   const kinds = await app.database.all<{ kind: string }>("SELECT DISTINCT kind FROM documents ORDER BY kind");
   const goals: unknown[] = [];
-  for (const { key } of await app.database.all<{ key: string }>("SELECT key_value AS key FROM documents WHERE kind = ? ORDER BY key_value", JSON.stringify(GoalSlots.definition.kind))) {
-    const task_id: unknown = JSON.parse(key);
-    if (typeof task_id !== "string") throw new Error("A goal slot has no task key");
+  for (const { key: task_id } of await app.database.all<{ key: string }>("SELECT key_value AS key FROM documents WHERE kind = ? ORDER BY key_value", GoalSlots.definition.kind)) {
     goals.push({ task_id, goal: (await app.session.snapshot(GoalSlots, task_id, BACKGROUND_CONTEXT))?.goal ?? null });
   }
   process.stdout.write(JSON.stringify({
@@ -75,6 +73,6 @@ try {
     resources: await new ResourceStore(app.session, app.tasks).list(),
     root: ROOT_CONVERSATION_ID.toString(),
     conversations, tool_results, codemode_stores, goals,
-    documents: kinds.map(({ kind }): unknown => JSON.parse(kind)),
+    documents: kinds.map(({ kind }) => kind),
   }));
 } finally { await app.session.close(BACKGROUND_CONTEXT); }

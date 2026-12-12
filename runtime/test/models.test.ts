@@ -12,7 +12,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AgentDoc, createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { AuthError, ChatGptAuth } from "../src/auth.js";
-import { ConversationModels, DEFAULT_MODEL, ModelError } from "../src/models.js";
+import { ConversationModels, DEFAULT_MODEL, ModelError, savedModel } from "../src/models.js";
 import { TaskStore } from "../src/tasks.js";
 import { createAppTools, Executions } from "../src/tools.js";
 import { validEvent } from "../src/protocol.js";
@@ -54,14 +54,24 @@ test("the catalog offers every wire provider Pi serves and never one installed c
   native.setProvider(fauxProvider({ provider: "example-unreleased", models: [{ id: "fixture" }] }).provider);
   const offered = new Set(native.getModels().map((model) => model.provider));
   assert.ok([...offered].some((id) => !wire.has(id)), "Pi must offer a provider outside the wire enum for this test to filter");
-  const catalog = new ConversationModels(native).catalog();
+  const inference = new ConversationModels(native);
+  const catalog = inference.catalog();
+  const astra = catalog.find((option) => option.provider === "openai" && option.model_id === "gpt-6.3-astra");
+  assert.ok(astra?.reasoning.includes("xhigh"));
+  inference.validate(DEFAULT_MODEL);
   assert.deepEqual(new Set(catalog.map((option) => option.provider)), new Set([...offered].filter((id) => wire.has(id))));
   assert.ok(validEvent({ version: 1, id: 1, event: { type: "conversation_settings", settings: {
     conversation_id: "example", task_id: null, agent_id: null, model: DEFAULT_MODEL, catalog } } }));
 });
 
+test("legacy string selections keep their original OpenAI effort", () => {
+  assert.deepEqual(savedModel("gpt-6.1-sol"), { provider: "openai", model_id: "gpt-6.1-sol", reasoning: "xhigh", fast: false });
+  assert.equal(savedModel("gpt-4.1")?.reasoning, null);
+});
+
 test("explicit unsupported settings fail before inference", () => {
   const inference = new ConversationModels(builtinModels());
+  assert.throws(() => inference.validate({ ...DEFAULT_MODEL, reasoning: "off" }), ModelError);
   assert.throws(() => inference.validate({ ...DEFAULT_MODEL, reasoning: "minimal" }), ModelError);
   assert.throws(() => inference.validate({ ...DEFAULT_MODEL, model_id: "missing-model" }), ModelError);
   assert.throws(() => inference.validate({ provider: "anthropic", model_id: "claude-opus-4-6", reasoning: null, fast: true }), ModelError);
@@ -212,13 +222,13 @@ function complete(response: ServerResponse): void {
   const item = { type: "message", id: "message_fixture", role: "assistant", status: "completed",
     content: [{ type: "output_text", text: "Verified.", annotations: [] }] };
   const events = [
-    { type: "response.created", response: { id: "response_fixture", object: "response", created_at: 1, status: "in_progress", model: "gpt-6.1-sol", output: [] } },
+    { type: "response.created", response: { id: "response_fixture", object: "response", created_at: 1, status: "in_progress", model: DEFAULT_MODEL.model_id, output: [] } },
     { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
     { type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
     { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Verified." },
     { type: "response.output_text.done", item_id: item.id, output_index: 0, content_index: 0, text: "Verified." },
     { type: "response.output_item.done", output_index: 0, item },
-    { type: "response.completed", response: { id: "response_fixture", object: "response", created_at: 1, status: "completed", model: "gpt-6.1-sol", output: [item],
+    { type: "response.completed", response: { id: "response_fixture", object: "response", created_at: 1, status: "completed", model: DEFAULT_MODEL.model_id, output: [item],
       usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } },
   ];
   response.writeHead(200, { "content-type": "text/event-stream" });
@@ -337,7 +347,7 @@ test("a model switch during authentication does not rewrite or fail an already c
     await app.inference.configure(conversation, { ...DEFAULT_MODEL, model_id: next.id, fast: true }, {});
     release(); assert.equal((await input.wait(BACKGROUND_CONTEXT)).status, "done");
     if (failure !== undefined) throw failure;
-    assert.equal(requests.length, 1); assert.equal(requests[0]?.model, original.id); assert.equal(requests[0]?.tier, null);
+    assert.deepEqual(requests, [{ model: "gpt-6.3-astra", tier: null, effort: "xhigh" }]);
     assert.deepEqual((await app.session.snapshot(AgentDoc, conversation.id, BACKGROUND_CONTEXT))?.model, { provider: "openai", modelId: next.id });
   } finally {
     release(); await app.session.close(BACKGROUND_CONTEXT); server.closeAllConnections();

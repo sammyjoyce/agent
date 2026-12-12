@@ -1,0 +1,108 @@
+{
+ "beep_boop_failover": [
+  "{\"singleton\":1,\"position\":31}"
+ ],
+ "conversations": [
+  "{\"id\":1,\"owner_conversation_id\":null,\"owner_task_id\":null,\"record\":\"{\\\"id\\\":1}\"}",
+  "{\"id\":18,\"owner_conversation_id\":null,\"owner_task_id\":null,\"record\":\"{\\\"id\\\":18,\\\"parent\\\":{\\\"conversationId\\\":1,\\\"at\\\":17}}\"}"
+ ],
+ "document_revisions": [
+  "{\"document_id\":3,\"seq\":1,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"items\\\":[]}\"}",
+  "{\"document_id\":5,\"seq\":1,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"sessionId\\\":\\\"01a25e22-26d0-72db-be14-41f045e961f4\\\"}\"}",
+  "{\"document_id\":6,\"seq\":1,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"model\\\":{\\\"provider\\\":\\\"openai\\\",\\\"modelId\\\":\\\"fixture\\\"}}\"}",
+  "{\"document_id\":16,\"seq\":14,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"count\\\":1}\"}",
+  "{\"document_id\":16,\"seq\":15,\"kind\":\"delta\",\"version\":1,\"content\":\"[[\\\"s\\\",[\\\"count\\\"],2]]\"}",
+  "{\"document_id\":19,\"seq\":16,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"model\\\":{\\\"provider\\\":\\\"openai\\\",\\\"modelId\\\":\\\"fixture\\\"}}\"}",
+  "{\"document_id\":20,\"seq\":16,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"count\\\":1}\"}",
+  "{\"document_id\":21,\"seq\":16,\"kind\":\"base\",\"version\":3,\"content\":\"{}\"}",
+  "{\"document_id\":22,\"seq\":16,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"items\\\":[]}\"}",
+  "{\"document_id\":23,\"seq\":16,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"models\\\":{},\\\"tools\\\":{}}\"}",
+  "{\"document_id\":24,\"seq\":16,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"sessionId\\\":\\\"01a25e22-2d4d-72db-be14-41f2e29cc70d\\\"}\"}",
+  "{\"document_id\":27,\"seq\":20,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"name\\\":\\\"south\\\",\\\"rows\\\":2}\"}",
+  "{\"document_id\":2,\"seq\":25,\"kind\":\"base\",\"version\":3,\"content\":\"{\\\"run\\\":{\\\"taskId\\\":32,\\\"inputs\\\":[31],\\\"turns\\\":1,\\\"first\\\":30},\\\"tools\\\":[{\\\"callId\\\":\\\"tool:1796875628503:tws4y78u8p\\\",\\\"name\\\":\\\"hold\\\",\\\"taskId\\\":34,\\\"status\\\":\\\"pending\\\"}]}\"}",
+  "{\"document_id\":4,\"seq\":25,\"kind\":\"base\",\"version\":1,\"content\":\"{\\\"models\\\":{\\\"openai/fixture\\\":{\\\"input\\\":0,\\\"output\\\":238,\\\"cacheRead\\\":234,\\\"cacheWrite\\\":370,\\\"totalTokens\\\":842,\\\"cost\\\":{\\\"input\\\":0,\\\"output\\\":0,\\\"cacheRead\\\":0,\\\"cacheWrite\\\":0,\\\"total\\\":0}}},\\\"tools\\\":{}}\"}",
+  "{\"document_id\":2,\"seq\":29,\"kind\":\"delta\",\"version\":3,\"content\":\"[[\\\"s\\\",[\\\"tools\\\",0,\\\"status\\\"],\\\"running\\\"]]\"}"
+ ],
+ "documents": [
+  "{\"id\":2,\"kind\":\"\\\"pi.live\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":1,\"created_at\":1,\"retired_at\":null,\"record\":\"{\\\"id\\\":2,\\\"kind\\\":\\\"pi.live\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":1},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":1}\"}",
+  "{\"id\":3,\"kind\":\"\\\"pi.inbox\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":1,\"created_at\":1,\"retired_at\":null,\"record\":\"{\\\"id\\\":3,\\\"kind\\\":\\\"pi.inbox\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":1},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":1}\"}",
+  "{\"id\":4,\"kind\":\"\\\"pi.usage\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":1,\"created_at\":1,\"retired_at\":null,\"record\":\"{\\\"id\\\":4,\\\"kind\\\":\\\"pi.usage\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":1},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":1}\"}",
+  "{\"id\":5,\"kind\":\"\\\"pi.provider\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":1,\"created_at\":1,\"retired_at\":null,\"record\":\"{\\\"id\\\":5,\\\"kind\\\":\\\"pi.provider\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":1},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":1}\"}",
+  "{\"id\":6,\"kind\":\"\\\"pi.agent\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":1,\"created_at\":1,\"retired_at\":null,\"record\":\"{\\\"id\\\":6,\\\"kind\\\":\\\"pi.agent\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":1},\\\"history\\\":\\\"rewindable\\\",\\\"fork\\\":\\\"asOf\\\",\\\"createdAt\\\":1}\"}",
+  "{\"id\":16,\"kind\":\"\\\"fixture.ledger\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":1,\"created_at\":14,\"retired_at\":null,\"record\":\"{\\\"id\\\":16,\\\"kind\\\":\\\"fixture.ledger\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":1},\\\"history\\\":\\\"rewindable\\\",\\\"fork\\\":\\\"asOf\\\",\\\"createdAt\\\":14}\"}",
+  "{\"id\":19,\"kind\":\"\\\"pi.agent\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":18,\"created_at\":16,\"retired_at\":null,\"record\":\"{\\\"id\\\":19,\\\"kind\\\":\\\"pi.agent\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":18},\\\"history\\\":\\\"rewindable\\\",\\\"fork\\\":\\\"asOf\\\",\\\"createdAt\\\":16}\"}",
+  "{\"id\":20,\"kind\":\"\\\"fixture.ledger\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":18,\"created_at\":16,\"retired_at\":17,\"record\":\"{\\\"id\\\":20,\\\"kind\\\":\\\"fixture.ledger\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":18},\\\"history\\\":\\\"rewindable\\\",\\\"fork\\\":\\\"asOf\\\",\\\"createdAt\\\":16,\\\"retiredAt\\\":17}\"}",
+  "{\"id\":21,\"kind\":\"\\\"pi.live\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":18,\"created_at\":16,\"retired_at\":null,\"record\":\"{\\\"id\\\":21,\\\"kind\\\":\\\"pi.live\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":18},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":16}\"}",
+  "{\"id\":22,\"kind\":\"\\\"pi.inbox\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":18,\"created_at\":16,\"retired_at\":null,\"record\":\"{\\\"id\\\":22,\\\"kind\\\":\\\"pi.inbox\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":18},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":16}\"}",
+  "{\"id\":23,\"kind\":\"\\\"pi.usage\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":18,\"created_at\":16,\"retired_at\":null,\"record\":\"{\\\"id\\\":23,\\\"kind\\\":\\\"pi.usage\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":18},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":16}\"}",
+  "{\"id\":24,\"kind\":\"\\\"pi.provider\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"conversation\",\"owner_id\":18,\"created_at\":16,\"retired_at\":null,\"record\":\"{\\\"id\\\":24,\\\"kind\\\":\\\"pi.provider\\\",\\\"scope\\\":{\\\"kind\\\":\\\"conversation\\\",\\\"conversationId\\\":18},\\\"history\\\":\\\"latest\\\",\\\"fork\\\":\\\"initial\\\",\\\"createdAt\\\":16}\"}",
+  "{\"id\":25,\"kind\":\"\\\"fixture.tally\\\"\",\"family\":0,\"key_value\":\"\\\"\\\"\",\"scope_kind\":\"session\",\"owner_id\":0,\"created_at\":18,\"retired_at\":20,\"record\":\"{\\\"id\\\":25,\\\"kind\\\":\\\"fixture.tally\\\",\\\"scope\\\":{\\\"kind\\\":\\\"session\\\"},\\\"createdAt\\\":18,\\\"retiredAt\\\":20}\"}",
+  "{\"id\":26,\"kind\":\"\\\"fixture.plot\\\"\",\"family\":1,\"key_value\":\"\\\"north\\\"\",\"scope_kind\":\"session\",\"owner_id\":0,\"created_at\":18,\"retired_at\":20,\"record\":\"{\\\"id\\\":26,\\\"kind\\\":\\\"fixture.plot\\\",\\\"key\\\":\\\"north\\\",\\\"scope\\\":{\\\"kind\\\":\\\"session\\\"},\\\"createdAt\\\":18,\\\"retiredAt\\\":20}\"}",
+  "{\"id\":27,\"kind\":\"\\\"fixture.plot\\\"\",\"family\":1,\"key_value\":\"\\\"south\\\"\",\"scope_kind\":\"session\",\"owner_id\":0,\"created_at\":19,\"retired_at\":null,\"record\":\"{\\\"id\\\":27,\\\"kind\\\":\\\"fixture.plot\\\",\\\"key\\\":\\\"south\\\",\\\"scope\\\":{\\\"kind\\\":\\\"session\\\"},\\\"createdAt\\\":19}\"}"
+ ],
+ "durable_metadata": [
+  "{\"singleton\":1,\"next_id\":\"35\",\"next_seq\":30}"
+ ],
+ "durable_schema": [
+  "{\"singleton\":1,\"version\":2}"
+ ],
+ "entries": [
+  "{\"id\":7,\"conversation_id\":1,\"head\":null,\"commit_seq\":2,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Plan the garden.\\\",\\\"timestamp\\\":1796875626266}],\\\"kind\\\":\\\"pi.user\\\",\\\"id\\\":7,\\\"conversationId\\\":1}\"}",
+  "{\"id\":10,\"conversation_id\":1,\"head\":null,\"commit_seq\":4,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"system\\\",\\\"content\\\":\\\"\\\",\\\"toolsAdded\\\":[{\\\"name\\\":\\\"note\\\",\\\"description\\\":\\\"Write an invented note, one line at a time\\\",\\\"parameters\\\":{\\\"type\\\":\\\"object\\\",\\\"required\\\":[\\\"text\\\",\\\"lines\\\"],\\\"properties\\\":{\\\"text\\\":{\\\"type\\\":\\\"string\\\"},\\\"lines\\\":{\\\"type\\\":\\\"number\\\"}}}},{\\\"name\\\":\\\"hold\\\",\\\"description\\\":\\\"Wait until the coordinator stops\\\",\\\"parameters\\\":{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{}}}],\\\"timestamp\\\":1796875626320}],\\\"kind\\\":\\\"pi.system\\\",\\\"id\\\":10,\\\"conversationId\\\":1,\\\"byTaskId\\\":9}\"}",
+  "{\"id\":11,\"conversation_id\":1,\"head\":null,\"commit_seq\":5,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"I will write that down first.\\\"},{\\\"type\\\":\\\"toolCall\\\",\\\"id\\\":\\\"tool:1796875626265:w28kr8j5698\\\",\\\"name\\\":\\\"note\\\",\\\"arguments\\\":{\\\"text\\\":\\\"invented note\\\",\\\"lines\\\":6}}],\\\"api\\\":\\\"faux:1796875626174:vqd2s58c8d9\\\",\\\"provider\\\":\\\"openai\\\",\\\"model\\\":\\\"fixture\\\",\\\"usage\\\":{\\\"input\\\":0,\\\"output\\\":18,\\\"cacheRead\\\":0,\\\"cacheWrite\\\":89,\\\"totalTokens\\\":107,\\\"cost\\\":{\\\"input\\\":0,\\\"output\\\":0,\\\"cacheRead\\\":0,\\\"cacheWrite\\\":0,\\\"total\\\":0}},\\\"stopReason\\\":\\\"toolUse\\\",\\\"timestamp\\\":1796875626265,\\\"thinkingLevel\\\":\\\"off\\\"}],\\\"kind\\\":\\\"pi.assistant\\\",\\\"id\\\":11,\\\"conversationId\\\":1,\\\"byTaskId\\\":9}\"}",
+  "{\"id\":13,\"conversation_id\":1,\"head\":null,\"commit_seq\":8,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"toolResult\\\",\\\"toolCallId\\\":\\\"tool:1796875626265:w28kr8j5698\\\",\\\"toolName\\\":\\\"note\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"invented note line 0\\\\ninvented note line 1\\\\ninvented note line 2\\\\ninvented note line 3\\\\ninvented note line 4\\\\ninvented note line 5\\\\n\\\"}],\\\"isError\\\":false,\\\"durationMs\\\":182,\\\"timestamp\\\":1796875626613}],\\\"data\\\":{\\\"diagnostics\\\":[]},\\\"kind\\\":\\\"pi.tool-result\\\",\\\"id\\\":13,\\\"conversationId\\\":1,\\\"byTaskId\\\":12}\"}",
+  "{\"id\":15,\"conversation_id\":1,\"head\":null,\"commit_seq\":13,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"Sentence 0 of an invented answer about a garden plan. Sentence 1 of an invented answer about a garden plan. Sentence 2 of an invented answer about a garden plan. Sentence 3 of an invented answer about a garden plan. Sentence 4 of an invented answer about a garden plan. Sentence 5 of an invented answer about a garden plan. Sentence 6 of an invented answer about a garden plan. Sentence 7 of an invented answer about a garden plan. Sentence 8 of an invented answer about a garden plan. Sentence 9 of an invented answer about a garden plan. Sentence 10 of an invented answer about a garden plan. Sentence 11 of an invented answer about a garden plan. Sentence 12 of an invented answer about a garden plan. Sentence 13 of an invented answer about a garden plan. Sentence 14 of an invented answer about a garden plan. Sentence 15 of an invented answer about a garden plan.\\\"}],\\\"api\\\":\\\"faux:1796875626174:vqd2s58c8d9\\\",\\\"provider\\\":\\\"openai\\\",\\\"model\\\":\\\"fixture\\\",\\\"usage\\\":{\\\"input\\\":0,\\\"output\\\":218,\\\"cacheRead\\\":89,\\\"cacheWrite\\\":56,\\\"totalTokens\\\":363,\\\"cost\\\":{\\\"input\\\":0,\\\"output\\\":0,\\\"cacheRead\\\":0,\\\"cacheWrite\\\":0,\\\"total\\\":0}},\\\"stopReason\\\":\\\"stop\\\",\\\"timestamp\\\":1796875626265,\\\"thinkingLevel\\\":\\\"off\\\"}],\\\"kind\\\":\\\"pi.assistant\\\",\\\"id\\\":15,\\\"conversationId\\\":1,\\\"byTaskId\\\":14}\"}",
+  "{\"id\":17,\"conversation_id\":1,\"head\":null,\"commit_seq\":14,\"record\":\"{\\\"kind\\\":\\\"app.note\\\",\\\"data\\\":\\\"the ledger says one\\\",\\\"id\\\":17,\\\"conversationId\\\":1}\"}",
+  "{\"id\":28,\"conversation_id\":1,\"head\":null,\"commit_seq\":21,\"record\":\"{\\\"kind\\\":\\\"app.note\\\",\\\"data\\\":\\\"the sketch is attached\\\",\\\"id\\\":28,\\\"conversationId\\\":1}\"}",
+  "{\"id\":30,\"conversation_id\":1,\"head\":null,\"commit_seq\":22,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Hold the gate.\\\",\\\"timestamp\\\":1796875628504}],\\\"kind\\\":\\\"pi.user\\\",\\\"id\\\":30,\\\"conversationId\\\":1}\"}",
+  "{\"id\":33,\"conversation_id\":1,\"head\":null,\"commit_seq\":25,\"record\":\"{\\\"model\\\":[{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"toolCall\\\",\\\"id\\\":\\\"tool:1796875628503:tws4y78u8p\\\",\\\"name\\\":\\\"hold\\\",\\\"arguments\\\":{}}],\\\"api\\\":\\\"faux:1796875626174:vqd2s58c8d9\\\",\\\"provider\\\":\\\"openai\\\",\\\"model\\\":\\\"fixture\\\",\\\"usage\\\":{\\\"input\\\":0,\\\"output\\\":2,\\\"cacheRead\\\":145,\\\"cacheWrite\\\":225,\\\"totalTokens\\\":372,\\\"cost\\\":{\\\"input\\\":0,\\\"output\\\":0,\\\"cacheRead\\\":0,\\\"cacheWrite\\\":0,\\\"total\\\":0}},\\\"stopReason\\\":\\\"toolUse\\\",\\\"timestamp\\\":1796875628503,\\\"thinkingLevel\\\":\\\"off\\\"}],\\\"kind\\\":\\\"pi.assistant\\\",\\\"id\\\":33,\\\"conversationId\\\":1,\\\"byTaskId\\\":32}\"}"
+ ],
+ "record_ids": [
+  "{\"id\":1,\"record_type\":\"conversation\"}",
+  "{\"id\":2,\"record_type\":\"document\"}",
+  "{\"id\":3,\"record_type\":\"document\"}",
+  "{\"id\":4,\"record_type\":\"document\"}",
+  "{\"id\":5,\"record_type\":\"document\"}",
+  "{\"id\":6,\"record_type\":\"document\"}",
+  "{\"id\":7,\"record_type\":\"entry\"}",
+  "{\"id\":8,\"record_type\":\"submission\"}",
+  "{\"id\":9,\"record_type\":\"task\"}",
+  "{\"id\":10,\"record_type\":\"entry\"}",
+  "{\"id\":11,\"record_type\":\"entry\"}",
+  "{\"id\":12,\"record_type\":\"task\"}",
+  "{\"id\":13,\"record_type\":\"entry\"}",
+  "{\"id\":14,\"record_type\":\"task\"}",
+  "{\"id\":15,\"record_type\":\"entry\"}",
+  "{\"id\":16,\"record_type\":\"document\"}",
+  "{\"id\":17,\"record_type\":\"entry\"}",
+  "{\"id\":18,\"record_type\":\"conversation\"}",
+  "{\"id\":19,\"record_type\":\"document\"}",
+  "{\"id\":20,\"record_type\":\"document\"}",
+  "{\"id\":21,\"record_type\":\"document\"}",
+  "{\"id\":22,\"record_type\":\"document\"}",
+  "{\"id\":23,\"record_type\":\"document\"}",
+  "{\"id\":24,\"record_type\":\"document\"}",
+  "{\"id\":25,\"record_type\":\"document\"}",
+  "{\"id\":26,\"record_type\":\"document\"}",
+  "{\"id\":27,\"record_type\":\"document\"}",
+  "{\"id\":28,\"record_type\":\"entry\"}",
+  "{\"id\":29,\"record_type\":\"submission\"}",
+  "{\"id\":30,\"record_type\":\"entry\"}",
+  "{\"id\":31,\"record_type\":\"submission\"}",
+  "{\"id\":32,\"record_type\":\"task\"}",
+  "{\"id\":33,\"record_type\":\"entry\"}",
+  "{\"id\":34,\"record_type\":\"task\"}"
+ ],
+ "submissions": [
+  "{\"id\":8,\"conversation_id\":1,\"request_id\":\"\\\"request-garden\\\"\",\"status\":\"done\",\"record\":\"{\\\"conversationId\\\":1,\\\"requestId\\\":\\\"request-garden\\\",\\\"type\\\":\\\"input\\\",\\\"status\\\":\\\"done\\\",\\\"entry\\\":7,\\\"id\\\":8,\\\"answer\\\":15}\"}",
+  "{\"id\":29,\"conversation_id\":1,\"request_id\":\"\\\"request-sketch\\\"\",\"status\":\"done\",\"record\":\"{\\\"conversationId\\\":1,\\\"requestId\\\":\\\"request-sketch\\\",\\\"type\\\":\\\"write\\\",\\\"status\\\":\\\"done\\\",\\\"entry\\\":28,\\\"id\\\":29}\"}",
+  "{\"id\":31,\"conversation_id\":1,\"request_id\":\"\\\"request-hold\\\"\",\"status\":\"placed\",\"record\":\"{\\\"conversationId\\\":1,\\\"requestId\\\":\\\"request-hold\\\",\\\"type\\\":\\\"input\\\",\\\"status\\\":\\\"placed\\\",\\\"entry\\\":30,\\\"id\\\":31}\"}"
+ ],
+ "tasks": [
+  "{\"id\":9,\"conversation_id\":1,\"kind\":\"\\\"pi.generation\\\"\",\"status\":\"terminal\",\"abort_requested\":0,\"background\":0,\"record\":\"{\\\"id\\\":9,\\\"conversationId\\\":1,\\\"kind\\\":\\\"pi.generation\\\",\\\"version\\\":3,\\\"input\\\":{},\\\"background\\\":false,\\\"abortRequested\\\":false,\\\"state\\\":{\\\"status\\\":\\\"terminal\\\",\\\"outcome\\\":{\\\"status\\\":\\\"completed\\\",\\\"result\\\":{\\\"entryId\\\":11}}},\\\"startedAt\\\":1796875626298,\\\"endedAt\\\":1796875626976}\"}",
+  "{\"id\":12,\"conversation_id\":1,\"kind\":\"\\\"pi.tool\\\"\",\"status\":\"terminal\",\"abort_requested\":0,\"background\":0,\"record\":\"{\\\"id\\\":12,\\\"conversationId\\\":1,\\\"kind\\\":\\\"pi.tool\\\",\\\"version\\\":4,\\\"input\\\":{\\\"kind\\\":\\\"model\\\",\\\"assistant\\\":11,\\\"callId\\\":\\\"tool:1796875626265:w28kr8j5698\\\"},\\\"owner\\\":9,\\\"background\\\":false,\\\"abortRequested\\\":false,\\\"state\\\":{\\\"status\\\":\\\"terminal\\\",\\\"outcome\\\":{\\\"status\\\":\\\"completed\\\",\\\"result\\\":{\\\"kind\\\":\\\"model\\\",\\\"entryId\\\":13}}},\\\"startedAt\\\":1796875626431,\\\"endedAt\\\":1796875626614}\"}",
+  "{\"id\":14,\"conversation_id\":1,\"kind\":\"\\\"pi.generation\\\"\",\"status\":\"terminal\",\"abort_requested\":0,\"background\":0,\"record\":\"{\\\"id\\\":14,\\\"conversationId\\\":1,\\\"kind\\\":\\\"pi.generation\\\",\\\"version\\\":3,\\\"input\\\":{},\\\"background\\\":false,\\\"abortRequested\\\":false,\\\"state\\\":{\\\"status\\\":\\\"terminal\\\",\\\"outcome\\\":{\\\"status\\\":\\\"completed\\\",\\\"result\\\":{\\\"entryId\\\":15}}},\\\"startedAt\\\":1796875627027,\\\"endedAt\\\":1796875627540}\"}",
+  "{\"id\":32,\"conversation_id\":1,\"kind\":\"\\\"pi.generation\\\"\",\"status\":\"waiting\",\"abort_requested\":0,\"background\":0,\"record\":\"{\\\"id\\\":32,\\\"conversationId\\\":1,\\\"kind\\\":\\\"pi.generation\\\",\\\"version\\\":3,\\\"input\\\":{},\\\"background\\\":false,\\\"abortRequested\\\":false,\\\"state\\\":{\\\"status\\\":\\\"waiting\\\",\\\"checkpoint\\\":{\\\"phase\\\":\\\"tools\\\",\\\"assistant\\\":33,\\\"tools\\\":[34],\\\"pending\\\":[]},\\\"on\\\":[34],\\\"policy\\\":\\\"allSettled\\\"},\\\"startedAt\\\":1796875628554}\"}",
+  "{\"id\":34,\"conversation_id\":1,\"kind\":\"\\\"pi.tool\\\"\",\"status\":\"pending\",\"abort_requested\":0,\"background\":0,\"record\":\"{\\\"id\\\":34,\\\"conversationId\\\":1,\\\"kind\\\":\\\"pi.tool\\\",\\\"version\\\":4,\\\"input\\\":{\\\"kind\\\":\\\"model\\\",\\\"assistant\\\":33,\\\"callId\\\":\\\"tool:1796875628503:tws4y78u8p\\\"},\\\"owner\\\":32,\\\"background\\\":false,\\\"abortRequested\\\":false,\\\"state\\\":{\\\"status\\\":\\\"pending\\\",\\\"checkpoint\\\":{\\\"phase\\\":\\\"execute\\\",\\\"arguments\\\":{},\\\"replay\\\":\\\"unsafe\\\"}},\\\"startedAt\\\":1796875628768}\"}"
+ ]
+}

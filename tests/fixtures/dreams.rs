@@ -13,6 +13,7 @@ use std::{
 
 use agent_cli::{
     background::{JobExecutionState, JobRunReceipt, ScheduledJobStatus},
+    models::ModelSelection,
     protocol::{RuntimeEventKind, TaskRecord},
 };
 use serde_json::{Value, json};
@@ -245,7 +246,8 @@ impl Fixture {
         fs::write(
             self.jobs.join(format!("{id}.toml")),
             format!(
-                "id = \"{id}\"\nprompt = {prompt:?}\nmodel = \"gpt-6.1-sol\"\nreasoning_effort = \"medium\"\ntimezone = \"UTC\"\n\n[[schedules]]\nid = \"nightly\"\nrecurrence = \"DTSTART:20990101T033000Z\\nRRULE:FREQ=DAILY;BYHOUR=3;BYMINUTE=30;BYSECOND=0\"\n"
+                "id = \"{id}\"\nprompt = {prompt:?}\nmodel = {model:?}\nreasoning_effort = \"medium\"\ntimezone = \"UTC\"\n\n[[schedules]]\nid = \"nightly\"\nrecurrence = \"DTSTART:20990101T033000Z\\nRRULE:FREQ=DAILY;BYHOUR=3;BYMINUTE=30;BYSECOND=0\"\n",
+                model = ModelSelection::default().model_id
             ),
         )
         .unwrap();

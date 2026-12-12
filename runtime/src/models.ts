@@ -16,8 +16,9 @@ import { withWebSearch } from "./web-search.js";
 import { validProvider } from "./protocol.js";
 import { createCompaction, guardCompactionRequests } from "./compaction.js";
 
+export { DEFAULT_MODEL } from "./generated/default-model.js";
+
 const WIRE_PROVIDERS: readonly ModelProvider[] = getBuiltinProviders().filter((id) => validProvider(id));
-export const DEFAULT_MODEL: ModelSelection = { provider: "openai", model_id: "gpt-6.1-sol", reasoning: "xhigh", fast: false };
 // Cap active uncompacted context on large-window models (272k–1M) so long-lived
 // chats like Main do not re-read hundreds of thousands of tokens on every turn.
 export const DEFAULT_COMPACTION_CEILING_TOKENS = 160_000;
@@ -138,7 +139,9 @@ function withDetailedReasoning(native: ProviderStreams["streamSimple"]): Provide
 /** Old worker launch records held an OpenAI model ID. Configuration itself is strict. */
 export function savedModel(value: unknown): ModelSelection | null {
   if (value === undefined || value === null) return null;
-  if (typeof value === "string" && value.trim().length > 0) return { ...DEFAULT_MODEL, model_id: value, reasoning: value === DEFAULT_MODEL.model_id ? DEFAULT_MODEL.reasoning : null };
+  if (typeof value === "string" && value.trim().length > 0) {
+    return { provider: "openai", model_id: value, reasoning: value === "gpt-6.1-sol" ? "xhigh" : null, fast: false };
+  }
   if (object(value) && provider(value.provider) && typeof value.model_id === "string" && value.model_id.trim().length > 0 &&
       (value.reasoning === null || reasoning(value.reasoning)) && typeof value.fast === "boolean") {
     return { provider: value.provider, model_id: value.model_id, reasoning: value.reasoning, fast: value.fast };

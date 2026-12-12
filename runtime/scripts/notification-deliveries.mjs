@@ -7,7 +7,10 @@ import { parseArgs } from "node:util";
 
 const ROOT_CONVERSATION_ID = 1;
 const ENTRY_KINDS = { "pi.assistant": "assistant", "agent.user_notice": "notice" };
-const DELIVERY_KIND = JSON.stringify("agent.notification-delivery");
+// Pi Durable stores indexed strings as plain text since 1.8.0 and as JSON literals before. A host's database may hold either.
+const storedForms = (value) => [value, JSON.stringify(value)];
+const plainText = (stored) => stored.startsWith('"') ? JSON.parse(stored) : stored;
+const DELIVERY_KINDS = storedForms("agent.notification-delivery");
 const DELIVERY_LIFETIME_MS = 86_400_000;
 
 function usage(message) {
@@ -67,7 +70,7 @@ function readEntries(db, needles, sinceEntry) {
 
 function readDeliveries(db) {
   const byEntry = new Map();
-  for (const row of db.prepare(`SELECT id, created_at FROM documents WHERE kind = ? AND retired_at IS NULL ORDER BY id`).all(DELIVERY_KIND)) {
+  for (const row of db.prepare(`SELECT id, created_at FROM documents WHERE kind IN (?, ?) AND retired_at IS NULL ORDER BY id`).all(...DELIVERY_KINDS)) {
     const delivery = materializeDocument(db, row.id).delivery;
     if (delivery === null || delivery === undefined) continue;
     const list = byEntry.get(delivery.entry_id) ?? [];
@@ -120,7 +123,7 @@ function taskRecords(db, entryId, entries, deliveries) {
     const evidence = taskEvidence(row, ended, entryId, source, bound);
     if (evidence === undefined) continue;
     const outlived = row.status !== "terminal" ? true : bound === null || ended === null ? null : ended > bound;
-    lines.push({ record: "task", since_entry: String(entryId), task_id: String(row.id), kind: JSON.parse(row.kind), status: row.status,
+    lines.push({ record: "task", since_entry: String(entryId), task_id: String(row.id), kind: plainText(row.kind), status: row.status,
       background: row.background === 1, conversation_id: String(row.conversation_id), started_at: record.startedAt ?? null, ended_at: ended,
       evidence, outlived_delivery_queue: outlived, notice_source: fromSource });
   }

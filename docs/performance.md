@@ -541,7 +541,7 @@ AGENT_TOOL_DISCOVERY_REASONING=low AGENT_TOOL_DISCOVERY_OUT=/tmp/tool-discovery.
 | --- | --- | --- |
 | `AGENT_TOOL_DISCOVERY_ARMS` | `direct` | Arms from `DISCOVERY_ARMS`, comma-separated. |
 | `AGENT_TOOL_DISCOVERY_TRIALS` | 3 | Trials per arm. The arm order reverses every other trial. |
-| `AGENT_TOOL_DISCOVERY_REASONING` | the product default | Reasoning level for `gpt-6.1-sol`. |
+| `AGENT_TOOL_DISCOVERY_REASONING` | the product default | Reasoning level for `gpt-6.3-astra`. |
 | `AGENT_TOOL_DISCOVERY_SCENARIOS` | all | Scenario names, comma-separated. |
 | `AGENT_TOOL_DISCOVERY_CONCURRENCY` | 4 | Units that run at once. |
 | `AGENT_TOOL_DISCOVERY_TIMEOUT_SECONDS` | 600 | Limit for one unit. |

@@ -1,11 +1,12 @@
-// Writes the log that failover-replay-1.4.0.test.ts replays: a replication log
-// written by Beep Boop's runtime on Pi Durable 1.4.0 and Chord 1.4.0, the blobs
+// Writes a log that failover-replay-1.4.0.test.ts replays: a replication log
+// written by Beep Boop's runtime on one Pi Durable and Chord release, the blobs
 // it names, and the owner's tables and retained files after it closed.
 //
-// It runs against the runtime of a77ecf2, the last commit on Pi Durable 1.4.0:
-//   git archive a77ecf2 runtime | tar -x -C <dir>
+// It runs against the runtime of the last commit on that release: a77ecf2 for
+// 1.4.0 (this directory) and 63b7d485 for 1.7.0 (../failover-log-1.7.0):
+//   git archive <commit> runtime | tar -x -C <dir>
 //   cd <dir>/runtime && npm ci --ignore-scripts && npm run build
-//   cp <this file> dist/test/ && FIXTURE_OUT=<this directory> node --test dist/test/generate.mjs
+//   cp <this file> dist/test/ && FIXTURE_PI=<release> FIXTURE_OUT=<its fixture directory> node --test dist/test/generate.mjs
 import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -19,7 +20,7 @@ import { MemoryAuthority } from "./fixtures/failover-memory-authority.js";
 import { enroll, logEntries, note, openOwner, retainedFiles, stage, stateDirectory, tables } from "./fixtures/failover-state.js";
 
 const context = BACKGROUND_CONTEXT;
-const out = process.env.FIXTURE_OUT;
+const out = process.env.FIXTURE_OUT, pi = process.env.FIXTURE_PI;
 const Ledger = defineDoc({ kind: "fixture.ledger", scope: "conversation", history: "rewindable", fork: "asOf", version: 1,
   initial: () => ({ count: 0 }), checkpointWhen: () => false });
 const Tally = defineDoc({ kind: "fixture.tally", scope: "session", version: 1, initial: () => ({ count: 0 }), checkpointWhen: () => false });
@@ -47,9 +48,9 @@ function gardenRegistry(started) {
   return registry;
 }
 
-test("write the log of a Pi Durable 1.4.0 owner", async (t) => {
+test(`write the log of a Pi Durable ${pi} owner`, async (t) => {
   assert.ok(out, "FIXTURE_OUT names the fixture directory");
-  assert.deepEqual(await versions(), { application: "0.1.0", pi_durable: "1.4.0", chord: "1.4.0" });
+  assert.deepEqual(await versions(), { application: "0.1.0", pi_durable: pi, chord: pi }, "FIXTURE_PI names the installed Pi Durable and Chord");
   const link = new MemoryAuthority(), epoch = await enroll(link), directory = await stateDirectory(t);
   let started = () => {};
   const holding = new Promise((resolve) => { started = resolve; });
