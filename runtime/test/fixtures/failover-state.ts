@@ -135,6 +135,40 @@ export function tables(directory: string): Record<string, string[]> {
   } finally { database.close(); }
 }
 
+export function storeAsSchemaV2(directory: string): void {
+  const older = new DatabaseSync(sessionPath(directory));
+  try {
+    older.exec(`UPDATE tasks SET kind = json_quote(kind); UPDATE documents SET kind = json_quote(kind), key_value = json_quote(key_value);
+      UPDATE submissions SET request_id = json_quote(request_id) WHERE request_id IS NOT NULL; UPDATE durable_schema SET version = 2`);
+  } finally { older.close(); }
+}
+
+export async function migrateStorage(directory: string): Promise<void> {
+  const database = await openScoped(directory);
+  const storage = await database.openStorage();
+  await storage.close(BACKGROUND_CONTEXT);
+}
+
+/** A new state directory holding `saved` row for row, before Pi applies any migrations. */
+export async function restoredDirectory(t: TestContext, saved: Record<string, string[]>): Promise<string> {
+  const directory = await stateDirectory(t);
+  await migrateStorage(directory);
+  const database = new DatabaseSync(sessionPath(directory), { enableForeignKeyConstraints: false });
+  try {
+    database.exec("BEGIN");
+    for (const [name, rows] of Object.entries(saved)) {
+      database.exec(`DELETE FROM "${name}"`);
+      for (const row of rows.map((text) => JSON.parse(text) as Record<string, string | number | null>)) {
+        const columns = Object.keys(row);
+        database.prepare(`INSERT INTO "${name}" (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`)
+          .run(...Object.values(row));
+      }
+    }
+    database.exec("COMMIT");
+  } finally { database.close(); }
+  return directory;
+}
+
 export async function openPi(storage: Storage, options: { registry?: Registry; tokensPerSecond?: number } = {}) {
   const models = createModels();
   const { provider, model_id: modelId } = fixtureModel;

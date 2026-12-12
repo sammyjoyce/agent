@@ -22,6 +22,7 @@ import { SourceJournal, createSourceTools } from "../src/sources.js";
 import { TaskStore } from "../src/tasks.js";
 import { Executions } from "../src/tools.js";
 import { isUserNotice } from "../src/transcript.js";
+import { storeAsSchemaV2 } from "./fixtures/failover-state.js";
 import { fixtureModel } from "./model.js";
 
 const installation = "5e1f0a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b";
@@ -140,9 +141,10 @@ test("the delivery record reader reports each alert's durable APNs outcome read-
   await shutdown();
 
   const before = await fingerprint(directory);
-  const { lines, stdout, stderr } = await readRecords(["--database", join(directory, "session.sqlite"),
+  const args = ["--database", join(directory, "session.sqlite"),
     "--text", "MAIN-REPLY-NEEDLE", "--text", "MID-JOB-NOTICE-NEEDLE", "--text", "QUIET-BEFORE-REGISTER", "--text", "NEVER-SENT-NEEDLE",
-    "--tasks-since-entry", notice.id.toString()]);
+    "--tasks-since-entry", notice.id.toString()];
+  const { lines, stdout, stderr } = await readRecords(args);
   assert.deepEqual(await fingerprint(directory), before, "Reading delivery records must not change the database or leave files behind");
   assert.equal(await walBytes(directory), 0, "The reader must not write WAL frames");
 
@@ -172,4 +174,7 @@ test("the delivery record reader reports each alert's durable APNs outcome read-
     typeof line.ended_at === "number" && typeof since.earliest_queued_at === "number" && line.ended_at > since.earliest_queued_at),
   "The worker's next turn shows the job still ran after the notice's delivery was queued");
   assert.ok(continued.every((line) => line.notice_source === true && line.conversation_id === worker.conversation_id));
+
+  storeAsSchemaV2(directory);
+  assert.deepEqual((await readRecords(args)).lines, lines, "The reader reports the same records from a database that an older Pi Durable wrote");
 });

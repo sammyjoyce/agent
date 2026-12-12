@@ -57,8 +57,8 @@ type PiVersions = Pick<Versions, "pi_durable" | "chord">;
 
 /**
  * Older Pi Durable and Chord releases whose log entries a release replays.
- * Their batches commit through the reader's Pi to the rows their own Pi wrote,
- * as failover-replay-1.4.0.test.ts checks against logs that 1.4.0, 1.5.2, and 1.6.0 wrote.
+ * Replay must match the writer's tables after migration, not its original bytes.
+ * Pi Durable 1.8.0 changed indexed strings from JSON literals to plain text.
  */
 const REPLAYED_WRITERS: readonly { readonly reader: PiVersions; readonly writer: PiVersions }[] = [
   { reader: { pi_durable: "1.5.2", chord: "1.5.2" }, writer: { pi_durable: "1.4.0", chord: "1.4.0" } },
@@ -67,6 +67,10 @@ const REPLAYED_WRITERS: readonly { readonly reader: PiVersions; readonly writer:
   { reader: { pi_durable: "1.7.0", chord: "1.7.0" }, writer: { pi_durable: "1.4.0", chord: "1.4.0" } },
   { reader: { pi_durable: "1.7.0", chord: "1.7.0" }, writer: { pi_durable: "1.5.2", chord: "1.5.2" } },
   { reader: { pi_durable: "1.7.0", chord: "1.7.0" }, writer: { pi_durable: "1.6.0", chord: "1.6.0" } },
+  { reader: { pi_durable: "1.10.0", chord: "1.10.0" }, writer: { pi_durable: "1.4.0", chord: "1.4.0" } },
+  { reader: { pi_durable: "1.10.0", chord: "1.10.0" }, writer: { pi_durable: "1.5.2", chord: "1.5.2" } },
+  { reader: { pi_durable: "1.10.0", chord: "1.10.0" }, writer: { pi_durable: "1.6.0", chord: "1.6.0" } },
+  { reader: { pi_durable: "1.10.0", chord: "1.10.0" }, writer: { pi_durable: "1.7.0", chord: "1.7.0" } },
 ];
 
 const samePi = (left: PiVersions, right: PiVersions) => left.pi_durable === right.pi_durable && left.chord === right.chord;

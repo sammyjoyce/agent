@@ -176,6 +176,12 @@ function attemptingDelivery(content: unknown, kind: unknown): UnfinishedDelivery
 }
 
 /**
+ * Pi Durable stores indexed strings as plain text since 1.8.0 and as JSON
+ * literals before. A database that only an older Pi opened still holds the literal.
+ */
+const indexedString = (value: string): [string, string] => [value, JSON.stringify(value)];
+
+/**
  * The effects the session database records as started and not finished: tool
  * calls past their intent and phone notifications in the state `attempting`.
  * It reads Pi Durable's tables directly and read-only, and never opens a
@@ -186,7 +192,7 @@ export function unfinishedEffects(state: string): { tools: UnfinishedToolCall[];
   const database = readOnly(state), tools: UnfinishedToolCall[] = [], deliveries: UnfinishedDelivery[] = [], unreadable: string[] = [];
   try {
     if (hasTable(database, "tasks") && hasTable(database, "entries")) {
-      for (const row of database.prepare("SELECT id, record FROM tasks WHERE kind = ? AND status != 'terminal' ORDER BY id").all(JSON.stringify("pi.tool"))) {
+      for (const row of database.prepare("SELECT id, record FROM tasks WHERE kind IN (?, ?) AND status != 'terminal' ORDER BY id").all(...indexedString("pi.tool"))) {
         const call = startedToolCall(database, row.record);
         if (call === undefined) unreadable.push(`Tool task ${String(row.id)} is unfinished, and its stored record could not be read.`);
         else if (call !== "not-started") tools.push(call);
@@ -194,7 +200,7 @@ export function unfinishedEffects(state: string): { tools: UnfinishedToolCall[];
     }
     if (hasTable(database, "documents") && hasTable(database, "document_revisions")) {
       const newest = database.prepare("SELECT kind, content FROM document_revisions WHERE document_id = ? ORDER BY seq DESC LIMIT 1");
-      for (const row of database.prepare("SELECT id FROM documents WHERE kind = ? AND retired_at IS NULL ORDER BY id").all(JSON.stringify("agent.notification-delivery"))) {
+      for (const row of database.prepare("SELECT id FROM documents WHERE kind IN (?, ?) AND retired_at IS NULL ORDER BY id").all(...indexedString("agent.notification-delivery"))) {
         const id = Number(row.id), revision = newest.get(id);
         const delivery = revision === undefined ? "settled" : attemptingDelivery(revision.content, revision.kind);
         if (delivery === undefined) unreadable.push(`Notification delivery document ${id} could not be read.`);

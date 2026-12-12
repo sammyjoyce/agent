@@ -197,13 +197,12 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   const updates = input.flatMap((item) => isRecord(item) && item.type === "additional_tools" && Array.isArray(item.tools) ? item.tools : []);
   const declared = new Map([...(Array.isArray(body.tools) ? body.tools : []), ...updates].flatMap((tool: unknown) =>
     isRecord(tool) && typeof tool.name === "string" ? [[tool.name, String(tool.type)] as const] : []));
-  const whole = JSON.stringify(body);
-  const start = whole.indexOf("## rex\\n");
-  const end = start < 0 ? -1 : [whole.indexOf("\\n\\n## ", start + 8), whole.indexOf("</codemode>", start)].filter((at) => at > 0).sort((a, b) => a - b)[0] ?? -1;
+  const codemode = JSON.stringify(body).match(/<codemode>(.*?)<\/codemode>/)?.[1];
+  const rexSection = codemode?.match(/\\n- rex(?::|\\n|$).*?(?=\\n- |$)/)?.[0];
   const calls = phase === undefined ? 0 : input.slice(index).filter((item) => isRecord(item) && (item.type === "function_call" || item.type === "custom_tool_call")).length;
   const outs = phase === undefined ? [] : toolOutputs(input, index);
-  if (phase !== undefined) seen.push({ phase, step: calls, at: Date.now(), declared: [...declared.keys()], rexNamespace: start >= 0,
-    rexSection: start >= 0 && end > start ? end - start : 0, outputs: outs.map((output) => output.slice(0, 12_000)) });
+  if (phase !== undefined) seen.push({ phase, step: calls, at: Date.now(), declared: [...declared.keys()], rexNamespace: rexSection !== undefined,
+    rexSection: rexSection?.length ?? 0, outputs: outs.map((output) => output.slice(0, 12_000)) });
   const builder = phase === undefined ? undefined : SCRIPTS[phase][calls];
   let step: Step = builder === undefined ? { text: "Rex lab step complete." } : await builder(outs);
   if ("tool" in step && !declared.has(step.tool) && !declared.has("codemode")) step = { text: "UNEXPECTED: " + step.tool + " is not offered." };

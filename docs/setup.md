@@ -1371,6 +1371,14 @@ directory to the default location while no coordinator runs. Run
 `beep-boop login` again, because credentials are not in the backup. After the
 release, the coordinator rebuilds the search index in the background.
 
+### Back up before an upgrade that migrates the database
+
+Before upgrading from Pi Durable 1.7.0 to 1.10.0, stop the coordinator and run
+`beep-boop backup create`. On first start, Pi Durable migrates `session.sqlite`
+to schema version 3 in place. Version 1.7.0 cannot open the migrated database.
+To roll back, restore the backup with the older package. You lose changes made
+after the backup.
+
 ## Failover
 
 Failover is opt-in. Without a `[failover]` section a coordinator behaves as
@@ -1495,7 +1503,15 @@ the old state directory under a new name.
 Upgrade the standby before the owner, or together with it. A standby refuses
 an entry that a newer Pi Durable wrote and stops following until it runs that
 release too. A newer standby replays the entries of the releases it was tested
-against, so a standby on Pi Durable 1.7.0 follows a log that 1.4.0, 1.5.2 or 1.6.0 began.
+against, so a standby on Pi Durable 1.10.0 follows a log that 1.4.0, 1.5.2, 1.6.0 or 1.7.0 began.
+
+Each host migrates its own `session.sqlite` at its first start on a new Pi
+Durable, outside the log. [Back up each host before the
+upgrade](#back-up-before-an-upgrade-that-migrates-the-database).
+
+The hosts cannot go back to the older release once the owner has written an
+entry on the new one. A host on the older release refuses that entry, so a
+restored backup stops at the last entry the older release wrote.
 
 ### Keep the log short
 

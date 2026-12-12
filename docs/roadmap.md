@@ -15,7 +15,7 @@ retrieval), [setup](setup.md) (services, trust, scheduled jobs and Dreams), and
 
 Built on [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
 and [Pi telemetry](https://github.com/earendil-works/pi/tree/main/packages/telemetry)
-1.7.0; upstream interfaces remain experimental and are verified at each pinned
+1.10.0; upstream interfaces remain experimental and are verified at each pinned
 upgrade.
 
 - **Coordinator, durability and recovery.** One Rust supervisor and narrow

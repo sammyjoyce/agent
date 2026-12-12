@@ -281,18 +281,19 @@ for (const [name, connect] of Object.entries(authorities)) {
   });
 
   test(`${name}: an entry written by a Pi Durable or Chord this host does not replay is refused and the position does not move`, async (t) => {
-    for (const [stamped, expected] of [[{ pi_durable: "9.9.9" }, /Pi Durable 9\.9\.9 and Chord 1\.7\.0, and this host runs Pi Durable 1\.7\.0 and Chord 1\.7\.0/],
-      [{ chord: "9.9.9" }, /Pi Durable 1\.7\.0 and Chord 9\.9\.9, and this host runs/],
-      [{ pi_durable: "1.4.0" }, /Pi Durable 1\.4\.0 and Chord 1\.7\.0, and this host runs/],
-      [{ pi_durable: "1.5.2" }, /Pi Durable 1\.5\.2 and Chord 1\.7\.0, and this host runs/],
-      [{ pi_durable: "1.6.0" }, /Pi Durable 1\.6\.0 and Chord 1\.7\.0, and this host runs/]] as const) {
+    const installed = await versions();
+    for (const stamped of [{ pi_durable: "9.9.9" }, { chord: "9.9.9" }, { pi_durable: "1.4.0" },
+      { pi_durable: "1.5.2" }, { pi_durable: "1.6.0" }, { pi_durable: "1.7.0" }]) {
       const link = await connect(), epoch = await enroll(link), directory = await stateDirectory(t), standby = await stateDirectory(t);
       const owner = await openOwner(directory, link, { epoch });
       await owner.root.submit(note("first", "request-1"), context);
       await owner.harness.close(context);
       const head = (await link.record())?.state.head ?? 0;
       await appendStamped(link, epoch, head + 1, stamped);
-      await assert.rejects(follow(standby, link), expected);
+      const written = { ...installed, ...stamped };
+      await assert.rejects(follow(standby, link), {
+        message: `Log entry ${head + 1} was written by Pi Durable ${written.pi_durable} and Chord ${written.chord}, and this host runs Pi Durable ${installed.pi_durable} and Chord ${installed.chord}`,
+      });
       assert.equal(await position(standby), head);
       assert.deepEqual(tables(standby), tables(directory), "every entry before the refused one applied");
     }

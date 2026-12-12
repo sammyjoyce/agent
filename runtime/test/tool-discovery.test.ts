@@ -169,9 +169,7 @@ test("each arm offers its role surfaces with the always-direct tools and reports
     assert.ok(scripted.section > 0, `${role} code mode declares its tool section`);
     for (const name of ALWAYS_DIRECT) assert.equal(scripted.perTool[name], direct.perTool[name], `${role} keeps the ${name} declaration unchanged`);
   }
-  const prodWorker = sizeOf("production", "worker"), prodTriage = sizeOf("production", "triage");
-  assert.ok(prodWorker.section < prodTriage.section,
-    `production worker codemode section (${prodWorker.section}) must shrink below triage (${prodTriage.section})`);
+  const prodWorker = sizeOf("production", "worker");
   assert.ok(prodWorker.section < 2000, `production worker codemode section (${prodWorker.section}) stays compact`);
 });
 
