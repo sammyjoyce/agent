@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent_cli::models::ModelSelection;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
@@ -225,7 +226,7 @@ async fn respond(
         .get(index)
         .map(|request| request.received)
         .context("The provider lost its request")?;
-    let response = json!({ "id": format!("resp_{index}"), "object": "response", "created_at": 1, "model": "gpt-6.1-sol" });
+    let response = json!({ "id": format!("resp_{index}"), "object": "response", "created_at": 1, "model": ModelSelection::default().model_id });
     stream
         .write_all(
             b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",

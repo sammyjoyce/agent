@@ -105,7 +105,7 @@ impl Default for ModelSelection {
     fn default() -> Self {
         Self {
             provider: ModelProvider::OpenAi,
-            model_id: "gpt-6.1-sol".into(),
+            model_id: "gpt-6.3-astra".into(),
             reasoning: Some(Reasoning::Xhigh),
             fast: false,
         }
@@ -205,6 +205,8 @@ mod tests {
                 ..ModelSelection::default()
             }
         );
+        assert_eq!(default.provider, ModelProvider::OpenAi);
+        assert_eq!(default.model_id, "gpt-6.3-astra");
         assert_eq!(ModelSelection::default().reasoning, Some(Reasoning::Xhigh));
         for input in [
             r#"{"reasoning":null}"#,

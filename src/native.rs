@@ -1382,7 +1382,7 @@ mod tests {
             model: ModelSelection::default(),
             catalog: vec![ModelOption {
                 provider: ModelProvider::OpenAi,
-                model_id: "gpt-6.1-sol".into(),
+                model_id: "gpt-6.3-astra".into(),
                 name: "Native catalog entry".into(),
                 reasoning: vec![Reasoning::Low, Reasoning::High, Reasoning::Xhigh],
                 fast: true,
@@ -1400,7 +1400,7 @@ mod tests {
         else {
             panic!("Settings must retain the legacy notice shape")
         };
-        assert!(text.starts_with("openai/gpt-6.1-sol · xhigh"));
+        assert!(text.starts_with("openai/gpt-6.3-astra · xhigh"));
         assert_eq!(current.configured.model, settings.model);
         assert_eq!(
             current.configured.catalog[0].reasoning,

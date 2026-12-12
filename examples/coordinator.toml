@@ -10,8 +10,8 @@ job_directories = []
 # Defaults for new work. Existing tasks keep their saved model selection.
 [model]
 provider = "openai"
-model_id = "gpt-6.1-sol"
-reasoning = "high"
+model_id = "gpt-6.3-astra"
+reasoning = "xhigh"
 fast = false
 
 # Discover all Google mail accounts already configured in Switchboard.

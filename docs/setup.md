@@ -845,8 +845,11 @@ existing private Git repository available to every chat. Beep Boop loads its
 `AGENTS.md` and offers bounded read/search tools for relevant files. It does
 not change the caller's working directory or require clients to copy the repo.
 
-`[model]` controls defaults for new work. `provider` and `reasoning` are typed;
-Pi validates the model ID. Omit reasoning to use the provider's default.
+Without a `[model]` section, new work uses `openai/gpt-6.3-astra` with `xhigh`
+reasoning and fast mode off. Set `provider = "openai"` and
+`model_id = "gpt-6.3-astra"` separately in TOML. Pi validates the model ID
+and supported reasoning levels. If you include `[model]` but omit `reasoning`,
+Pi uses the provider's default.
 `fast = true` requests OpenAI priority service where supported; unsupported
 choices fail explicitly. See the official
 [fast-mode guide](https://developers.openai.com/api/docs/guides/fast-mode).

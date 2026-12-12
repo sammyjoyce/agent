@@ -129,11 +129,13 @@ their own identity and launch paths, using Rex's host inventory when available.
 
 The agent refreshes `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md` , shared
 context and project instructions before each model round, including after
-compaction. Pi supplies inference and conversation machinery. ChatGPT is the
-default; other providers use Pi's environment or ambient credentials. New tasks
-inherit the coordinator's typed model, reasoning and fast-mode settings; resumed
-tasks retain their saved selection. `beep-boop usage` reads the installed Codex
-account's quota and cannot report a separate allowance for this app.
+compaction. Pi supplies inference and conversation machinery. New work defaults
+to `openai/gpt-6.3-astra` with `xhigh` reasoning and fast mode off. Sign in with
+ChatGPT or use an OpenAI API key. Other providers use Pi's environment or
+ambient credentials. New tasks inherit the coordinator's model, reasoning and
+fast-mode settings. Resumed tasks retain their saved selection. `beep-boop usage`
+reads the installed Codex account's quota and cannot report a separate allowance
+for this app.
 
 Supported OpenAI Responses models get hosted web search, page opening and
 find-in-page tools. Source links stay in saved replies. Other providers need

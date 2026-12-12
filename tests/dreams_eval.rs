@@ -79,7 +79,11 @@ fn seed(fixture: &Fixture, scenario: &Scenario) {
     ))
     .unwrap();
     let job = match std::env::var("AGENT_DREAMS_EVAL_MODEL") {
-        Ok(model) => shipped.replace("model = \"gpt-6.1-sol\"", &format!("model = {model:?}")),
+        Ok(model) => {
+            let mut job: toml::Table = toml::from_str(&shipped).unwrap();
+            job.insert("model".into(), toml::Value::String(model));
+            toml::to_string(&job).unwrap()
+        }
         Err(_) => shipped,
     };
     fs::write(fixture.jobs.join("dreams.toml"), job).unwrap();

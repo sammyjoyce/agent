@@ -49,7 +49,7 @@ globalThis.fetch = async (input, options) => {
   assert.ok(SYNTHETIC_RESPONSES_URLS.has(url), `The fixture must never contact an external service: ${url}`);
   assert.equal(typeof options?.body, "string");
   const body: unknown = JSON.parse(String(options?.body));
-  assert.ok(object(body) && Array.isArray(body.input));
+  assert.ok(object(body) && Array.isArray(body.input) && typeof body.model === "string");
   const user: unknown = [...body.input].reverse().find((item: unknown) => object(item) && item.role === "user");
   assert.ok(object(user));
   const text = typeof user.content === "string" ? user.content : Array.isArray(user.content)
@@ -92,7 +92,7 @@ globalThis.fetch = async (input, options) => {
   const items: ResponseItem[] = typeof step.commentary === "string" && item.type !== "message" ? [
     { id: randomUUID(), type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: step.commentary, annotations: [] }] }, item,
   ] : [item];
-  const response = { id: randomUUID(), object: "response", created_at: 1, model: "gpt-6.1-sol" };
+  const response = { id: randomUUID(), object: "response", created_at: 1, model: body.model };
   const events = [
     { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
     ...items.flatMap((item, output_index) => [
