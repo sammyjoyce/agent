@@ -67,8 +67,8 @@ struct CoordinatorControls: View {
           if let pendingDreams, pendingDreams > 0 {
             Spacer()
             Text("\(pendingDreams) pending")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.orange)
+              .font(.subheadline.weight(.semibold).monospacedDigit())
+              .foregroundStyle(.attention)
           }
         }
       }

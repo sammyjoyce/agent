@@ -102,11 +102,15 @@ struct SidechatsListView: View {
       if loaded {
         if error == nil, pinned.isEmpty, active.isEmpty {
           Section {
-            ContentUnavailableView(
-              "No side chats yet",
-              systemImage: "bubble.left.and.bubble.right",
-              description: Text("Create a standing topic to keep long-running work organized.")
-            )
+            ContentUnavailableView {
+              Label("No side chats yet", systemImage: "bubble.left.and.bubble.right")
+            } description: {
+              Text("Create a standing topic to keep long-running work organized.")
+            } actions: {
+              Button("Create a side chat") { creating = true }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                .disabled(!model.sidechatsReady(selectedLane))
+            }
           }
         }
         if !pinned.isEmpty {
@@ -183,8 +187,8 @@ struct SidechatsListView: View {
           dictation: dictation)
       }
     } label: {
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 6) {
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
           Text(verbatim: item.title).font(.headline).lineLimit(1)
           Spacer(minLength: 4)
           if item.pinned {
@@ -203,11 +207,22 @@ struct SidechatsListView: View {
               .accessibilityLabel("Alerts off")
           }
         }
-        Text(verbatim: item.slug).font(.caption).foregroundStyle(.secondary)
         if let charter = item.charter, !charter.isEmpty {
-          Text(verbatim: charter).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+          Text(verbatim: charter).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
         }
-        WorkTime(item.updatedAt).font(.caption2).foregroundStyle(.tertiary)
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 6) {
+            Text(verbatim: item.slug).fontDesign(.monospaced)
+            Text("·")
+            WorkTime(item.updatedAt, seconds: false)
+          }
+          .lineLimit(1)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: item.slug).fontDesign(.monospaced)
+            WorkTime(item.updatedAt, seconds: false)
+          }
+        }
+        .font(.caption).foregroundStyle(.secondary)
       }
       .padding(.vertical, 2)
     }

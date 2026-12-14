@@ -14,11 +14,11 @@ extension DreamsProposalStatus {
     }
   }
 
-  var badgeColor: Color {
+  var symbol: String {
     switch self {
-    case .pending: .orange
-    case .applied: .green
-    case .stale, .targetDirty, .targetLocked, .patchChanged, .policyChanged: .secondary
+    case .pending: "clock.badge.exclamationmark"
+    case .applied: "checkmark.circle.fill"
+    case .stale, .targetDirty, .targetLocked, .patchChanged, .policyChanged: "slash.circle"
     }
   }
 }
@@ -132,35 +132,43 @@ private struct DreamsSummaryRow: View {
     return item.outcomeLabel.replacingOccurrences(of: "_", with: " ").capitalized
   }
 
-  private var badgeColor: Color {
-    item.proposalStatus?.badgeColor ?? .secondary
-  }
-
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 8) {
-        Circle()
-          .fill(badgeColor)
-          .frame(width: 8, height: 8)
-        Text(item.run)
-          .font(.subheadline.weight(.medium))
-          .lineLimit(1)
-        Spacer(minLength: 4)
+      Text(item.run)
+        .font(.body.weight(.medium).monospacedDigit())
+      Label {
         Text(statusLabel)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(badgeColor)
+      } icon: {
+        // The symbol takes the label's style. A second `.secondary` here would fade it further.
+        let symbol = Image(systemName: item.proposalStatus?.symbol ?? "circle.dashed")
+        if item.proposalStatus == .applied { symbol.foregroundStyle(.green) } else { symbol }
       }
-      HStack(spacing: 6) {
-        Text(item.coverageComplete ? "Coverage complete" : "Coverage incomplete")
-          .foregroundStyle(item.coverageComplete ? Color.secondary : Color.orange)
-        Text("·").foregroundStyle(.secondary)
-        Text(Self.formatEpoch(item.windowEndMs))
-          .foregroundStyle(.secondary)
+      .font(.footnote.weight(.semibold))
+      .foregroundStyle(statusStyle)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) {
+          coverage
+          Text("·")
+          Text(Self.formatEpoch(item.windowEndMs))
+        }
+        VStack(alignment: .leading, spacing: 2) {
+          coverage
+          Text(Self.formatEpoch(item.windowEndMs))
+        }
       }
-      .font(.caption)
-      .lineLimit(1)
+      .font(.footnote)
+      .foregroundStyle(.secondary)
     }
     .padding(.vertical, 2)
+  }
+
+  private var statusStyle: AnyShapeStyle {
+    item.proposalStatus == .pending ? AnyShapeStyle(.attention) : AnyShapeStyle(.secondary)
+  }
+
+  private var coverage: Text {
+    item.coverageComplete
+      ? Text("Coverage complete") : Text("Coverage incomplete").foregroundStyle(.attention)
   }
 
   static func formatEpoch(_ ms: Int) -> String {
@@ -232,7 +240,7 @@ struct DreamsDetailView: View {
             ForEach(detail.gaps, id: \.self) { gap in
               Text(gap)
                 .font(.caption.monospaced())
-                .foregroundStyle(.orange)
+                .foregroundStyle(.attention)
             }
           }
         }
@@ -244,8 +252,8 @@ struct DreamsDetailView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
               HStack(alignment: .top, spacing: 8) {
-                Rectangle()
-                  .fill(.orange.opacity(0.6))
+                Capsule()
+                  .fill(.orange)
                   .frame(width: 3)
                 Text(note)
                   .font(.footnote)
@@ -290,11 +298,7 @@ struct DreamsDetailView: View {
             ForEach(detail.citedEvidence, id: \.id) { item in
               VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                  Text(item.kind.capitalized)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.secondary.opacity(0.15), in: Capsule())
+                  TagLabel(item.kind.capitalized)
                   Text(item.id)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
@@ -338,18 +342,17 @@ struct DreamsDetailView: View {
             Button {
               confirmApply = true
             } label: {
-              HStack {
-                Spacer()
-                if applying {
-                  ProgressView().padding(.trailing, 6)
-                }
-                Text(applying ? "Applying…" : "Apply proposal")
-                  .fontWeight(.semibold)
-                Spacer()
+              HStack(spacing: 8) {
+                if applying { ProgressView() }
+                Text(applying ? "Applying…" : "Apply proposal").fontWeight(.semibold)
               }
+              .frame(maxWidth: .infinity)
             }
+            .mainActionButtonStyle().buttonBorderShape(.capsule).controlSize(.large)
             .disabled(applying)
             .accessibilityIdentifier("dreamsApplyButton")
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
           }
         }
       } else if busy {

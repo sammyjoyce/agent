@@ -144,12 +144,12 @@ struct WorkCatalogSections: View {
             Text(verbatim: status.job.title).font(.headline)
             Text(verbatim: status.job.id).font(.caption).foregroundStyle(.secondary)
             if status.schedules.contains(where: { $0.error != nil }) {
-              Label("Needs attention", systemImage: "exclamationmark.triangle")
-                .font(.callout).foregroundStyle(.orange)
+              Label("Needs attention", systemImage: "exclamationmark.triangle.fill")
+                .font(.footnote.weight(.semibold)).foregroundStyle(.attention)
             }
             HStack {
               Text("Next").foregroundStyle(.secondary)
-              WorkTime(status.schedules.compactMap(\.nextAt).min())
+              WorkTime(status.schedules.compactMap(\.nextAt).min(), seconds: false)
             }
             .font(.caption)
           }
@@ -164,9 +164,9 @@ struct WorkCatalogSections: View {
         Button {
           inspect(item)
         } label: {
-          HStack(alignment: .top, spacing: 12) {
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
             Image(systemName: item.agentId == nil ? "bubble.left.and.bubble.right" : "person.2")
-              .foregroundStyle(.tint)
+              .controlGlyph(.body).foregroundStyle(.secondary).frame(width: 28)
             VStack(alignment: .leading, spacing: 5) {
               Text(verbatim: item.title).font(.headline).foregroundStyle(.primary)
               Text(
@@ -178,12 +178,14 @@ struct WorkCatalogSections: View {
                 Text(verbatim: host).font(.caption).foregroundStyle(.secondary)
               }
               if let updated = item.updatedAt {
-                WorkTime(updated).font(.caption).foregroundStyle(.secondary)
+                WorkTime(updated, seconds: false).font(.caption).foregroundStyle(.secondary)
               }
             }
             Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+              .foregroundStyle(.tertiary)
           }
+          .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier("work-\(item.conversationId)")
       }
     }
@@ -422,12 +424,17 @@ extension JobExecutionState {
 
 struct WorkTime: View {
   let milliseconds: Int?
-  init(_ milliseconds: Int?) { self.milliseconds = milliseconds }
+  /// A page of one job shows seconds, because its runs can lie seconds apart. A list does not.
+  let seconds: Bool
+  init(_ milliseconds: Int?, seconds: Bool = true) {
+    self.milliseconds = milliseconds
+    self.seconds = seconds
+  }
   var body: some View {
     if let milliseconds {
       Text(
         Date(timeIntervalSince1970: Double(milliseconds) / 1000).formatted(
-          date: .abbreviated, time: .standard))
+          date: .abbreviated, time: seconds ? .standard : .shortened))
     } else {
       Text("Unknown").foregroundStyle(.secondary)
     }
