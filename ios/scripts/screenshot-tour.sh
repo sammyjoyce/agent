@@ -34,11 +34,6 @@ configs=("$@")
 if (( ${#configs[@]} == 0 )); then configs=("${all_configs[@]}"); fi
 chosen=
 for config in "${configs[@]}"; do
-  if [[ "$config" == *" "* ]]; then
-    printf 'Configs are one word each, so pass them separately: %s\n' "$config" >&2
-    usage
-    exit 64
-  fi
   if ! is_config "$config"; then
     printf 'Unknown config: %s\n' "$config" >&2
     usage
@@ -75,7 +70,8 @@ flags=(
   -project "$native_dir/Agent.xcodeproj" -scheme Agent
   -destination "platform=iOS Simulator,id=$udid" -destination-timeout 60
   -onlyUsePackageVersionsFromResolvedFile -parallel-testing-enabled NO
-  -derivedDataPath "$derived"
+  -derivedDataPath "$derived/screenshot-tour"
+  AGENT_BUNDLE_IDENTIFIER=dev.example.AgentScreenshotTour
   CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
 )
 only=()
@@ -83,15 +79,11 @@ for method in ${TOUR_ONLY:-}; do only+=("-only-testing:AgentUITests/ScreenshotTo
 if (( ${#only[@]} == 0 )); then only=(-only-testing:AgentUITests/ScreenshotTourTests); fi
 with_sdk() { bash "$native_dir/scripts/with-sdk.sh" "$@"; }
 
-# On exit the simulator gets the default display settings, not the ones it had before.
-reset_display_settings() {
-  xcrun simctl ui "$udid" appearance light || true
-  xcrun simctl ui "$udid" content_size large || true
-  xcrun simctl ui "$udid" increase_contrast disabled || true
+restore_display_settings() {
+  xcrun simctl ui "$udid" appearance "$original_appearance"
+  xcrun simctl ui "$udid" content_size "$original_size"
+  xcrun simctl ui "$udid" increase_contrast "$original_contrast"
 }
-trap reset_display_settings EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 apply() {
   local appearance=light size=large contrast=disabled
@@ -113,6 +105,13 @@ if ! with_sdk iphonesimulator xcodebuild "${flags[@]}" build-for-testing > "$log
   exit 1
 fi
 
+original_appearance=$(xcrun simctl ui "$udid" appearance)
+original_size=$(xcrun simctl ui "$udid" content_size)
+original_contrast=$(xcrun simctl ui "$udid" increase_contrast)
+trap restore_display_settings EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 status=0
 for config in "${configs[@]}"; do
   apply "$config"
@@ -131,7 +130,6 @@ for config in "${configs[@]}"; do
     continue
   fi
   exported="$logs/$config-attachments"
-  rm -rf "$exported"
   xcrun xcresulttool export attachments --path "$bundle" --output-path "$exported" >/dev/null
   mkdir "$output/$config"
   python3 - "$exported" "$output/$config" <<'PY' || status=1

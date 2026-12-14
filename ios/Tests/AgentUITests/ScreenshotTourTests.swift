@@ -107,12 +107,16 @@ final class ScreenshotTourTests: XCTestCase {
     XCTAssertTrue(mic.wait(for: \.label, toEqual: "Dictate", timeout: 10), mic.label)
     mic.tap()
     XCTAssertTrue(mic.wait(for: \.label, toEqual: "Stop dictating", timeout: 10), mic.label)
-    let field = app.textViews["Message the coordinator"]
-    for _ in 0..<50 where !((field.value as? String) ?? "").contains("coffee beans") {
-      try await Task.sleep(for: .milliseconds(100))
-    }
-    try await capture("08-dictation-listening", after: [mic])
+    let status = app.descendants(matching: .any).matching(identifier: "dictationStatus").firstMatch
+    try await capture("08-dictation-listening", after: [mic, status])
     mic.tap()
+    let field = app.textViews["Message the coordinator"]
+    let expected = NSPredicate(
+      format: "value == %@", "Add oat milk, two lemons and a bag of coffee beans")
+    await fulfillment(
+      of: [XCTNSPredicateExpectation(predicate: expected, object: field)], timeout: 5)
+    let submitted = await peer.submits()
+    XCTAssertTrue(submitted.isEmpty)
   }
 
   func testActiveWorkSheet() async throws {
@@ -205,10 +209,11 @@ final class ScreenshotTourTests: XCTestCase {
       "17-sources",
       after: [app.navigationBars["Sources"], text(containing: "family-calendar", in: app)])
     let diagnostic = text(beginning: "Calendar export returned 403", in: app)
-    let window = app.windows.firstMatch.frame
-    for _ in 0..<6 where !diagnostic.exists || diagnostic.frame.maxY > window.midY {
-      app.swipeUp()
+    let window = app.windows.firstMatch
+    for _ in 0..<4 where !onScreen(diagnostic, app: app) {
+      drag(window, by: window.frame.height * 0.3)
     }
+    XCTAssertTrue(onScreen(diagnostic, app: app))
     try await capture("17b-sources-error", after: [diagnostic])
     back(from: "Sources", app: app)
     app.buttons["dismissConnection"].tap()
@@ -364,7 +369,10 @@ final class ScreenshotTourTests: XCTestCase {
     button.tap()
     try await capture(
       "s04-sidechats-empty",
-      after: [app.navigationBars["Side chats"], app.buttons["newSidechatButton"]])
+      after: [
+        app.navigationBars["Side chats"], app.buttons["newSidechatButton"],
+        app.staticTexts["No side chats yet"],
+      ])
   }
 
   func testStressNoDreams() async throws {
@@ -377,7 +385,7 @@ final class ScreenshotTourTests: XCTestCase {
     let link = app.buttons["dreamsControlsLink"]
     XCTAssertTrue(link.waitForExistence(timeout: 10), app.debugDescription)
     link.tap()
-    try await capture("s05-dreams-empty", after: [app.navigationBars.firstMatch])
+    try await capture("s05-dreams-empty", after: [app.staticTexts["No Dreams runs yet"]])
   }
 
   func testStressNoJobs() async throws {
@@ -390,7 +398,7 @@ final class ScreenshotTourTests: XCTestCase {
     let link = app.buttons["Jobs and work"]
     XCTAssertTrue(link.waitForExistence(timeout: 10), app.debugDescription)
     link.tap()
-    try await capture("s06-jobs-empty", after: [app.navigationBars.firstMatch])
+    try await capture("s06-jobs-empty", after: [app.staticTexts["No applied scheduled jobs."]])
   }
 
   func testStressLongNames() async throws {
@@ -468,7 +476,7 @@ final class ScreenshotTourTests: XCTestCase {
       addTeardownBlock { await peer.stop() }
       ports.append(String(try await peer.start()))
     }
-    let app = XCUIApplication()
+    let app = XCUIApplication(bundleIdentifier: "dev.example.AgentScreenshotTour")
     app.launchEnvironment["AGENT_INTERACTION_PORT"] = ports.joined(separator: ",")
     app.launchEnvironment["AGENT_INTERACTION_COORDINATOR"] = peers.map(\.coordinator.uuidString)
       .joined(separator: ",")
@@ -478,8 +486,9 @@ final class ScreenshotTourTests: XCTestCase {
     app.launch()
     XCTAssertTrue(app.textViews["Message the coordinator"].waitForExistence(timeout: 15))
     // A notification prompt left by an earlier run keeps the scene inactive and offline.
-    let prompt = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
-    if prompt.exists, prompt.buttons["Allow"].exists { prompt.buttons["Allow"].tap() }
+    let prompt = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts[
+      "“Beep Boop” Would Like to Send You Notifications"]
+    if prompt.exists { prompt.buttons["Allow"].tap() }
     let deadline = ContinuousClock.now + .seconds(15)
     for peer in peers {
       while await peer.observationCount() == 0 {
@@ -569,5 +578,7 @@ final class ScreenshotTourTests: XCTestCase {
       if abs(delta) < 30 { return }
       drag(container, by: delta)
     }
+    XCTAssertTrue(
+      element.exists && container.frame.intersects(element.frame), element.debugDescription)
   }
 }
