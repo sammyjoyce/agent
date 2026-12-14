@@ -365,7 +365,11 @@ final class AgentUITests: XCTestCase {
     composer.typeText("Abc")
     let voiceOver = try enableVoiceOver()
     defer { try? voiceOver.disable() }
-    let typed = try voiceOver.currentSpeech().utterance
+    // iOS 27.3 can report "Keyboard visible" instead of the focused element's speech.
+    // Check the starting focus by walking one stop back, then read the draft on return.
+    let previous = try voiceOver.moveBackward().utterance
+    XCTAssertTrue(previous.hasPrefix("Paste images"), previous)
+    let typed = try voiceOver.moveForward().utterance
     XCTAssertTrue(typed.contains("Message the coordinator Text field Is editing Abc"), typed)
   }
 
