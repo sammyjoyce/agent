@@ -10,12 +10,21 @@ struct AttachmentLabel: View {
         Text(
           ByteCountFormatter.string(fromByteCount: Int64(reference.sizeBytes), countStyle: .file)
         )
-        .font(.caption).foregroundStyle(.secondary)
+        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
       }
     } icon: {
-      Image(systemName: reference.mediaType.hasPrefix("image/") ? "photo" : "doc")
+      Image(systemName: symbol).font(.title3).symbolRenderingMode(.hierarchical)
+        .foregroundStyle(.secondary)
     }
-    .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+  }
+
+  private var symbol: String {
+    let type = reference.mediaType
+    if type.hasPrefix("image/") { return "photo" }
+    if type.hasPrefix("text/") { return "doc.text" }
+    return type == "application/pdf" ? "doc.richtext" : "doc"
   }
 }
 

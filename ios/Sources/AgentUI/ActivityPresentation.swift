@@ -341,9 +341,9 @@ struct ActivityItemView: View {
             if model.row.tool != nil {
               VStack(alignment: .leading, spacing: 8) { toolDetails }
                 .padding(12)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+                .background(.fill.quaternary, in: Self.detailShape)
                 .overlay {
-                  RoundedRectangle(cornerRadius: 12).strokeBorder(
+                  Self.detailShape.strokeBorder(
                     model.row.tool?.status == .failed
                       ? Color.red.opacity(0.2) : Color.primary.opacity(0.08),
                     lineWidth: 0.5)
@@ -457,6 +457,9 @@ struct ActivityItemView: View {
     return value.durationMs
   }
 
+  private static let detailShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+  private static let shellShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
   private var shellCard: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Shell").font(.callout.weight(.medium)).foregroundStyle(.primary.opacity(0.65))
@@ -496,9 +499,9 @@ struct ActivityItemView: View {
     }
     .padding(16)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+    .background(.fill.tertiary, in: Self.shellShape)
     .overlay {
-      RoundedRectangle(cornerRadius: 16).strokeBorder(
+      Self.shellShape.strokeBorder(
         shellStatus == .failed ? Color.red.opacity(0.2) : Color.primary.opacity(0.08),
         lineWidth: 0.5)
     }
