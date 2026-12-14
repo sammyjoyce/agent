@@ -119,6 +119,10 @@ extension ShapeStyle where Self == AttentionStyle {
   static var attention: AttentionStyle { AttentionStyle() }
 }
 
+extension ShapeStyle where Self == Color {
+  static var supportingText: Color { .primary.opacity(0.7) }
+}
+
 struct HorizontalBlock<Content: View>: View {
   @ViewBuilder let content: Content
   @State private var overflow: Edge.Set = []

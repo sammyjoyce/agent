@@ -10,7 +10,7 @@ struct AttachmentLabel: View {
         Text(
           ByteCountFormatter.string(fromByteCount: Int64(reference.sizeBytes), countStyle: .file)
         )
-        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+        .font(.caption).monospacedDigit().foregroundStyle(.supportingText)
       }
     } icon: {
       Image(systemName: symbol).font(.title3).symbolRenderingMode(.hierarchical)

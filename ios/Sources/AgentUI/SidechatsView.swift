@@ -193,7 +193,7 @@ struct SidechatsListView: View {
           .font(.headline)
           .lineLimit(typeSize.isAccessibilitySize ? 3 : 2)
         if let charter = item.charter, !charter.isEmpty {
-          Text(verbatim: charter).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+          Text(verbatim: charter).font(.subheadline).foregroundStyle(.supportingText).lineLimit(2)
         }
         ViewThatFits(in: .horizontal) {
           HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -213,7 +213,7 @@ struct SidechatsListView: View {
             WorkTime(item.updatedAt, seconds: false)
           }
         }
-        .font(.caption).foregroundStyle(.secondary)
+        .font(.caption).foregroundStyle(.supportingText)
       }
       .padding(.vertical, 2)
     }

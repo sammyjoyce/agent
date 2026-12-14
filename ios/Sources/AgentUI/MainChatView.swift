@@ -705,7 +705,7 @@ public struct MainChatView: View {
           if model.busy {
             HStack(spacing: 8) {
               ProgressView().controlSize(.mini)
-              Text("Working…").font(.footnote).foregroundStyle(.secondary)
+              Text("Working…").font(.footnote).foregroundStyle(.supportingText)
             }.frame(maxWidth: .infinity, alignment: .leading)
               .accessibilityLabel("Beep Boop is working")
           }
@@ -1899,7 +1899,7 @@ struct MessageRow: View {
           maxWidth: isUser && !typeSize.isAccessibilitySize ? 520 : .infinity,
           alignment: isUser ? .trailing : .leading)
       if isUser, let provenance = model.row.provenanceLabel {
-        Text(provenance).font(.caption).foregroundStyle(.secondary)
+        Text(provenance).font(.caption).foregroundStyle(.supportingText)
       }
       if isUser, !badges.isEmpty, !model.receipts.isEmpty,
         model.receipts.map(\.lane) != implied.map({ [$0] })
@@ -1920,7 +1920,7 @@ struct MessageRow: View {
   @ViewBuilder private var receipt: some View {
     let names = model.receipts.map { badges[$0.lane]?.name ?? "a removed coordinator" }
     if let summary = Receipt.summary(model.receipts, names: names) {
-      Text(summary).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+      Text(summary).font(.caption.weight(.medium)).foregroundStyle(.supportingText)
     } else {
       ForEach(model.receipts, id: \.lane) { receipt in
         let badge =
@@ -1973,7 +1973,7 @@ struct MessageRow: View {
   /// What the coordinator reports about processing an input it accepted, apart from its delivery.
   private func workLabel(_ work: InputWorkState) -> some View {
     Label(work.label, systemImage: work.symbol)
-      .font(.caption).foregroundStyle(.secondary)
+      .font(.caption).foregroundStyle(.supportingText)
       .fixedSize(horizontal: false, vertical: true)
   }
   private var isUser: Bool { model.row.role == .user }
@@ -2008,7 +2008,7 @@ struct MessageRow: View {
       } else {
         if let presentation = model.row.presentation {
           Text(presentation.activityTitle()).font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.supportingText)
         }
         if let reply = model.row.replyTo {
           Button {
@@ -2160,7 +2160,7 @@ struct RichMessage: View {
         case .code(let code, let language):
           VStack(alignment: .leading, spacing: 8) {
             if showsCopyButtons || !language.isEmpty {
-              Text(language).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+              Text(language).font(.caption.weight(.medium)).foregroundStyle(.supportingText)
                 .padding(.trailing, copyButtonWidth)
             }
             HorizontalBlock {

@@ -136,7 +136,7 @@ struct WorkCatalogSections: View {
 
   var body: some View {
     Section("Scheduled jobs") {
-      if jobs.isEmpty { Text("No applied scheduled jobs.").foregroundStyle(.secondary) }
+      if jobs.isEmpty { Text("No applied scheduled jobs.").foregroundStyle(.supportingText) }
       ForEach(jobs, id: \.job.id) { status in
         let needsAttention = status.schedules.contains { $0.error != nil }
         NavigationLink {
@@ -146,7 +146,7 @@ struct WorkCatalogSections: View {
             jobGlyph(needsAttention: needsAttention)
             VStack(alignment: .leading, spacing: 5) {
               Text(verbatim: status.job.title).font(.headline)
-              Text(verbatim: status.job.id).font(.caption).foregroundStyle(.secondary)
+              Text(verbatim: status.job.id).font(.caption).foregroundStyle(.supportingText)
               if needsAttention {
                 Text("Needs attention")
                   .font(.footnote.weight(.semibold)).foregroundStyle(.attention)
@@ -160,7 +160,7 @@ struct WorkCatalogSections: View {
       }
     }
     Section("Saved and live conversations") {
-      if conversations.isEmpty { Text("No matching saved work.").foregroundStyle(.secondary) }
+      if conversations.isEmpty { Text("No matching saved work.").foregroundStyle(.supportingText) }
       ForEach(conversations, id: \.conversationId) { item in
         Button {
           inspect(item)
@@ -174,12 +174,12 @@ struct WorkCatalogSections: View {
                 item.agentId == nil
                   ? "Conversation \(item.conversationId)" : "Sub-agent · \(item.conversationId)"
               )
-              .font(.caption).foregroundStyle(.secondary)
+              .font(.caption).foregroundStyle(.supportingText)
               if let host = item.host {
-                Text(verbatim: host).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: host).font(.caption).foregroundStyle(.supportingText)
               }
               if let updated = item.updatedAt {
-                WorkTime(updated, seconds: false).font(.caption).foregroundStyle(.secondary)
+                WorkTime(updated, seconds: false).font(.caption).foregroundStyle(.supportingText)
               }
             }
             Spacer(minLength: 0)
@@ -204,11 +204,11 @@ struct WorkCatalogSections: View {
     let next = WorkTime(status.schedules.compactMap(\.nextAt).min(), seconds: false)
     ViewThatFits(in: .horizontal) {
       HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Text("Next").foregroundStyle(.secondary)
+        Text("Next").foregroundStyle(.supportingText)
         next.lineLimit(1)
       }
       VStack(alignment: .leading, spacing: 2) {
-        Text("Next").foregroundStyle(.secondary)
+        Text("Next").foregroundStyle(.supportingText)
         next.fixedSize(horizontal: false, vertical: true)
       }
     }

@@ -147,7 +147,7 @@ private struct DreamsSummaryRow: View {
       }
       coverage
         .font(.footnote)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.supportingText)
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 6) {
           Text(Self.formatEpoch(item.windowEndMs))
@@ -161,7 +161,7 @@ private struct DreamsSummaryRow: View {
         }
       }
       .font(.caption)
-      .foregroundStyle(.secondary)
+      .foregroundStyle(.supportingText)
       .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.vertical, 2)
@@ -227,6 +227,7 @@ struct DreamsDetailView: View {
         Section("Status") {
           LabeledContent("Run") {
             Text(verbatim: detail.run).font(.caption.monospacedDigit())
+              .foregroundStyle(.supportingText)
               .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
           }
           LabeledContent("Outcome", value: detail.outcomeLabel)

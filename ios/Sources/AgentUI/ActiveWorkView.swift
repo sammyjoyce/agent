@@ -204,7 +204,7 @@ struct ActiveWorkSheet: View {
                 "\(summary.omittedCount) older nested tasks omitted by the coordinator graph limit."
               )
               .font(.footnote)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(.supportingText)
             }
           }
         }
@@ -387,7 +387,7 @@ private struct ActiveWorkRowContent: View {
             .font(.footnote)
             .foregroundStyle(
               row.item.status == .waitingOwner
-                ? AnyShapeStyle(.attention) : AnyShapeStyle(.secondary)
+                ? AnyShapeStyle(.attention) : AnyShapeStyle(.supportingText)
             )
             .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
         }
@@ -405,7 +405,7 @@ private struct ActiveWorkRowContent: View {
         if let elapsed = Self.elapsedString(startedAtMs: startedAt, now: context.date) {
           Text(elapsed)
             .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.supportingText)
         }
       }
     }
@@ -435,7 +435,7 @@ private struct ActiveWorkChildRowContent: View {
         if let detail = child.detail ?? child.host, !detail.isEmpty {
           Text(detail)
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.supportingText)
             .lineLimit(2)
         }
       }

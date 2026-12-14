@@ -175,10 +175,10 @@ struct ActivityGroupView: View {
         HStack(spacing: 8) {
           ActivityStatus(status: group.status)
           Text(group.summary).lineLimit(2).multilineTextAlignment(.leading)
-            .foregroundStyle(group.failed ? .primary : .secondary)
+            .foregroundStyle(group.failed ? Color.primary : .supportingText)
           Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
         }
-        .font(.footnote).foregroundStyle(.secondary)
+        .font(.footnote).foregroundStyle(.supportingText)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
       }
       .buttonStyle(.plain).accessibilityIdentifier(group.id)
@@ -741,7 +741,7 @@ private struct ToolText: View {
         Label(title, systemImage: "exclamationmark.circle")
           .font(.caption.weight(.medium)).foregroundStyle(.red)
       } else {
-        Text(title).font(.caption).foregroundStyle(.secondary)
+        Text(title).font(.caption).foregroundStyle(.supportingText)
       }
       HorizontalBlock {
         Text(text).font(.system(.caption, design: .monospaced)).messageTextSelection()
