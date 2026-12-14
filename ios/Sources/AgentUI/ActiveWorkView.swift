@@ -76,15 +76,28 @@ private struct ActiveWorkInspectionTarget: Identifiable {
 struct ActiveWorkStrip: View {
   let summary: ActiveWorkSummary
   let action: () -> Void
-  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     Button(action: action) {
       HStack(spacing: 10) {
-        ActiveWorkStatusGlyph(status: summary.leadingStatus).accessibilityHidden(true)
-        counts.foregroundStyle(.primary).multilineTextAlignment(.leading)
-          .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-          .accessibilityLabel(summary.stripText)
+        ActiveWorkStatusGlyph(status: summary.leadingStatus)
+          .accessibilityHidden(true)
+          .animation(reduceMotion ? nil : ChatMotion.control, value: summary.leadingStatus)
+        ViewThatFits(in: .vertical) {
+          counts.fixedSize(horizontal: false, vertical: true)
+          if let first = summary.stripParts.first(where: { $0.needsOwner })
+            ?? summary.stripParts.first
+          {
+            Text(first.text).fontWeight(.semibold)
+              .foregroundStyle(
+                first.needsOwner ? AnyShapeStyle(.attention) : AnyShapeStyle(.primary))
+          }
+        }
+        .foregroundStyle(.primary).multilineTextAlignment(.leading)
+        .contentTransition(reduceMotion ? .identity : .numericText())
+        .animation(reduceMotion ? nil : ChatMotion.context, value: summary.stripText)
+        .accessibilityLabel(summary.stripText)
         Spacer(minLength: 4)
         Image(systemName: "chevron.right")
           .font(.caption.weight(.semibold))
@@ -148,6 +161,7 @@ struct ActiveWorkSheet: View {
   var openSidechat: ((ProfileID, String) -> Void)? = nil
   let respond: (WorkResponseTarget) -> Void
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State private var inspection: ActiveWorkInspectionTarget?
   @State private var detent: PresentationDetent
 
@@ -206,7 +220,10 @@ struct ActiveWorkSheet: View {
       }
       .accessibilityIdentifier("activeWorkSheet")
     }
-    .presentationDetents([.medium, .large], selection: $detent)
+    .presentationDetents(
+      typeSize.isAccessibilitySize ? [.large] : [.medium, .large],
+      selection: typeSize.isAccessibilitySize ? .constant(.large) : $detent
+    )
     .presentationDragIndicator(.visible)
     .sheet(item: $inspection) { target in
       ConversationInspectionView(owner: model, lane: target.lane, initial: target.conversation)
@@ -289,7 +306,8 @@ private struct ActiveWorkRowButtons: View {
     if let target {
       Button("Respond", systemImage: "arrowshape.turn.up.left.fill") { respond(target) }
         .font(.subheadline.weight(.semibold))
-        .mainActionButtonStyle().buttonBorderShape(.capsule)
+        .buttonStyle(.bordered).buttonBorderShape(.capsule)
+        .frame(minHeight: 44)
         .disabled(!responseEnabled)
         .help("Respond in chat")
         .accessibilityLabel("Respond in chat")

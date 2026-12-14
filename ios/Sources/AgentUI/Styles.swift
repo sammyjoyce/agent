@@ -2,6 +2,16 @@ import SwiftUI
 
 private let statusLineInset: CGFloat = 14
 
+// Respond: accept target -> reveal context under the sheet -> dismiss -> focus onDismiss.
+// Dictate: touch down -> follow the live level -> transcribe -> return to the editor.
+@MainActor enum ChatMotion {
+  static let control = Animation.snappy(duration: 0.22)
+  static let context = Animation.spring(duration: 0.3, bounce: 0.08)
+  static let scroll = Animation.smooth(duration: 0.34)
+  static let contextEntrance = AnyTransition.offset(y: 6).combined(with: .opacity).animation(
+    context)
+}
+
 extension View {
   /// Both system materials follow Reduce Transparency and Increase Contrast.
   @ViewBuilder
@@ -107,6 +117,35 @@ struct AttentionStyle: ShapeStyle {
 
 extension ShapeStyle where Self == AttentionStyle {
   static var attention: AttentionStyle { AttentionStyle() }
+}
+
+struct HorizontalBlock<Content: View>: View {
+  @ViewBuilder let content: Content
+  @State private var overflow: Edge.Set = []
+
+  var body: some View {
+    ScrollView(.horizontal) { content }
+      .onScrollGeometryChange(for: Edge.Set.self) { geometry in
+        var edges: Edge.Set = []
+        if geometry.visibleRect.minX > 1 { edges.insert(.leading) }
+        if geometry.visibleRect.maxX < geometry.contentSize.width - 1 { edges.insert(.trailing) }
+        return edges
+      } action: { _, edges in
+        overflow = edges
+      }
+      .mask {
+        HStack(spacing: 0) {
+          if overflow.contains(.leading) { fade(from: .trailing, to: .leading) }
+          Rectangle()
+          if overflow.contains(.trailing) { fade(from: .leading, to: .trailing) }
+        }
+      }
+  }
+
+  private func fade(from start: UnitPoint, to end: UnitPoint) -> some View {
+    LinearGradient(colors: [.black, .clear], startPoint: start, endPoint: end)
+      .frame(width: 20)
+  }
 }
 
 struct TagLabel: View {

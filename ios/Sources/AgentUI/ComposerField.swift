@@ -15,7 +15,6 @@
       let removable: Bool
     }
     static let inset = UIEdgeInsets(top: 11, left: 2, bottom: 11, right: 2)
-    static let maximumLines: CGFloat = 6
 
     /// Match the editor's actual body font at its environment's content size, not the controls'
     /// fixed 44pt targets (a single line is taller than those at accessibility sizes).
@@ -43,6 +42,7 @@
 
     let text: String
     let placeholder: String
+    let compactPlaceholder: String
     let chip: Chip?
     /// Send clears this field's own buffer through it, in the event that takes the text.
     let editor: ComposerEditor
@@ -110,7 +110,10 @@
       } else {
         view.clearProvisional()
       }
-      view.placeholder.text = placeholder
+      view.spokenPlaceholder = placeholder
+      view.placeholder.text =
+        context.environment.dynamicTypeSize.isAccessibilitySize
+        ? compactPlaceholder : placeholder
       view.placeholder.isHidden = !view.text.isEmpty
       // SwiftUI's `disabled` reaches a UIKit view only through the environment.
       view.isEditable = context.environment.isEnabled
@@ -148,11 +151,8 @@
       -> CGSize?
     {
       guard let width = proposal.width, width.isFinite else { return nil }
-      let view = box.draft
-      let fitting = box.fittingHeight(width: width)
-      let limit =
-        (view.font?.lineHeight ?? 0) * Self.maximumLines + Self.inset.top + Self.inset.bottom
-      return CGSize(width: width, height: min(fitting, limit))
+      let height = min(box.fittingHeight(width: width), box.draft.maximumHeight)
+      return CGSize(width: width, height: height)
     }
 
     /// The draft and its chip in one box that clips them, so the chip takes a tap only where it is
@@ -264,10 +264,7 @@
         let fitting = draft.sizeThatFits(
           CGSize(width: bounds.width, height: .greatestFiniteMagnitude)
         ).height
-        let limit =
-          (draft.font?.lineHeight ?? 0) * ComposerField.maximumLines
-          + ComposerField.inset.top + ComposerField.inset.bottom
-        let scrolling = fitting > limit
+        let scrolling = fitting > draft.maximumHeight
         if draft.isScrollEnabled != scrolling {
           draft.isScrollEnabled = scrolling
           if scrolling && draft.isFirstResponder {
@@ -293,6 +290,14 @@
         case above(CGFloat)
       }
       let placeholder = UILabel()
+      var spokenPlaceholder = ""
+
+      var maximumHeight: CGFloat {
+        let lines: CGFloat =
+          traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? 3 : 6
+        return (font?.lineHeight ?? 0) * lines + ComposerField.inset.top
+          + ComposerField.inset.bottom
+      }
       var locked = false
       override func insertText(_ text: String) { if !locked { super.insertText(text) } }
       override func deleteBackward() { if !locked { super.deleteBackward() } }
@@ -427,7 +432,7 @@
       /// no placeholder of its own to report.
       override var accessibilityValue: String? {
         get {
-          if draft.isEmpty { return placeholder.text }
+          if draft.isEmpty { return spokenPlaceholder }
           return provisional == nil ? super.accessibilityValue : draft
         }
         set { super.accessibilityValue = newValue }

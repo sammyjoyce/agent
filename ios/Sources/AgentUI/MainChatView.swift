@@ -35,7 +35,7 @@ private struct SidechatSeedTarget: Identifiable, Equatable {
 
 private enum PresentedSheet: Identifiable, Equatable {
   case settings
-  case sourceDetails
+  case sourceDetails(ProfileID)
   case activeWork
   case sidechatSettings
   case seedSidechat(SidechatSeedTarget)
@@ -43,7 +43,7 @@ private enum PresentedSheet: Identifiable, Equatable {
   var id: String {
     switch self {
     case .settings: "settings"
-    case .sourceDetails: "sourceDetails"
+    case .sourceDetails(let lane): "sourceDetails-\(lane)"
     case .activeWork: "activeWork"
     case .sidechatSettings: "sidechatSettings"
     case .seedSidechat(let target): "seedSidechat-\(target.id.uuidString)"
@@ -212,18 +212,18 @@ public struct MainChatView: View {
         ForEach(model.sourceReports.filter { model.scope.shows($0.id) && $0.warning != nil }) {
           report in
           Button {
-            presentedSheet = .sourceDetails
+            presentedSheet = .sourceDetails(report.id)
           } label: {
             HStack(spacing: 10) {
-              Label {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .controlGlyph(.body).foregroundStyle(.attention).frame(width: 24)
+              Group {
                 model.namesLanes
                   ? badge(report.id).title + Text(" \(report.warning ?? "")")
                   : Text(report.warning ?? "")
-              } icon: {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
               }
               .multilineTextAlignment(.leading)
-              Spacer(minLength: 8)
+              Spacer(minLength: 4)
               Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
             }
@@ -369,9 +369,9 @@ public struct MainChatView: View {
         switch sheet {
         case .settings:
           connectionSettings
-        case .sourceDetails:
+        case .sourceDetails(let lane):
           NavigationStack {
-            SourceDetailsView(model: model)
+            SourceDetailsView(model: model, preferredLane: lane)
               .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                   Button("Done") { presentedSheet = nil }
@@ -754,10 +754,8 @@ public struct MainChatView: View {
             })
           else { break }
           followsLatest = false
-          if reduceMotion {
+          withAnimation(reduceMotion ? nil : ChatMotion.scroll) {
             scroll.scrollTo(target.id, anchor: .center)
-          } else {
-            withAnimation { scroll.scrollTo(target.id, anchor: .center) }
           }
         }
         if !Task.isCancelled { historyRequest = nil }
@@ -838,12 +836,8 @@ public struct MainChatView: View {
                 jumpsToLatest += 1
                 followsLatest = true
                 historyRequest = .latest(UUID(), scope: model.scope)
-                if reduceMotion {
+                withAnimation(reduceMotion ? nil : ChatMotion.scroll) {
                   scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom)
-                } else {
-                  withAnimation {
-                    scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom)
-                  }
                 }
               }
               .accessibilityIdentifier("latest-messages")
@@ -1000,6 +994,7 @@ public struct MainChatView: View {
     .concentricBackground(.fill.quaternary, fallbackRadius: Self.composerInnerRadius)
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier(id)
+    .transition(reduceMotion ? .identity : ChatMotion.contextEntrance)
   }
   /// Half of a 44-point control plus the padding around it.
   private static let composerRadius: CGFloat = 27
@@ -1175,8 +1170,8 @@ public struct MainChatView: View {
               } else {
                 Image(systemName: showsStop ? "stop.fill" : "arrow.up")
                   .font(.system(size: 15, weight: .semibold))
-                  .contentTransition(.symbolEffect(.replace))
-                  .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: showsStop)
+                  .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                  .animation(reduceMotion ? nil : ChatMotion.control, value: showsStop)
               }
             }
             // Fixed colors, because glass draws a `.primary` fill as a translucent one.
@@ -1233,6 +1228,7 @@ public struct MainChatView: View {
     private var draftField: some View {
       ComposerField(
         text: model.draft, placeholder: placeholder,
+        compactPlaceholder: model.mode == .steer ? "Message" : "Follow-up",
         chip: model.shownChip.map {
           let badge = badge($0)
           return .init(
@@ -2167,7 +2163,7 @@ struct RichMessage: View {
               Text(language).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 .padding(.trailing, copyButtonWidth)
             }
-            ScrollView(.horizontal) {
+            HorizontalBlock {
               Text(code).font(.system(.callout, design: .monospaced)).messageTextSelection()
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -2177,7 +2173,7 @@ struct RichMessage: View {
           }
           .padding(12).background(.fill.quaternary, in: Self.blockShape)
         case .table(let rows):
-          ScrollView(.horizontal) {
+          HorizontalBlock {
             Grid(alignment: .topLeading, horizontalSpacing: columnSpacing, verticalSpacing: 10) {
               ForEach(rows.indices, id: \.self) { row in
                 GridRow {

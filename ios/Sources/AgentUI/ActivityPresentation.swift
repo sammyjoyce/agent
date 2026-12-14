@@ -284,7 +284,7 @@ private struct ActivityStatus: View {
         Image(systemName: "text.alignleft").foregroundStyle(.secondary)
       }
     }
-    .font(.caption).frame(width: 18, height: 18)
+    .controlGlyph(.caption).frame(width: 18, height: 18)
     .accessibilityLabel(status?.rawValue.capitalized ?? "Activity")
   }
 }
@@ -313,8 +313,8 @@ struct ActivityItemView: View {
           Image(
             systemName: model.row.presentation?.activitySymbol ?? (isShell ? "terminal" : "wrench")
           )
-          .font(.callout).frame(width: 20).accessibilityHidden(true)
-          Text(title).lineLimit(1).truncationMode(.tail).multilineTextAlignment(.leading)
+          .controlGlyph(.callout).frame(width: 24).accessibilityHidden(true)
+          Text(title).lineLimit(2).multilineTextAlignment(.leading)
             .font(.callout)
           Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
         }
@@ -326,7 +326,7 @@ struct ActivityItemView: View {
       .accessibilityValue(expanded ? "Expanded" : "Collapsed")
       if expanded {
         if isShell {
-          shellCard.padding(.leading, 26).padding(.bottom, 8)
+          shellCard.padding(.leading, 32).padding(.bottom, 8)
         } else {
           VStack(alignment: .leading, spacing: 8) {
             presentationDetails
@@ -350,7 +350,7 @@ struct ActivityItemView: View {
                 }
             }
           }
-          .padding(.leading, 26).padding(.bottom, 8)
+          .padding(.leading, 32).padding(.bottom, 8)
         }
       }
     }
@@ -743,7 +743,7 @@ private struct ToolText: View {
       } else {
         Text(title).font(.caption).foregroundStyle(.secondary)
       }
-      ScrollView(.horizontal) {
+      HorizontalBlock {
         Text(text).font(.system(.caption, design: .monospaced)).messageTextSelection()
           .fixedSize(horizontal: true, vertical: false)
       }
