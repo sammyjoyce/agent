@@ -24,7 +24,7 @@ actor InteractionPeer {
   private var working = false
   private var streamsOnSubmit = false
   private var commandValues: [SlashCommand] = []
-  private var servedJobs: [ScheduledJobStatus] = []
+  private var servedJobs: [ScheduledJobStatus]?
   private var activeWorkSnapshot: TaskGraphSnapshot?
   private var inspectedConversations: [String: [HistoryMessage]] = [:]
   private var uploads: [String: Data] = [:]
@@ -243,7 +243,7 @@ actor InteractionPeer {
               inputOrigins: settingsValue == nil && origins == nil ? nil : true,
               model: "fixture/model",
               sidechats: sidechatsAdvertised,
-              workInspection: servedJobs.isEmpty && inspectedConversations.isEmpty ? nil : true,
+              workInspection: servedJobs == nil && inspectedConversations.isEmpty ? nil : true,
               working: working)), to: socket)
         try await emitHistory(try XCTUnwrap(initial), to: socket)
         if let activeWorkSnapshot {
@@ -312,12 +312,12 @@ actor InteractionPeer {
                   dataBase64: file.subdata(in: chunk.offset..<end).base64EncodedString(),
                   nextOffset: end < file.count ? end : nil)))), to: socket)
         try await emit(.done, to: socket)
-      case .jobs(let request) where !servedJobs.isEmpty:
-        try await emit(jobStatus(request.jobId), to: socket)
+      case .jobs(let request):
+        if let servedJobs { try await emit(jobStatus(request.jobId, in: servedJobs), to: socket) }
         try await emit(.done, to: socket)
       case .retryJob(let request):
         retried.append(request.jobId)
-        if !servedJobs.isEmpty { try await emit(jobStatus(request.jobId), to: socket) }
+        if let servedJobs { try await emit(jobStatus(request.jobId, in: servedJobs), to: socket) }
         try await emit(.done, to: socket)
       case .submit(let request):
         submitCount += 1
@@ -487,11 +487,11 @@ actor InteractionPeer {
       // Client cancellation owns closing both observers and history requests.
     }
   }
-  private func jobStatus(_ id: String?) -> NativeEvent {
+  private func jobStatus(_ id: String?, in jobs: [ScheduledJobStatus]) -> NativeEvent {
     guard let id else {
-      return .notice(.init(jobStatus: .list(.init(jobs: servedJobs)), text: "Scheduled jobs"))
+      return .notice(.init(jobStatus: .list(.init(jobs: jobs)), text: "Scheduled jobs"))
     }
-    guard let job = servedJobs.first(where: { $0.job.id == id }) else {
+    guard let job = jobs.first(where: { $0.job.id == id }) else {
       return .failure(.init(message: "Invented: no scheduled job \(id)"))
     }
     return .notice(.init(jobStatus: .detail(.init(job: job)), text: job.job.title))

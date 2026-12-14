@@ -87,7 +87,11 @@ final class ScreenshotTourTests: XCTestCase {
     let send = app.buttons["Send message"]
     try await capture("05-composer-multiline", after: [banner, keyboard, send])
     XCTAssertTrue(send.isHittable)
-    XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY)
+    let assistant = app.otherElements["SystemInputAssistantView"]
+    let top =
+      assistant.exists && !assistant.frame.isEmpty
+      ? min(assistant.frame.minY, keyboard.frame.minY) : keyboard.frame.minY
+    XCTAssertLessThanOrEqual(send.frame.maxY, top)
   }
 
   func testDictationListening() async throws {
@@ -397,14 +401,14 @@ final class ScreenshotTourTests: XCTestCase {
   func testStressNoJobs() async throws {
     let peer = InteractionPeer()
     await peer.history()
-    // An inspectable conversation advertises Jobs and work while no job is served.
-    await peer.serveInspection("conv-unused", messages: [])
+    await peer.serve(jobs: [])
     let app = try await launch([peer])
     app.buttons["Connection"].tap()
     let link = app.buttons["Jobs and work"]
     XCTAssertTrue(link.waitForExistence(timeout: 10), app.debugDescription)
     link.tap()
     try await capture("s06-jobs-empty", after: [app.staticTexts["No applied scheduled jobs."]])
+    XCTAssertFalse(app.descendants(matching: .any)["workReadError"].exists)
   }
 
   func testStressLongNames() async throws {
