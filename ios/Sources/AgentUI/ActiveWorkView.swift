@@ -307,10 +307,14 @@ private struct ActiveWorkRowButtons: View {
       Button {
         respond(target)
       } label: {
-        Label("Respond", systemImage: "arrowshape.turn.up.left.fill")
-          .font(.subheadline.weight(.semibold))
-          .frame(minWidth: 48, minHeight: 48)
-          .contentShape(Rectangle())
+        Label {
+          Text("Respond").foregroundStyle(Color.primary)
+        } icon: {
+          Image(systemName: "arrowshape.turn.up.left.fill")
+        }
+        .font(.subheadline.weight(.semibold))
+        .frame(minWidth: 48, minHeight: 48)
+        .contentShape(Rectangle())
       }
       .buttonStyle(.borderless)
       .disabled(!responseEnabled)

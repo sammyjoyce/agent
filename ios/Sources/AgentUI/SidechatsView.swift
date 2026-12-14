@@ -109,7 +109,7 @@ struct SidechatsListView: View {
               Text("Create a standing topic to keep long-running work organized.")
             } actions: {
               Button("Create a side chat") { creating = true }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(.primary)
                 .disabled(!model.sidechatsReady(selectedLane))
             }
           }

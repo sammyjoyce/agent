@@ -598,8 +598,8 @@ public struct MainChatView: View {
             .foregroundStyle(.secondary).accessibilityHidden(true)
         }
         (model.namesLanes
-          ? badge(profile.id).title + Text(" \(state.message)").foregroundStyle(.secondary)
-          : Text(state.message).foregroundStyle(.secondary))
+          ? badge(profile.id).title + Text(" \(state.message)")
+          : Text(state.message))
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityLabel("\(profile.name.description). \(state.message)")
