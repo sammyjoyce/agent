@@ -208,6 +208,12 @@ final class ScreenshotTourTests: XCTestCase {
     try await capture(
       "17-sources",
       after: [app.navigationBars["Sources"], text(containing: "family-calendar", in: app)])
+    let account = text(containing: "family-calendar", in: app).frame
+    let status = text(containing: "Unavailable", in: app).frame
+    let checked = text(containing: "Last checked", in: app).frame
+    XCTAssertLessThan(
+      checked.midY - status.midY, 2 * (status.midY - account.midY),
+      "The warning should not leave a blank row before the check time")
     let diagnostic = text(beginning: "Calendar export returned 403", in: app)
     let window = app.windows.firstMatch
     for _ in 0..<4 where !onScreen(diagnostic, app: app) {

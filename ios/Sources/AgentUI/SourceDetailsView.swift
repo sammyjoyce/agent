@@ -43,8 +43,11 @@ struct SourceDetailsView: View {
     }
     if state.coverage.diagnostic != nil {
       LabeledContent("Status") {
-        Label(state.statusLabel, systemImage: "exclamationmark.triangle.fill")
-          .fontWeight(.medium).foregroundStyle(.attention)
+        HStack(spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true)
+          Text(state.statusLabel)
+        }
+        .fontWeight(.medium).foregroundStyle(.attention)
       }
     } else {
       LabeledContent("Status", value: state.statusLabel)
