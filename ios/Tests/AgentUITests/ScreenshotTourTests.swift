@@ -290,6 +290,12 @@ final class ScreenshotTourTests: XCTestCase {
     settings.name = "accessibility-settings"
     settings.lifetime = .keepAlways
     add(settings)
+
+    await peer.holdObservations()
+    await peer.dropObserver()
+    try await capture(
+      "28-single-connection-banner", after: [app.otherElements["connectionStatusBanner"]])
+    await peer.releaseObservations()
   }
 
   func testTwoCoordinators() async throws {

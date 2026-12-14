@@ -140,9 +140,15 @@ final class AgentUITests: XCTestCase {
     app.buttons["Steer"].tap()
     replace(composer, with: "Synthetic draft kept safely offline.")
     XCTAssertFalse(app.buttons["Send message"].isEnabled)
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+    let menu = app.buttons["composerMenu"]
+    XCTAssertLessThanOrEqual(menu.frame.maxY, keyboard.frame.minY)
     capture("offline-composer-keyboard", app: app)
-    app.buttons["composerMenu"].tap()
-    app.buttons["Follow-up"].tap()
+    menu.tap()
+    let followUp = app.buttons["Follow-up"]
+    XCTAssertTrue(followUp.waitForExistence(timeout: 5))
+    followUp.tap()
     XCTAssertFalse(app.buttons["Queue follow-up"].isEnabled)
     XCTAssertEqual(composer.value as? String, "Synthetic draft kept safely offline.")
     capture("offline-follow-up", app: app)
