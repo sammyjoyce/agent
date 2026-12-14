@@ -140,9 +140,15 @@ final class AgentUITests: XCTestCase {
     app.buttons["Steer"].tap()
     replace(composer, with: "Synthetic draft kept safely offline.")
     XCTAssertFalse(app.buttons["Send message"].isEnabled)
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+    let menu = app.buttons["composerMenu"]
+    XCTAssertLessThanOrEqual(menu.frame.maxY, keyboard.frame.minY)
     capture("offline-composer-keyboard", app: app)
-    app.buttons["composerMenu"].tap()
-    app.buttons["Follow-up"].tap()
+    menu.tap()
+    let followUp = app.buttons["Follow-up"]
+    XCTAssertTrue(followUp.waitForExistence(timeout: 5))
+    followUp.tap()
     XCTAssertFalse(app.buttons["Queue follow-up"].isEnabled)
     XCTAssertEqual(composer.value as? String, "Synthetic draft kept safely offline.")
     capture("offline-follow-up", app: app)
@@ -365,7 +371,11 @@ final class AgentUITests: XCTestCase {
     composer.typeText("Abc")
     let voiceOver = try enableVoiceOver()
     defer { try? voiceOver.disable() }
-    let typed = try voiceOver.currentSpeech().utterance
+    // iOS 27.3 can report "Keyboard visible" instead of the focused element's speech.
+    // Check the starting focus by walking one stop back, then read the draft on return.
+    let previous = try voiceOver.moveBackward().utterance
+    XCTAssertTrue(previous.hasPrefix("Paste images"), previous)
+    let typed = try voiceOver.moveForward().utterance
     XCTAssertTrue(typed.contains("Message the coordinator Text field Is editing Abc"), typed)
   }
 

@@ -1307,8 +1307,6 @@
           @MainActor (ChatModel, ComposerField.DraftBox, CoordinatorProfile)
           async throws -> Void
       ) async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
         let work = CoordinatorProfile(
           name: try TagName("Work"), address: try CoordinatorAddress(host: "100.64.1.2"))
         let personal = CoordinatorProfile(
@@ -1316,7 +1314,6 @@
         let model = ChatModel()
         model.profiles = [work, personal]
         for profile in model.profiles {
-          let directory = ProfileDirectory(profile.id, applicationSupport: root, caches: root)
           model.attach(Lane(id: profile.id, session: nil))
         }
         let defaults = TestPreferences()
@@ -2250,7 +2247,9 @@
           try await Task.sleep(for: .milliseconds(200))
           field.insertText("Invented one line")
           try await Task.sleep(for: .milliseconds(300))
-          func inkSpan(top: CGFloat, bottom: CGFloat) throws -> (minX: CGFloat, maxX: CGFloat) {
+          @MainActor func inkSpan(top: CGFloat, bottom: CGFloat) throws -> (
+            minX: CGFloat, maxX: CGFloat
+          ) {
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             let image = UIGraphicsImageRenderer(bounds: field.bounds, format: format).image { _ in
@@ -2278,7 +2277,7 @@
             return span
           }
           /// Where TextKit puts the first line, which is where a tap or the caret finds it.
-          func laidOut() throws -> CGFloat {
+          @MainActor func laidOut() throws -> CGFloat {
             let layout = try #require(field.textLayoutManager)
             var starts: [CGFloat] = []
             layout.enumerateTextLayoutFragments(

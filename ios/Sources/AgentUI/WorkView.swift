@@ -127,6 +127,7 @@ private struct WorkNotConnected: View {
 }
 
 struct WorkCatalogSections: View {
+  private static let glyphWidth: CGFloat = 28
   let model: ChatModel
   let lane: ProfileID
   let jobs: [ScheduledJobStatus]
@@ -135,23 +136,23 @@ struct WorkCatalogSections: View {
 
   var body: some View {
     Section("Scheduled jobs") {
-      if jobs.isEmpty { Text("No applied scheduled jobs.").foregroundStyle(.secondary) }
+      if jobs.isEmpty { Text("No applied scheduled jobs.").foregroundStyle(.supportingText) }
       ForEach(jobs, id: \.job.id) { status in
+        let needsAttention = status.schedules.contains { $0.error != nil }
         NavigationLink {
           JobDetailView(jobID: status.job.id, model: model, lane: lane)
         } label: {
-          VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: status.job.title).font(.headline)
-            Text(verbatim: status.job.id).font(.caption).foregroundStyle(.secondary)
-            if status.schedules.contains(where: { $0.error != nil }) {
-              Label("Needs attention", systemImage: "exclamationmark.triangle")
-                .font(.callout).foregroundStyle(.orange)
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
+            jobGlyph(needsAttention: needsAttention)
+            VStack(alignment: .leading, spacing: 5) {
+              Text(verbatim: status.job.title).font(.headline)
+              Text(verbatim: status.job.id).font(.caption).foregroundStyle(.supportingText)
+              if needsAttention {
+                Text("Needs attention")
+                  .font(.footnote.weight(.semibold)).foregroundStyle(.attention)
+              }
+              nextRun(status)
             }
-            HStack {
-              Text("Next").foregroundStyle(.secondary)
-              WorkTime(status.schedules.compactMap(\.nextAt).min())
-            }
-            .font(.caption)
           }
         }
         .accessibilityIdentifier("job-\(status.job.id)")
@@ -159,36 +160,60 @@ struct WorkCatalogSections: View {
       }
     }
     Section("Saved and live conversations") {
-      if conversations.isEmpty { Text("No matching saved work.").foregroundStyle(.secondary) }
+      if conversations.isEmpty { Text("No matching saved work.").foregroundStyle(.supportingText) }
       ForEach(conversations, id: \.conversationId) { item in
         Button {
           inspect(item)
         } label: {
-          HStack(alignment: .top, spacing: 12) {
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
             Image(systemName: item.agentId == nil ? "bubble.left.and.bubble.right" : "person.2")
-              .foregroundStyle(.tint)
+              .controlGlyph(.body).foregroundStyle(.secondary).frame(width: Self.glyphWidth)
             VStack(alignment: .leading, spacing: 5) {
               Text(verbatim: item.title).font(.headline).foregroundStyle(.primary)
               Text(
                 item.agentId == nil
                   ? "Conversation \(item.conversationId)" : "Sub-agent · \(item.conversationId)"
               )
-              .font(.caption).foregroundStyle(.secondary)
+              .font(.caption).foregroundStyle(.supportingText)
               if let host = item.host {
-                Text(verbatim: host).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: host).font(.caption).foregroundStyle(.supportingText)
               }
               if let updated = item.updatedAt {
-                WorkTime(updated).font(.caption).foregroundStyle(.secondary)
+                WorkTime(updated, seconds: false).font(.caption).foregroundStyle(.supportingText)
               }
             }
             Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+              .foregroundStyle(.tertiary)
           }
+          .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier("work-\(item.conversationId)")
       }
     }
   }
 
+  private func jobGlyph(needsAttention: Bool) -> some View {
+    Image(systemName: needsAttention ? "exclamationmark.triangle.fill" : "calendar.badge.clock")
+      .controlGlyph(.body)
+      .foregroundStyle(needsAttention ? AnyShapeStyle(.attention) : AnyShapeStyle(.secondary))
+      .frame(width: Self.glyphWidth)
+      .accessibilityHidden(true)
+  }
+
+  @ViewBuilder private func nextRun(_ status: ScheduledJobStatus) -> some View {
+    let next = WorkTime(status.schedules.compactMap(\.nextAt).min(), seconds: false)
+    ViewThatFits(in: .horizontal) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Text("Next").foregroundStyle(.supportingText)
+        next.lineLimit(1)
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Next").foregroundStyle(.supportingText)
+        next.fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .font(.caption)
+  }
 }
 
 struct JobDetailView: View {
@@ -422,12 +447,17 @@ extension JobExecutionState {
 
 struct WorkTime: View {
   let milliseconds: Int?
-  init(_ milliseconds: Int?) { self.milliseconds = milliseconds }
+  /// A page of one job shows seconds, because its runs can lie seconds apart. A list does not.
+  let seconds: Bool
+  init(_ milliseconds: Int?, seconds: Bool = true) {
+    self.milliseconds = milliseconds
+    self.seconds = seconds
+  }
   var body: some View {
     if let milliseconds {
       Text(
         Date(timeIntervalSince1970: Double(milliseconds) / 1000).formatted(
-          date: .abbreviated, time: .standard))
+          date: .abbreviated, time: seconds ? .standard : .shortened))
     } else {
       Text("Unknown").foregroundStyle(.secondary)
     }

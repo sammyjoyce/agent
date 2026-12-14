@@ -33,7 +33,7 @@ struct QuotedMessageBar<Trailing: View>: View {
       VStack(alignment: .leading, spacing: 2) {
         Text(heading)
           .font(headingFont)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(.primary)
         if !excerpt.isEmpty {
           Text(excerpt)
             .font(.caption)
@@ -46,7 +46,7 @@ struct QuotedMessageBar<Trailing: View>: View {
       // An overlay is offered the size of the text. A shape beside the text in the stack would
       // take every height that the container offers.
       .overlay(alignment: .leading) {
-        RoundedRectangle(cornerRadius: 2)
+        Capsule()
           .fill(accentColor)
           .frame(width: 3)
       }

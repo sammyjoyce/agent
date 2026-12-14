@@ -217,6 +217,59 @@ final class ScopeInteractionTests: XCTestCase {
     field.typeText(text)
   }
 
+  func testSwipingAWaitingRequestOpensTheRightChatWithoutSending() async throws {
+    let request = ActiveWorkItem(
+      conversationId: "orchard", detail: "Choose a date", id: "task:orchard", isJob: false,
+      startedAt: 10, status: .waitingOwner, taskId: "orchard", title: "Orchard visit")
+    let (app, work, personal) = try await launch { _, personal in
+      await personal.serveActiveWork(
+        .init(conversations: [], nodes: [], omitted: 0, work: [request]))
+    }
+    let strip = app.buttons["activeWorkStrip"]
+    XCTAssertTrue(strip.waitForExistence(timeout: 5))
+    strip.tap()
+    let title = app.staticTexts["Orchard visit"]
+    XCTAssertTrue(title.waitForExistence(timeout: 5))
+    let respond = app.buttons["Respond in chat"]
+    XCTAssertTrue(respond.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    XCTAssertGreaterThanOrEqual(respond.frame.height, 44)
+    title.swipeLeft()
+    let swipeAction = app.buttons["Respond"]
+    XCTAssertTrue(swipeAction.waitForExistence(timeout: 5))
+    swipeAction.tap()
+    let banner = app.otherElements["workResponseBanner"]
+    XCTAssertTrue(banner.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertTrue(banner.staticTexts["Responding in Personal chat"].exists)
+    XCTAssertTrue(banner.staticTexts["Orchard visit · Choose a date"].exists)
+    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+    for peer in [work, personal] {
+      let submitted = await peer.submits()
+      XCTAssertTrue(submitted.isEmpty)
+    }
+  }
+
+  func testSourceWarningShowsTheSelectedCoordinatorsFailedAccountFirst() async throws {
+    let (app, work, personal) = try await launch()
+    func source(_ account: String, _ coverage: SourceCoverage) -> SourceState {
+      SourceState(
+        checkedAt: 1_800_000_000_000, checkpoint: nil, coverage: coverage,
+        source: .init(account: account, provider: "google"))
+    }
+    try await work.coverage([source("work-inbox", .complete)])
+    try await personal.coverage([
+      source("personal-inbox", .complete),
+      source("shared-inbox", .unavailable(.init(message: "Access expired"))),
+    ])
+    let warning = app.buttons["sourceCoverageWarning"]
+    XCTAssertTrue(warning.waitForExistence(timeout: 5))
+    warning.tap()
+    let first = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '-inbox'"))
+      .element(boundBy: 0)
+    XCTAssertTrue(first.waitForExistence(timeout: 5))
+    XCTAssertTrue(first.label.contains("shared-inbox"), first.label)
+    XCTAssertTrue(app.staticTexts["Access expired"].isHittable)
+  }
+
   func testRespondInChatKeepsTheDraftAndSendsOnlyToTheSelectedCoordinator() async throws {
     let parcel = ActiveWorkItem(
       conversationId: "parcel-conversation", detail: "Choose a delivery date",

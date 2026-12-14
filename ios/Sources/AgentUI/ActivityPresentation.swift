@@ -175,10 +175,10 @@ struct ActivityGroupView: View {
         HStack(spacing: 8) {
           ActivityStatus(status: group.status)
           Text(group.summary).lineLimit(2).multilineTextAlignment(.leading)
-            .foregroundStyle(group.failed ? .primary : .secondary)
+            .foregroundStyle(group.failed ? Color.primary : .supportingText)
           Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
         }
-        .font(.footnote).foregroundStyle(.secondary)
+        .font(.footnote).foregroundStyle(.supportingText)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
       }
       .buttonStyle(.plain).accessibilityIdentifier(group.id)
@@ -284,7 +284,7 @@ private struct ActivityStatus: View {
         Image(systemName: "text.alignleft").foregroundStyle(.secondary)
       }
     }
-    .font(.caption).frame(width: 18, height: 18)
+    .controlGlyph(.caption).frame(width: 18, height: 18)
     .accessibilityLabel(status?.rawValue.capitalized ?? "Activity")
   }
 }
@@ -313,8 +313,8 @@ struct ActivityItemView: View {
           Image(
             systemName: model.row.presentation?.activitySymbol ?? (isShell ? "terminal" : "wrench")
           )
-          .font(.callout).frame(width: 20).accessibilityHidden(true)
-          Text(title).lineLimit(1).truncationMode(.tail).multilineTextAlignment(.leading)
+          .controlGlyph(.callout).frame(width: 24).accessibilityHidden(true)
+          Text(title).lineLimit(2).multilineTextAlignment(.leading)
             .font(.callout)
           Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
         }
@@ -326,7 +326,7 @@ struct ActivityItemView: View {
       .accessibilityValue(expanded ? "Expanded" : "Collapsed")
       if expanded {
         if isShell {
-          shellCard.padding(.leading, 26).padding(.bottom, 8)
+          shellCard.padding(.leading, 32).padding(.bottom, 8)
         } else {
           VStack(alignment: .leading, spacing: 8) {
             presentationDetails
@@ -341,16 +341,16 @@ struct ActivityItemView: View {
             if model.row.tool != nil {
               VStack(alignment: .leading, spacing: 8) { toolDetails }
                 .padding(12)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+                .background(.fill.quaternary, in: Self.detailShape)
                 .overlay {
-                  RoundedRectangle(cornerRadius: 12).strokeBorder(
+                  Self.detailShape.strokeBorder(
                     model.row.tool?.status == .failed
                       ? Color.red.opacity(0.2) : Color.primary.opacity(0.08),
                     lineWidth: 0.5)
                 }
             }
           }
-          .padding(.leading, 26).padding(.bottom, 8)
+          .padding(.leading, 32).padding(.bottom, 8)
         }
       }
     }
@@ -457,6 +457,9 @@ struct ActivityItemView: View {
     return value.durationMs
   }
 
+  private static let detailShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+  private static let shellShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
   private var shellCard: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Shell").font(.callout.weight(.medium)).foregroundStyle(.primary.opacity(0.65))
@@ -496,9 +499,9 @@ struct ActivityItemView: View {
     }
     .padding(16)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 16))
+    .background(.fill.tertiary, in: Self.shellShape)
     .overlay {
-      RoundedRectangle(cornerRadius: 16).strokeBorder(
+      Self.shellShape.strokeBorder(
         shellStatus == .failed ? Color.red.opacity(0.2) : Color.primary.opacity(0.08),
         lineWidth: 0.5)
     }
@@ -738,9 +741,9 @@ private struct ToolText: View {
         Label(title, systemImage: "exclamationmark.circle")
           .font(.caption.weight(.medium)).foregroundStyle(.red)
       } else {
-        Text(title).font(.caption).foregroundStyle(.secondary)
+        Text(title).font(.caption).foregroundStyle(.supportingText)
       }
-      ScrollView(.horizontal) {
+      HorizontalBlock {
         Text(text).font(.system(.caption, design: .monospaced)).messageTextSelection()
           .fixedSize(horizontal: true, vertical: false)
       }

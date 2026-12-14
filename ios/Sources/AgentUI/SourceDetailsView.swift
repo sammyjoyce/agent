@@ -3,10 +3,13 @@ import SwiftUI
 
 struct SourceDetailsView: View {
   let model: ChatModel
+  var preferredLane: ProfileID?
 
   var body: some View {
     Form {
-      let reports = model.sourceReports
+      let reports = model.sourceReports.sorted {
+        $0.id == preferredLane && $1.id != preferredLane
+      }
       if reports.allSatisfy(\.states.isEmpty) {
         ContentUnavailableView(
           "No source status", systemImage: "network",
@@ -17,7 +20,10 @@ struct SourceDetailsView: View {
       }
       // Two coordinators can watch the same account, so each section names its coordinator.
       ForEach(reports) { report in
-        ForEach(report.states, id: \.source) { state in
+        let states = report.states.sorted {
+          $0.coverage.diagnostic != nil && $1.coverage.diagnostic == nil
+        }
+        ForEach(states, id: \.source) { state in
           Section(
             model.multiple
               ? "\(model.name(report.id)) · \(state.displayName)" : state.displayName
@@ -35,7 +41,17 @@ struct SourceDetailsView: View {
     LabeledContent("Account") {
       Text(verbatim: state.source.account).textSelection(.enabled)
     }
-    LabeledContent("Status", value: state.statusLabel)
+    if state.coverage.diagnostic != nil {
+      LabeledContent("Status") {
+        HStack(spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true)
+          Text(state.statusLabel)
+        }
+        .fontWeight(.medium).foregroundStyle(.attention)
+      }
+    } else {
+      LabeledContent("Status", value: state.statusLabel)
+    }
     LabeledContent("Last checked") {
       if let checked = state.lastChecked {
         Text(checked.formatted(date: .abbreviated, time: .standard))

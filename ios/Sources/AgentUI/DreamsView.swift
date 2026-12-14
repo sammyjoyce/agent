@@ -14,12 +14,19 @@ extension DreamsProposalStatus {
     }
   }
 
-  var badgeColor: Color {
+  var symbol: String {
     switch self {
-    case .pending: .orange
-    case .applied: .green
-    case .stale, .targetDirty, .targetLocked, .patchChanged, .policyChanged: .secondary
+    case .pending: "clock.badge.exclamationmark"
+    case .applied: "checkmark.circle.fill"
+    case .stale, .targetDirty, .targetLocked, .patchChanged, .policyChanged: "slash.circle"
     }
+  }
+}
+
+extension DreamsRunDetail {
+  var completenessLabel: String {
+    guard !coverageComplete else { return "Complete" }
+    return "Incomplete (\(gaps.count) gap\(gaps.count == 1 ? "" : "s"))"
   }
 }
 
@@ -132,35 +139,53 @@ private struct DreamsSummaryRow: View {
     return item.outcomeLabel.replacingOccurrences(of: "_", with: " ").capitalized
   }
 
-  private var badgeColor: Color {
-    item.proposalStatus?.badgeColor ?? .secondary
-  }
-
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 8) {
-        Circle()
-          .fill(badgeColor)
-          .frame(width: 8, height: 8)
-        Text(item.run)
-          .font(.subheadline.weight(.medium))
-          .lineLimit(1)
-        Spacer(minLength: 4)
-        Text(statusLabel)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(badgeColor)
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        statusSymbol.controlGlyph(.body).accessibilityHidden(true)
+        Text(statusLabel).font(.headline)
       }
-      HStack(spacing: 6) {
-        Text(item.coverageComplete ? "Coverage complete" : "Coverage incomplete")
-          .foregroundStyle(item.coverageComplete ? Color.secondary : Color.orange)
-        Text("·").foregroundStyle(.secondary)
-        Text(Self.formatEpoch(item.windowEndMs))
-          .foregroundStyle(.secondary)
+      coverage
+        .font(.footnote)
+        .foregroundStyle(.supportingText)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) {
+          Text(Self.formatEpoch(item.windowEndMs))
+          Text("·")
+          runIdentity
+        }
+        .lineLimit(1)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(Self.formatEpoch(item.windowEndMs))
+          runIdentity
+        }
       }
       .font(.caption)
-      .lineLimit(1)
+      .foregroundStyle(.supportingText)
+      .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.vertical, 2)
+  }
+
+  @ViewBuilder private var statusSymbol: some View {
+    let symbol = Image(systemName: item.proposalStatus?.symbol ?? "circle.dashed")
+    if item.proposalStatus == .applied {
+      symbol.foregroundStyle(.green)
+    } else if item.proposalStatus == .pending {
+      symbol.foregroundStyle(.attention)
+    } else {
+      symbol.foregroundStyle(.secondary)
+    }
+  }
+
+  private var runIdentity: some View {
+    Text(verbatim: item.run).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+      .truncationMode(.middle)
+  }
+
+  private var coverage: Text {
+    item.coverageComplete
+      ? Text("Coverage complete") : Text("Coverage incomplete").foregroundStyle(.attention)
   }
 
   static func formatEpoch(_ ms: Int) -> String {
@@ -200,7 +225,11 @@ struct DreamsDetailView: View {
       }
       if let detail {
         Section("Status") {
-          LabeledContent("Run", value: detail.run)
+          LabeledContent("Run") {
+            Text(verbatim: detail.run).font(.caption.monospacedDigit())
+              .foregroundStyle(.supportingText)
+              .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          }
           LabeledContent("Outcome", value: detail.outcomeLabel)
           if let status = detail.proposalStatus {
             LabeledContent("Status", value: status.displayLabel)
@@ -223,16 +252,14 @@ struct DreamsDetailView: View {
         Section("Coverage") {
           LabeledContent("Window start", value: DreamsSummaryRow.formatEpoch(detail.windowStartMs))
           LabeledContent("Window end", value: DreamsSummaryRow.formatEpoch(detail.windowEndMs))
-          LabeledContent(
-            "Completeness",
-            value: detail.coverageComplete ? "Complete" : "Incomplete (\(detail.gaps.count) gaps)")
+          LabeledContent("Completeness", value: detail.completenessLabel)
           LabeledContent("Receipts", value: "\(detail.receiptsCount)")
           LabeledContent("Task summaries", value: "\(detail.summariesCount)")
           if !detail.gaps.isEmpty {
             ForEach(detail.gaps, id: \.self) { gap in
               Text(gap)
                 .font(.caption.monospaced())
-                .foregroundStyle(.orange)
+                .foregroundStyle(.attention)
             }
           }
         }
@@ -244,8 +271,8 @@ struct DreamsDetailView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
               HStack(alignment: .top, spacing: 8) {
-                Rectangle()
-                  .fill(.orange.opacity(0.6))
+                Capsule()
+                  .fill(.orange)
                   .frame(width: 3)
                 Text(note)
                   .font(.footnote)
@@ -290,11 +317,7 @@ struct DreamsDetailView: View {
             ForEach(detail.citedEvidence, id: \.id) { item in
               VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                  Text(item.kind.capitalized)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.secondary.opacity(0.15), in: Capsule())
+                  TagLabel(item.kind.capitalized)
                   Text(item.id)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
@@ -338,18 +361,17 @@ struct DreamsDetailView: View {
             Button {
               confirmApply = true
             } label: {
-              HStack {
-                Spacer()
-                if applying {
-                  ProgressView().padding(.trailing, 6)
-                }
-                Text(applying ? "Applying…" : "Apply proposal")
-                  .fontWeight(.semibold)
-                Spacer()
+              HStack(spacing: 8) {
+                if applying { ProgressView() }
+                Text(applying ? "Applying…" : "Apply proposal").fontWeight(.semibold)
               }
+              .frame(maxWidth: .infinity)
             }
+            .mainActionButtonStyle().buttonBorderShape(.capsule).controlSize(.large)
             .disabled(applying)
             .accessibilityIdentifier("dreamsApplyButton")
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
           }
         }
       } else if busy {

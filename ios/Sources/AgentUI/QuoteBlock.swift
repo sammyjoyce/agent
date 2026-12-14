@@ -16,7 +16,7 @@ struct QuoteBlock: View {
       .environment(\.isUnderAQuoteBar, true)
       .padding(.leading, 12)
       .overlay(alignment: .leading) {
-        RoundedRectangle(cornerRadius: 2).fill(.secondary).frame(width: 3)
+        Capsule().fill(.secondary).frame(width: 3)
       }
       .padding(.trailing, showsCopyButton ? CopyBlockButton.trailingWidthABlockKeepsClear : 0)
       .frame(maxWidth: .infinity, alignment: .leading)

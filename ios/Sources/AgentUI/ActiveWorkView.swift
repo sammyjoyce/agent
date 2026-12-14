@@ -46,17 +46,25 @@ struct ActiveWorkSummary: Equatable, Sendable {
     items.isEmpty && omittedCount == 0
   }
 
-  var stripText: String {
-    var parts: [String] = []
-    if runningCount > 0 { parts.append("\(runningCount) running") }
-    if waitingOwnerCount > 0 { parts.append("\(waitingOwnerCount) needs you") }
-    if waitingExternalCount > 0 { parts.append("\(waitingExternalCount) waiting") }
-    if omittedCount > 0 { parts.append("+\(omittedCount) more") }
-    return parts.joined(separator: " · ")
+  var stripParts: [(text: String, needsOwner: Bool)] {
+    var parts: [(text: String, needsOwner: Bool)] = []
+    if runningCount > 0 { parts.append(("\(runningCount) running", false)) }
+    if waitingOwnerCount > 0 { parts.append(("\(waitingOwnerCount) needs you", true)) }
+    if waitingExternalCount > 0 { parts.append(("\(waitingExternalCount) waiting", false)) }
+    if omittedCount > 0 { parts.append(("+\(omittedCount) more", false)) }
+    return parts
   }
 
-  var runningItems: [ActiveWorkRow] { items.filter { $0.item.status == .running } }
-  var waitingItems: [ActiveWorkRow] { items.filter { $0.item.status != .running } }
+  var stripText: String { stripParts.map(\.text).joined(separator: " · ") }
+
+  var leadingStatus: ActiveWorkStatus {
+    if waitingOwnerCount > 0 { return .waitingOwner }
+    return runningCount > 0 ? .running : .waitingExternal
+  }
+
+  func items(_ status: ActiveWorkStatus) -> [ActiveWorkRow] {
+    items.filter { $0.item.status == status }
+  }
 }
 
 private struct ActiveWorkInspectionTarget: Identifiable {
@@ -68,48 +76,84 @@ private struct ActiveWorkInspectionTarget: Identifiable {
 struct ActiveWorkStrip: View {
   let summary: ActiveWorkSummary
   let action: () -> Void
-
-  private var dotColor: Color {
-    if summary.waitingOwnerCount > 0 { return .orange }
-    if summary.runningCount > 0 { return .green }
-    return .secondary
-  }
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     Button(action: action) {
-      HStack(spacing: 8) {
-        Circle()
-          .fill(dotColor)
-          .frame(width: 8, height: 8)
-        Text(summary.stripText)
-          .font(.footnote.weight(.medium))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
+      HStack(spacing: 10) {
+        ActiveWorkStatusGlyph(status: summary.leadingStatus)
+          .accessibilityHidden(true)
+          .animation(reduceMotion ? nil : ChatMotion.control, value: summary.leadingStatus)
+        ViewThatFits(in: .vertical) {
+          counts.fixedSize(horizontal: false, vertical: true)
+          if let first = summary.stripParts.first(where: { $0.needsOwner })
+            ?? summary.stripParts.first
+          {
+            Text(first.text).fontWeight(.semibold)
+              .foregroundStyle(
+                first.needsOwner ? AnyShapeStyle(.attention) : AnyShapeStyle(.primary))
+          }
+        }
+        .foregroundStyle(.primary).multilineTextAlignment(.leading)
+        .contentTransition(reduceMotion ? .identity : .numericText())
+        .animation(reduceMotion ? nil : ChatMotion.context, value: summary.stripText)
+        .accessibilityLabel(summary.stripText)
         Spacer(minLength: 4)
         Image(systemName: "chevron.right")
           .font(.caption.weight(.semibold))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(.tertiary)
       }
-      .padding(.horizontal, 16)
-      .padding(.vertical, 8)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .statusLine()
       .contentShape(Rectangle())
-      .background(.background, ignoresSafeAreaEdges: [])
     }
     .buttonStyle(.plain)
-    .overlay(alignment: .bottom) { Divider() }
     .accessibilityIdentifier("activeWorkStrip")
+  }
+
+  private var counts: Text {
+    summary.stripParts.enumerated().reduce(Text(verbatim: "")) { line, part in
+      let count =
+        part.element.needsOwner
+        ? Text(verbatim: part.element.text).fontWeight(.semibold).foregroundStyle(.attention)
+        : Text(verbatim: part.element.text).fontWeight(.medium)
+      return part.offset == 0 ? count : Text("\(line) · \(count)")
+    }
   }
 }
 
 extension ActiveWorkStatus {
-  var tintColor: Color {
+  fileprivate var sectionTitle: String {
     switch self {
-    case .running: .green
-    case .waitingOwner: .orange
-    case .waitingExternal: .secondary
+    case .waitingOwner: "Needs you"
+    case .running: "Running"
+    case .waitingExternal: "Waiting"
     }
   }
+}
+
+private struct ActiveWorkStatusGlyph: View {
+  let status: ActiveWorkStatus
+  var small = false
+
+  var body: some View {
+    Group {
+      switch status {
+      case .running:
+        Image(systemName: "circle.fill").font(.caption2).imageScale(small ? .small : .medium)
+          .foregroundStyle(.green)
+      case .waitingOwner:
+        Image(systemName: "exclamationmark.bubble.fill").foregroundStyle(.attention)
+      case .waitingExternal:
+        Image(systemName: "hourglass").foregroundStyle(.secondary)
+      }
+    }
+    .controlGlyph(small ? .caption : .body)
+    .frame(width: Self.width(small: small))
+    .accessibilityElement()
+    .accessibilityLabel(status.sectionTitle)
+  }
+
+  static func width(small: Bool) -> CGFloat { small ? 16 : 24 }
 }
 
 struct ActiveWorkSheet: View {
@@ -117,12 +161,25 @@ struct ActiveWorkSheet: View {
   var openSidechat: ((ProfileID, String) -> Void)? = nil
   let respond: (WorkResponseTarget) -> Void
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State private var inspection: ActiveWorkInspectionTarget?
+  @State private var detent: PresentationDetent
+
+  private static let mostRowsAtHalfHeight = 3
+
+  init(
+    model: ChatModel, openSidechat: ((ProfileID, String) -> Void)? = nil,
+    respond: @escaping (WorkResponseTarget) -> Void
+  ) {
+    self.model = model
+    self.openSidechat = openSidechat
+    self.respond = respond
+    let rows = model.activeWorkSummary.items.reduce(0) { $0 + 1 + ($1.item.children?.count ?? 0) }
+    _detent = State(initialValue: rows > Self.mostRowsAtHalfHeight ? .large : .medium)
+  }
 
   var body: some View {
     let summary = model.activeWorkSummary
-    let runningItems = summary.runningItems
-    let waitingItems = summary.waitingItems
     NavigationStack {
       List {
         if summary.isEmpty {
@@ -132,17 +189,12 @@ struct ActiveWorkSheet: View {
             description: Text(
               "Running and waiting tasks across connected coordinators appear here."))
         } else {
-          if !runningItems.isEmpty {
-            Section("Running") {
-              ForEach(runningItems) { row in
-                rowButtons(row)
-              }
-            }
-          }
-          if !waitingItems.isEmpty {
-            Section("Waiting") {
-              ForEach(waitingItems) { row in
-                rowButtons(row)
+          ForEach([ActiveWorkStatus.waitingOwner, .running, .waitingExternal], id: \.self) {
+            status in
+            let rows = summary.items(status)
+            if !rows.isEmpty {
+              Section(status.sectionTitle) {
+                ForEach(rows) { row in rowButtons(row) }
               }
             }
           }
@@ -152,7 +204,7 @@ struct ActiveWorkSheet: View {
                 "\(summary.omittedCount) older nested tasks omitted by the coordinator graph limit."
               )
               .font(.footnote)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(.supportingText)
             }
           }
         }
@@ -168,6 +220,11 @@ struct ActiveWorkSheet: View {
       }
       .accessibilityIdentifier("activeWorkSheet")
     }
+    .presentationDetents(
+      typeSize.isAccessibilitySize ? [.large] : [.medium, .large],
+      selection: typeSize.isAccessibilitySize ? .constant(.large) : $detent
+    )
+    .presentationDragIndicator(.visible)
     .sheet(item: $inspection) { target in
       ConversationInspectionView(owner: model, lane: target.lane, initial: target.conversation)
     }
@@ -190,8 +247,11 @@ private struct ActiveWorkRowButtons: View {
   let respond: (WorkResponseTarget) -> Void
   let responseEnabled: Bool
 
+  private static let glyphGap: CGFloat = 10
+  private static let childIndent: CGFloat = 24
+
   var body: some View {
-    HStack(spacing: 8) {
+    VStack(alignment: .leading, spacing: 8) {
       Button {
         if row.item.sidechatSlug != nil, let openSidechat {
           openSidechat(row.lane, row.item.conversationId)
@@ -210,15 +270,18 @@ private struct ActiveWorkRowButtons: View {
       .buttonStyle(.plain)
       .accessibilityIdentifier("activeWorkRow:\(row.id)")
       respondButton(row.responseTarget(), id: row.id)
+        .padding(.leading, ActiveWorkStatusGlyph.width(small: false) + Self.glyphGap)
     }
+    .swipeActions(edge: .trailing) { respondAction(row.responseTarget()) }
     if let children = row.item.children, !children.isEmpty {
       ForEach(children, id: \.agentId) { child in
-        HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
           Button {
             inspect(row.lane, row.childInspectionTarget(child))
           } label: {
             HStack(spacing: 8) {
-              ActiveWorkChildRowContent(child: child)
+              ActiveWorkChildRowContent(child: child, gap: Self.glyphGap)
+                .padding(.leading, Self.childIndent)
               Spacer(minLength: 4)
               Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
@@ -229,7 +292,11 @@ private struct ActiveWorkRowButtons: View {
           .buttonStyle(.plain)
           .accessibilityIdentifier("activeWorkChild:\(row.id):\(child.agentId)")
           respondButton(row.responseTarget(for: child), id: "\(row.id):\(child.agentId)")
+            .padding(
+              .leading,
+              Self.childIndent + ActiveWorkStatusGlyph.width(small: true) + Self.glyphGap)
         }
+        .swipeActions(edge: .trailing) { respondAction(row.responseTarget(for: child)) }
       }
     }
   }
@@ -240,13 +307,16 @@ private struct ActiveWorkRowButtons: View {
       Button {
         respond(target)
       } label: {
-        Label("Respond in chat", systemImage: "arrowshape.turn.up.left")
-          .labelStyle(.iconOnly)
-          .foregroundStyle(Color.accentColor)
-          .frame(width: 44, height: 44)
-          .contentShape(Rectangle())
+        Label {
+          Text("Respond").foregroundStyle(Color.primary)
+        } icon: {
+          Image(systemName: "arrowshape.turn.up.left.fill")
+        }
+        .font(.subheadline.weight(.semibold))
+        .frame(minWidth: 48, minHeight: 48)
+        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(.borderless)
       .disabled(!responseEnabled)
       .help("Respond in chat")
       .accessibilityLabel("Respond in chat")
@@ -254,6 +324,14 @@ private struct ActiveWorkRowButtons: View {
         "Respond to \(target.reference.title) in \(target.reference.coordinator) chat"
       )
       .accessibilityIdentifier("activeWorkRespond:\(id)")
+    }
+  }
+
+  @ViewBuilder
+  private func respondAction(_ target: WorkResponseTarget?) -> some View {
+    if let target, responseEnabled {
+      Button("Respond", systemImage: "arrowshape.turn.up.left.fill") { respond(target) }
+        .tint(.accentColor)
     }
   }
 }
@@ -279,46 +357,57 @@ private struct ActiveWorkRowContent: View {
     return parts.joined(separator: " · ")
   }
 
+  private var kind: String? {
+    if row.item.sidechatSlug != nil { return "Side chat" }
+    return row.item.isJob ? "Job" : nil
+  }
+
+  @Environment(\.dynamicTypeSize) private var typeSize
+
   var body: some View {
-    TimelineView(.periodic(from: .now, by: 15)) { context in
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      ActiveWorkStatusGlyph(status: row.item.status)
       VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 8) {
-          Circle()
-            .fill(row.item.status.tintColor)
-            .frame(width: 8, height: 8)
-          Text(row.item.title)
-            .font(.subheadline.weight(.medium))
-            .lineLimit(1)
-          if row.item.sidechatSlug != nil {
-            Text("Side chat")
-              .font(.caption2.weight(.semibold))
-              .padding(.horizontal, 5)
-              .padding(.vertical, 1)
-              .background(.secondary.opacity(0.15), in: Capsule())
-          } else if row.item.isJob {
-            Text("Job")
-              .font(.caption2.weight(.semibold))
-              .padding(.horizontal, 5)
-              .padding(.vertical, 1)
-              .background(.secondary.opacity(0.15), in: Capsule())
+        if typeSize.isAccessibilitySize {
+          title
+          HStack(spacing: 6) {
+            if let kind { TagLabel(kind) }
+            elapsed
           }
-          Spacer(minLength: 4)
-          if let startedAt = row.item.startedAt,
-            let elapsed = Self.elapsedString(startedAtMs: startedAt, now: context.date)
-          {
-            Text(elapsed)
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(.secondary)
+        } else {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            title.lineLimit(2)
+            if let kind { TagLabel(kind) }
+            Spacer(minLength: 4)
+            elapsed
           }
         }
         if !subtitle.isEmpty {
           Text(subtitle)
             .font(.footnote)
-            .foregroundStyle(row.item.status == .waitingOwner ? .orange : .secondary)
-            .lineLimit(1)
+            .foregroundStyle(
+              row.item.status == .waitingOwner
+                ? AnyShapeStyle(.attention) : AnyShapeStyle(.supportingText)
+            )
+            .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
         }
       }
-      .padding(.vertical, 2)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(.vertical, 2)
+  }
+
+  private var title: Text { Text(row.item.title).font(.body.weight(.medium)) }
+
+  @ViewBuilder private var elapsed: some View {
+    if let startedAt = row.item.startedAt {
+      TimelineView(.periodic(from: .now, by: 15)) { context in
+        if let elapsed = Self.elapsedString(startedAtMs: startedAt, now: context.date) {
+          Text(elapsed)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.supportingText)
+        }
+      }
     }
   }
 
@@ -334,22 +423,20 @@ private struct ActiveWorkRowContent: View {
 
 private struct ActiveWorkChildRowContent: View {
   let child: ActiveWorkChild
+  let gap: CGFloat
 
   var body: some View {
-    HStack(spacing: 8) {
-      Color.clear.frame(width: 8, height: 8)
-      Circle()
-        .fill(child.status.tintColor.opacity(0.85))
-        .frame(width: 6, height: 6)
+    HStack(alignment: .firstTextBaseline, spacing: gap) {
+      ActiveWorkStatusGlyph(status: child.status, small: true)
       VStack(alignment: .leading, spacing: 2) {
         Text(child.title)
-          .font(.footnote.weight(.medium))
-          .lineLimit(1)
+          .font(.subheadline.weight(.medium))
+          .lineLimit(2)
         if let detail = child.detail ?? child.host, !detail.isEmpty {
           Text(detail)
             .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+            .foregroundStyle(.supportingText)
+            .lineLimit(2)
         }
       }
     }

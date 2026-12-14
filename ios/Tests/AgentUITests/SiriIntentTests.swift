@@ -289,34 +289,23 @@
       XCTAssertEqual(submits.map(\.text), [])
     }
 
-    /// Runs the App Shortcut from the Shortcuts app, which shows the confirmation and the
-    /// outcome. Cancel sends nothing, and Send sends one copy.
     func testShortcutsAsksBeforeItSends() async throws {
       let (app, work, personal) = try await launchWithAWorkDraft(origins: ["siri"])
-      goHome()
-      let shortcuts = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
-      shortcuts.launch()
-      var log: [String] = []
-      defer { attach(log, named: "shortcuts-steps") }
-
-      try await runSendMessageShortcut(
-        "Check the build", to: "Work", answering: "Cancel", in: shortcuts, log: &log)
-      capture("shortcuts-send-confirmation", shortcuts)
+      let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+      try runSendMessageShortcut("Check the build", to: "Work", answering: "Cancel", on: home)
       try await Task.sleep(for: .seconds(3))
       var submits = await work.submitRequests() + personal.submitRequests()
       XCTAssertEqual(submits.map(\.text), [], "Cancel sent a message")
 
-      try await runSendMessageShortcut(
-        "Check the build", to: "Work", answering: "Send", in: shortcuts, log: &log)
+      app.activate()
+      assertTheWorkDraftIsKept(app)
+      try runSendMessageShortcut("Check the build", to: "Work", answering: "Send", on: home)
       let sentence = NSPredicate(format: "label CONTAINS %@", "Sent to Work.")
-      let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-      let outcome = [shortcuts, springboard].map { $0.staticTexts.matching(sentence).firstMatch }
-      let deadline = ContinuousClock.now + .seconds(20)
-      while !outcome.contains(where: \.exists) && ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(250))
-      }
-      XCTAssertTrue(outcome.contains(where: \.exists), shortcuts.debugDescription)
-      capture("shortcuts-send-outcome", shortcuts)
+      let outcome = home.staticTexts.matching(sentence).firstMatch
+      XCTAssertTrue(outcome.waitForExistence(timeout: 20), home.debugDescription)
+      capture("shortcuts-send-outcome", XCUIScreen.main)
+      home.buttons["Done"].firstMatch.tap()
+      XCTAssertTrue(outcome.waitForNonExistence(timeout: 5), home.debugDescription)
       submits = await work.submitRequests()
       XCTAssertEqual(submits.map(\.text), ["Check the build"])
       XCTAssertEqual(submits.map(\.origin), [.siri])
@@ -390,121 +379,36 @@
       } catch { return Sent(value: "threw: \(error)", took: .now - started) }
     }
 
-    private enum ShortcutStep { case tile, message, confirmation }
-
-    private struct NoShortcutsConfirmation: Error {}
-
     private func runSendMessageShortcut(
-      _ message: String, to coordinator: String, answering answer: String,
-      in shortcuts: XCUIApplication, log: inout [String]
-    ) async throws {
-      let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-      let hosts = [shortcuts, springboard]
-      let labeled = { (query: XCUIElementQuery, label: String) in
-        query.matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
-      }
+      _ message: String, to coordinator: String, answering answer: String, on home: XCUIApplication
+    ) throws {
+      goHome()
+      let action = try searchHome(home, for: coordinator, result: "Send, \(coordinator)")
+      capture("shortcuts-send-action", XCUIScreen.main)
+      action.tap()
+      let question = home.staticTexts["What's the message?"].firstMatch
+      XCTAssertTrue(question.waitForExistence(timeout: 15), home.debugDescription)
+      let field = home.textFields.firstMatch
+      field.tap()
+      field.typeText(message)
+      home.buttons.matching(NSPredicate(format: "label == 'Done'")).firstMatch.tap()
+
       let sentence = "Send to \(coordinator)? The message reads: \(message)"
-      var step = ShortcutStep.tile
-      var scrolls = 0
-      let deadline = ContinuousClock.now + .seconds(90)
-      while ContinuousClock.now < deadline {
-        let snapshots = hosts.compactMap { try? $0.snapshot() }
-        let texts = snapshots.flatMap { labels(of: .staticText, in: $0) }
-        let buttons = snapshots.flatMap { labels(of: .button, in: $0) }
-        log.append("texts \(texts)\nbuttons \(buttons)")
-        switch step {
-        case .tile:
-          for label in ["Continue", "Not Now", "OK", "Get Started"] {
-            let button = shortcuts.buttons[label].firstMatch
-            if button.exists && button.isHittable {
-              button.tap()
-              log.append("dismissed \(label)")
-            }
-          }
-          // The folder shows one tile per coordinator, a Send button with the name beside it.
-          let tile = nearest(
-            labeled(shortcuts.buttons, "Send"),
-            to: labeled(shortcuts.staticTexts, coordinator).compactMap { try? $0.snapshot().frame })
-          let folder = shortcuts.buttons["Beep Boop"].firstMatch
-          let library = shortcuts.buttons["Library"].firstMatch
-          if let tile, tile.element.exists && tile.element.isHittable {
-            log.append("tapped the Send tile of \(coordinator) at \(tile.frame)")
-            tile.element.tap()
-            step = .message
-          } else if folder.exists && folder.isHittable {
-            folder.tap()
-            log.append("opened Beep Boop")
-          } else if library.exists && library.isHittable {
-            library.tap()
-            log.append("opened Library")
-          } else if scrolls < 4 {
-            shortcuts.swipeUp()
-            scrolls += 1
-            log.append("scrolled")
-          }
-        case .message:
-          let field = hosts.flatMap { [$0.textFields.firstMatch, $0.textViews.firstMatch] }
-            .first { $0.exists && $0.isHittable }
-          guard let field else { break }
-          field.tap()
-          field.typeText(message)
-          step = .confirmation
-          log.append("typed the message")
-          for done in ["Done", "Continue", "Next"] {
-            let predicate = NSPredicate(format: "label == %@", done)
-            let button = hosts.map { $0.buttons.matching(predicate).firstMatch }
-              .first { $0.exists && $0.isHittable }
-            if let button {
-              button.tap()
-              log.append("tapped \(done)")
-              break
-            }
-          }
-          continue
-        case .confirmation:
-          for host in hosts {
-            let asked = host.staticTexts[sentence].firstMatch
-            // The tiles keep their Send buttons under the confirmation, which has its own.
-            guard asked.exists, let askedFrame = try? asked.snapshot().frame,
-              let choice = nearest(labeled(host.buttons, answer), to: [askedFrame]),
-              choice.element.exists && choice.element.isHittable
-            else { continue }
-            capture("shortcuts-confirmation-\(answer.lowercased())", XCUIScreen.main)
-            log.append("tapped \(answer) at \(choice.frame)")
-            choice.element.tap()
-            return
-          }
-        }
-        try await Task.sleep(for: .seconds(1))
+      let prompt = home.staticTexts.matching(
+        NSPredicate(format: "label IN %@", ["Coordinator", sentence])
+      ).firstMatch
+      XCTAssertTrue(prompt.waitForExistence(timeout: 15), home.debugDescription)
+      if prompt.label == "Coordinator" {
+        capture("shortcuts-coordinator-picker", XCUIScreen.main)
+        home.tables.cells.staticTexts[coordinator].firstMatch.tap()
       }
-      attach(log, named: "shortcuts-steps-timeout")
-      attach([shortcuts.debugDescription], named: "shortcuts-hierarchy")
-      attach([springboard.debugDescription], named: "springboard-hierarchy")
-      capture("shortcuts-no-confirmation", XCUIScreen.main)
-      XCTFail("Shortcuts showed no \"\(sentence)\" with a \(answer) button, at step \(step)")
-      throw NoShortcutsConfirmation()
-    }
-
-    private func labels(
-      of type: XCUIElement.ElementType, in snapshot: any XCUIElementSnapshot
-    ) -> [String] {
-      var result: [String] = []
-      var stack: [any XCUIElementSnapshot] = [snapshot]
-      while let node = stack.popLast() {
-        if node.elementType == type { result.append(node.label) }
-        stack.append(contentsOf: node.children.reversed())
-      }
-      return result
-    }
-
-    private func nearest(
-      _ elements: [XCUIElement], to frames: [CGRect]
-    ) -> (element: XCUIElement, frame: CGRect)? {
-      let gaps = elements.flatMap { element -> [(Double, XCUIElement, CGRect)] in
-        guard let frame = try? element.snapshot().frame else { return [] }
-        return frames.map { (hypot($0.midX - frame.midX, $0.midY - frame.midY), element, frame) }
-      }
-      return gaps.min { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+      let confirmation = home.staticTexts[sentence].firstMatch
+      XCTAssertTrue(confirmation.waitForExistence(timeout: 15), home.debugDescription)
+      let choice = home.buttons[answer].firstMatch
+      XCTAssertTrue(
+        choice.wait(for: \.isHittable, toEqual: true, timeout: 5), home.debugDescription)
+      capture("shortcuts-confirmation-\(answer.lowercased())", XCUIScreen.main)
+      choice.tap()
     }
 
     private func attach(_ lines: [String], named name: String) {
