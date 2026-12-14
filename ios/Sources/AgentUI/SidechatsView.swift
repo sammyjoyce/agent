@@ -45,6 +45,7 @@ struct SidechatsListView: View {
   @State private var showArchived = false
   @State private var creating = false
   @State private var createdSidechat: CreatedSidechat?
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   init(
     model: ChatModel, initialLane: ProfileID?, lockedLane: Bool = false,
@@ -188,37 +189,27 @@ struct SidechatsListView: View {
       }
     } label: {
       VStack(alignment: .leading, spacing: 3) {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(verbatim: item.title).font(.headline).lineLimit(1)
-          Spacer(minLength: 4)
-          if item.pinned {
-            Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary)
-              .accessibilityLabel("Pinned")
-          }
-          if item.isolated {
-            Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
-              .accessibilityLabel("Isolated")
-          }
-          if item.notifications == .on {
-            Image(systemName: "bell.fill").font(.caption).foregroundStyle(.secondary)
-              .accessibilityLabel("Alerts on")
-          } else if item.notifications == .off {
-            Image(systemName: "bell.slash").font(.caption).foregroundStyle(.secondary)
-              .accessibilityLabel("Alerts off")
-          }
-        }
+        Text(verbatim: item.title)
+          .font(.headline)
+          .lineLimit(typeSize.isAccessibilitySize ? 3 : 2)
         if let charter = item.charter, !charter.isEmpty {
           Text(verbatim: charter).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
         }
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 6) {
-            Text(verbatim: item.slug).fontDesign(.monospaced)
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            slug(item)
             Text("·")
             WorkTime(item.updatedAt, seconds: false)
+            Spacer(minLength: 8)
+            sidechatBadges(item)
           }
           .lineLimit(1)
           VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: item.slug).fontDesign(.monospaced)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+              slug(item)
+              Spacer(minLength: 8)
+              sidechatBadges(item)
+            }
             WorkTime(item.updatedAt, seconds: false)
           }
         }
@@ -256,6 +247,30 @@ struct SidechatsListView: View {
         Task { await toggleArchived(item) }
       }
     }
+  }
+
+  private func slug(_ item: SidechatSummary) -> some View {
+    Text(verbatim: item.slug)
+      .fontDesign(.monospaced)
+      .lineLimit(1)
+      .truncationMode(.middle)
+  }
+
+  @ViewBuilder private func sidechatBadges(_ item: SidechatSummary) -> some View {
+    HStack(spacing: 6) {
+      if item.pinned {
+        Image(systemName: "pin.fill").accessibilityLabel("Pinned")
+      }
+      if item.isolated {
+        Image(systemName: "lock.fill").accessibilityLabel("Isolated")
+      }
+      if item.notifications == .on {
+        Image(systemName: "bell.fill").accessibilityLabel("Alerts on")
+      } else if item.notifications == .off {
+        Image(systemName: "bell.slash").accessibilityLabel("Alerts off")
+      }
+    }
+    .controlGlyph(.caption)
   }
 
   private func reload() async {
@@ -477,6 +492,7 @@ struct SidechatSettingsSheet: View {
   @State private var alerts: SidechatNotificationPreference
   @State private var saving = false
   @State private var error: String?
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   init(
     owner: ChatModel, lane: ProfileID, sidechatModel: ChatModel, sidechat: SidechatSummary,
@@ -544,7 +560,7 @@ struct SidechatSettingsSheet: View {
           }
         }
       }
-      .navigationTitle("Side chat settings")
+      .navigationTitle(typeSize.isAccessibilitySize ? "Edit side chat" : "Side chat settings")
       #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
       #endif

@@ -127,6 +127,7 @@ private struct WorkNotConnected: View {
 }
 
 struct WorkCatalogSections: View {
+  private static let glyphWidth: CGFloat = 28
   let model: ChatModel
   let lane: ProfileID
   let jobs: [ScheduledJobStatus]
@@ -137,21 +138,21 @@ struct WorkCatalogSections: View {
     Section("Scheduled jobs") {
       if jobs.isEmpty { Text("No applied scheduled jobs.").foregroundStyle(.secondary) }
       ForEach(jobs, id: \.job.id) { status in
+        let needsAttention = status.schedules.contains { $0.error != nil }
         NavigationLink {
           JobDetailView(jobID: status.job.id, model: model, lane: lane)
         } label: {
-          VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: status.job.title).font(.headline)
-            Text(verbatim: status.job.id).font(.caption).foregroundStyle(.secondary)
-            if status.schedules.contains(where: { $0.error != nil }) {
-              Label("Needs attention", systemImage: "exclamationmark.triangle.fill")
-                .font(.footnote.weight(.semibold)).foregroundStyle(.attention)
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
+            jobGlyph(needsAttention: needsAttention)
+            VStack(alignment: .leading, spacing: 5) {
+              Text(verbatim: status.job.title).font(.headline)
+              Text(verbatim: status.job.id).font(.caption).foregroundStyle(.secondary)
+              if needsAttention {
+                Text("Needs attention")
+                  .font(.footnote.weight(.semibold)).foregroundStyle(.attention)
+              }
+              nextRun(status)
             }
-            HStack {
-              Text("Next").foregroundStyle(.secondary)
-              WorkTime(status.schedules.compactMap(\.nextAt).min(), seconds: false)
-            }
-            .font(.caption)
           }
         }
         .accessibilityIdentifier("job-\(status.job.id)")
@@ -166,7 +167,7 @@ struct WorkCatalogSections: View {
         } label: {
           HStack(alignment: .firstTextBaseline, spacing: 12) {
             Image(systemName: item.agentId == nil ? "bubble.left.and.bubble.right" : "person.2")
-              .controlGlyph(.body).foregroundStyle(.secondary).frame(width: 28)
+              .controlGlyph(.body).foregroundStyle(.secondary).frame(width: Self.glyphWidth)
             VStack(alignment: .leading, spacing: 5) {
               Text(verbatim: item.title).font(.headline).foregroundStyle(.primary)
               Text(
@@ -191,6 +192,28 @@ struct WorkCatalogSections: View {
     }
   }
 
+  private func jobGlyph(needsAttention: Bool) -> some View {
+    Image(systemName: needsAttention ? "exclamationmark.triangle.fill" : "calendar.badge.clock")
+      .controlGlyph(.body)
+      .foregroundStyle(needsAttention ? AnyShapeStyle(.attention) : AnyShapeStyle(.secondary))
+      .frame(width: Self.glyphWidth)
+      .accessibilityHidden(true)
+  }
+
+  @ViewBuilder private func nextRun(_ status: ScheduledJobStatus) -> some View {
+    let next = WorkTime(status.schedules.compactMap(\.nextAt).min(), seconds: false)
+    ViewThatFits(in: .horizontal) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Text("Next").foregroundStyle(.secondary)
+        next.lineLimit(1)
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Next").foregroundStyle(.secondary)
+        next.fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .font(.caption)
+  }
 }
 
 struct JobDetailView: View {

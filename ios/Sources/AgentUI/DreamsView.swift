@@ -23,6 +23,13 @@ extension DreamsProposalStatus {
   }
 }
 
+extension DreamsRunDetail {
+  var completenessLabel: String {
+    guard !coverageComplete else { return "Complete" }
+    return "Incomplete (\(gaps.count) gap\(gaps.count == 1 ? "" : "s"))"
+  }
+}
+
 struct DreamsView: View {
   let model: ChatModel
   let lane: ProfileID
@@ -134,36 +141,45 @@ private struct DreamsSummaryRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      Text(item.run)
-        .font(.body.weight(.medium).monospacedDigit())
-      Label {
-        Text(statusLabel)
-      } icon: {
-        // The symbol takes the label's style. A second `.secondary` here would fade it further.
-        let symbol = Image(systemName: item.proposalStatus?.symbol ?? "circle.dashed")
-        if item.proposalStatus == .applied { symbol.foregroundStyle(.green) } else { symbol }
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        statusSymbol.controlGlyph(.body).accessibilityHidden(true)
+        Text(statusLabel).font(.headline)
       }
-      .font(.footnote.weight(.semibold))
-      .foregroundStyle(statusStyle)
+      coverage
+        .font(.footnote)
+        .foregroundStyle(.secondary)
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 6) {
-          coverage
+          Text(Self.formatEpoch(item.windowEndMs))
           Text("·")
-          Text(Self.formatEpoch(item.windowEndMs))
+          runIdentity
         }
+        .lineLimit(1)
         VStack(alignment: .leading, spacing: 2) {
-          coverage
           Text(Self.formatEpoch(item.windowEndMs))
+          runIdentity
         }
       }
-      .font(.footnote)
+      .font(.caption)
       .foregroundStyle(.secondary)
+      .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.vertical, 2)
   }
 
-  private var statusStyle: AnyShapeStyle {
-    item.proposalStatus == .pending ? AnyShapeStyle(.attention) : AnyShapeStyle(.secondary)
+  @ViewBuilder private var statusSymbol: some View {
+    let symbol = Image(systemName: item.proposalStatus?.symbol ?? "circle.dashed")
+    if item.proposalStatus == .applied {
+      symbol.foregroundStyle(.green)
+    } else if item.proposalStatus == .pending {
+      symbol.foregroundStyle(.attention)
+    } else {
+      symbol.foregroundStyle(.secondary)
+    }
+  }
+
+  private var runIdentity: some View {
+    Text(verbatim: item.run).monospacedDigit().fixedSize(horizontal: false, vertical: true)
   }
 
   private var coverage: Text {
@@ -231,9 +247,7 @@ struct DreamsDetailView: View {
         Section("Coverage") {
           LabeledContent("Window start", value: DreamsSummaryRow.formatEpoch(detail.windowStartMs))
           LabeledContent("Window end", value: DreamsSummaryRow.formatEpoch(detail.windowEndMs))
-          LabeledContent(
-            "Completeness",
-            value: detail.coverageComplete ? "Complete" : "Incomplete (\(detail.gaps.count) gaps)")
+          LabeledContent("Completeness", value: detail.completenessLabel)
           LabeledContent("Receipts", value: "\(detail.receiptsCount)")
           LabeledContent("Task summaries", value: "\(detail.summariesCount)")
           if !detail.gaps.isEmpty {
