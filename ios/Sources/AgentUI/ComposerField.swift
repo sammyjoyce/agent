@@ -151,7 +151,7 @@
       -> CGSize?
     {
       guard let width = proposal.width, width.isFinite else { return nil }
-      let height = min(box.fittingHeight(width: width), box.draft.maximumHeight)
+      let height = min(box.fittingHeight(width: width), box.maximumHeight)
       return CGSize(width: width, height: height)
     }
 
@@ -161,6 +161,16 @@
       let draft = DraftView()
       private let button = UIButton(configuration: .plain())
       private var titleSize: CGFloat = 0
+
+      /// At accessibility sizes leave three lines for the draft, plus room for the recipient.
+      var maximumHeight: CGFloat {
+        let accessibility = draft.traitCollection.preferredContentSizeCategory
+          .isAccessibilityCategory
+        let lines: CGFloat = accessibility ? (chip == nil ? 3 : 4) : 6
+        return (draft.font?.lineHeight ?? 0) * lines + ComposerField.inset.top
+          + ComposerField.inset.bottom
+      }
+
       var remove: () -> Void = {}
       var chip: Chip? {
         didSet {
@@ -264,7 +274,7 @@
         let fitting = draft.sizeThatFits(
           CGSize(width: bounds.width, height: .greatestFiniteMagnitude)
         ).height
-        let scrolling = fitting > draft.maximumHeight
+        let scrolling = fitting > maximumHeight
         if draft.isScrollEnabled != scrolling {
           draft.isScrollEnabled = scrolling
           if scrolling && draft.isFirstResponder {
@@ -292,12 +302,6 @@
       let placeholder = UILabel()
       var spokenPlaceholder = ""
 
-      var maximumHeight: CGFloat {
-        let lines: CGFloat =
-          traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? 3 : 6
-        return (font?.lineHeight ?? 0) * lines + ComposerField.inset.top
-          + ComposerField.inset.bottom
-      }
       var locked = false
       override func insertText(_ text: String) { if !locked { super.insertText(text) } }
       override func deleteBackward() { if !locked { super.deleteBackward() } }
