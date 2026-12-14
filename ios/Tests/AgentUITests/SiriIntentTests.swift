@@ -392,6 +392,14 @@
       home.buttons.matching(NSPredicate(format: "label == 'Done'")).firstMatch.tap()
 
       let sentence = "Send to \(coordinator)? The message reads: \(message)"
+      let prompt = home.staticTexts.matching(
+        NSPredicate(format: "label IN %@", ["Coordinator", sentence])
+      ).firstMatch
+      XCTAssertTrue(prompt.waitForExistence(timeout: 15), home.debugDescription)
+      if prompt.label == "Coordinator" {
+        capture("shortcuts-coordinator-picker", XCUIScreen.main)
+        home.tables.cells.staticTexts[coordinator].firstMatch.tap()
+      }
       let confirmation = home.staticTexts[sentence].firstMatch
       XCTAssertTrue(confirmation.waitForExistence(timeout: 15), home.debugDescription)
       let choice = home.buttons[answer].firstMatch
