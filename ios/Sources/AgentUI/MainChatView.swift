@@ -203,7 +203,7 @@ public struct MainChatView: View {
         } else if let status = connectionStatus {
           HStack(spacing: 10) {
             ProgressView().controlSize(.small)
-            Text(status).foregroundStyle(.secondary)
+            Text(status)
           }
           .statusLine()
           .accessibilityElement(children: .contain)
@@ -1045,7 +1045,7 @@ public struct MainChatView: View {
         }
         if !model.attachments.isEmpty {
           HStack {
-            Text("Unsent attachments").font(.caption).foregroundStyle(.secondary)
+            Text("Unsent attachments").font(.caption.weight(.medium))
             Spacer()
           }
           .padding(.horizontal, 10).padding(.top, 4)
@@ -2019,7 +2019,7 @@ struct MessageRow: View {
               excerpt: reply.excerpt,
               accentColor: .secondary,
               lineLimit: 2,
-              excerptColor: .secondary,
+              excerptColor: .primary.opacity(0.75),
               headingFont: .caption2.weight(.semibold)
             ) {
               EmptyView()

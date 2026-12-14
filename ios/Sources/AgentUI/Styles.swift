@@ -155,7 +155,7 @@ struct TagLabel: View {
   var body: some View {
     Text(text)
       .font(.caption2.weight(.semibold))
-      .foregroundStyle(.secondary)
+      .foregroundStyle(.primary)
       .padding(.horizontal, 6)
       .padding(.vertical, 2)
       .background(.fill.tertiary, in: Capsule())

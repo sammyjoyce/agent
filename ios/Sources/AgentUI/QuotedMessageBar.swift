@@ -33,7 +33,7 @@ struct QuotedMessageBar<Trailing: View>: View {
       VStack(alignment: .leading, spacing: 2) {
         Text(heading)
           .font(headingFont)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(.primary)
         if !excerpt.isEmpty {
           Text(excerpt)
             .font(.caption)
