@@ -179,7 +179,8 @@ private struct DreamsSummaryRow: View {
   }
 
   private var runIdentity: some View {
-    Text(verbatim: item.run).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+    Text(verbatim: item.run).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+      .truncationMode(.middle)
   }
 
   private var coverage: Text {
@@ -224,7 +225,10 @@ struct DreamsDetailView: View {
       }
       if let detail {
         Section("Status") {
-          LabeledContent("Run", value: detail.run)
+          LabeledContent("Run") {
+            Text(verbatim: detail.run).font(.caption.monospacedDigit())
+              .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          }
           LabeledContent("Outcome", value: detail.outcomeLabel)
           if let status = detail.proposalStatus {
             LabeledContent("Status", value: status.displayLabel)

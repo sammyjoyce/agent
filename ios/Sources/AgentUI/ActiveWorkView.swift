@@ -304,17 +304,22 @@ private struct ActiveWorkRowButtons: View {
   @ViewBuilder
   private func respondButton(_ target: WorkResponseTarget?, id: String) -> some View {
     if let target {
-      Button("Respond", systemImage: "arrowshape.turn.up.left.fill") { respond(target) }
-        .font(.subheadline.weight(.semibold))
-        .buttonStyle(.bordered).buttonBorderShape(.capsule)
-        .frame(minHeight: 44)
-        .disabled(!responseEnabled)
-        .help("Respond in chat")
-        .accessibilityLabel("Respond in chat")
-        .accessibilityHint(
-          "Respond to \(target.reference.title) in \(target.reference.coordinator) chat"
-        )
-        .accessibilityIdentifier("activeWorkRespond:\(id)")
+      Button {
+        respond(target)
+      } label: {
+        Label("Respond", systemImage: "arrowshape.turn.up.left.fill")
+          .font(.subheadline.weight(.semibold))
+          .frame(minWidth: 48, minHeight: 48)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.borderless)
+      .disabled(!responseEnabled)
+      .help("Respond in chat")
+      .accessibilityLabel("Respond in chat")
+      .accessibilityHint(
+        "Respond to \(target.reference.title) in \(target.reference.coordinator) chat"
+      )
+      .accessibilityIdentifier("activeWorkRespond:\(id)")
     }
   }
 
