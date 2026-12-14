@@ -6,7 +6,8 @@ set -euo pipefail
 all_configs=(light dark ax2-light ax2-dark contrast-light)
 usage() {
   printf 'Usage: %s <simulator-udid> <output-dir> [config ...]\n' "$0" >&2
-  printf 'Configs: %s (default: all)\n' "${all_configs[*]}" >&2
+  printf 'Configs, one per argument: %s (default: all)\n' "${all_configs[*]}" >&2
+  printf 'The output folder must not already hold a folder named for a chosen config.\n' >&2
   printf 'TOUR_ONLY="testA testB" runs only those ScreenshotTourTests methods.\n' >&2
 }
 if (( $# < 2 )); then
@@ -21,18 +22,33 @@ if [[ ! "$udid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]]; then
   printf 'Refusing to run without an explicit simulator UDID: %s\n' "$udid" >&2
   exit 64
 fi
+is_config() {
+  local candidate=$1 config
+  for config in "${all_configs[@]}"; do
+    if [[ "$candidate" == "$config" ]]; then return 0; fi
+  done
+  return 1
+}
+
 configs=("$@")
 if (( ${#configs[@]} == 0 )); then configs=("${all_configs[@]}"); fi
+chosen=
 for config in "${configs[@]}"; do
-  case " ${all_configs[*]} " in
-    *" $config "*) ;;
-    *) printf 'Unknown config: %s\n' "$config" >&2; usage; exit 64 ;;
+  if [[ "$config" == *" "* ]]; then
+    printf 'Configs are one word each, so pass them separately: %s\n' "$config" >&2
+    usage
+    exit 64
+  fi
+  if ! is_config "$config"; then
+    printf 'Unknown config: %s\n' "$config" >&2
+    usage
+    exit 64
+  fi
+  case " $chosen " in
+    *" $config "*) printf 'Config given twice: %s\n' "$config" >&2; exit 64 ;;
   esac
+  chosen+=" $config"
 done
-if ! xcrun simctl list devices | grep -F "($udid) (Booted)" >/dev/null; then
-  printf 'Simulator %s is not booted. Boot it first: xcrun simctl boot %s\n' "$udid" "$udid" >&2
-  exit 65
-fi
 
 native_dir=$(cd "$(dirname "$0")/.." && pwd)
 repo_root=$(cd "$native_dir/.." && pwd)
@@ -40,6 +56,17 @@ derived="$repo_root/build/DerivedData"
 results="$derived/tour-results"
 mkdir -p "$results" "$output"
 output=$(cd "$output" && pwd)
+for config in "${configs[@]}"; do
+  if [[ -e "$output/$config" ]]; then
+    printf 'Refusing to write into %s, which exists. Pass a new, empty output folder.\n' \
+      "$output/$config" >&2
+    exit 73
+  fi
+done
+if ! xcrun simctl list devices | grep -F "($udid) (Booted)" >/dev/null; then
+  printf 'Simulator %s is not booted. Boot it first: xcrun simctl boot %s\n' "$udid" "$udid" >&2
+  exit 65
+fi
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 logs="$results/$stamp"
 mkdir -p "$logs"
@@ -106,8 +133,7 @@ for config in "${configs[@]}"; do
   exported="$logs/$config-attachments"
   rm -rf "$exported"
   xcrun xcresulttool export attachments --path "$bundle" --output-path "$exported" >/dev/null
-  rm -rf "${output:?}/$config"
-  mkdir -p "$output/$config"
+  mkdir "$output/$config"
   python3 - "$exported" "$output/$config" <<'PY' || status=1
 import json
 import re
