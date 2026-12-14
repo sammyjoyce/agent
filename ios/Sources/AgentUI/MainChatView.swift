@@ -82,6 +82,8 @@ public struct MainChatView: View {
   @State private var pendingAlertLatest: FeedScope?
   @State private var importingFiles = false
   @State private var pickerHold: UUID?
+  @State private var jumpsToLatest = 0
+  @State private var sentOrStopped = 0
   #if os(iOS)
     @State private var choosingPhoto = false
     @State private var selectedPhoto: PhotosPickerItem?
@@ -187,89 +189,77 @@ public struct MainChatView: View {
   private var chatBody: some View {
     let workSummary = model.activeWorkSummary
     VStack(spacing: 0) {
-      if !workSummary.isEmpty && !inspecting && model.activeSidechat == nil {
-        ActiveWorkStrip(summary: workSummary) { presentedSheet = .activeWork }
-      }
-      Group {
+      StatusCard {
+        if !workSummary.isEmpty && !inspecting && model.activeSidechat == nil {
+          ActiveWorkStrip(summary: workSummary) { presentedSheet = .activeWork }
+        }
         if model.namesLanes {
           let visibleProfiles = model.profiles.filter { laneState($0) != nil }
-          if !visibleProfiles.isEmpty {
-            VStack(spacing: 0) {
-              ForEach(visibleProfiles) { profile in laneStatus(profile) }
-            }
-            .background(.background)
-            .overlay(alignment: .bottom) { Divider() }
-          }
+          ForEach(visibleProfiles) { profile in laneStatus(profile) }
         } else if let shown = model.scope.coordinator,
           let profile = model.profiles.first(where: { $0.id == shown })
         {
-          if laneState(profile) != nil {
-            laneStatus(profile)
-              .background(.background)
-              .overlay(alignment: .bottom) { Divider() }
-          }
+          laneStatus(profile)
         } else if let status = connectionStatus {
-          HStack(spacing: 8) {
-            ProgressView().controlSize(.mini)
-            Text(status).font(.footnote).foregroundStyle(.secondary)
+          HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(status).foregroundStyle(.secondary)
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 16).padding(.vertical, 8)
-          .background(.background)
-          .overlay(alignment: .bottom) { Divider() }
+          .statusLine()
           .accessibilityElement(children: .contain)
           .accessibilityIdentifier("connectionStatusBanner")
         }
-      }
-      .zIndex(1)
-      ForEach(model.sourceReports.filter { model.scope.shows($0.id) && $0.warning != nil }) {
-        report in
-        Button {
-          presentedSheet = .sourceDetails
-        } label: {
-          HStack {
-            Label {
-              model.namesLanes
-                ? badge(report.id).title + Text(" \(report.warning ?? "")")
-                : Text(report.warning ?? "")
-            } icon: {
-              Image(systemName: "exclamationmark.triangle")
+        ForEach(model.sourceReports.filter { model.scope.shows($0.id) && $0.warning != nil }) {
+          report in
+          Button {
+            presentedSheet = .sourceDetails
+          } label: {
+            HStack(spacing: 10) {
+              Label {
+                model.namesLanes
+                  ? badge(report.id).title + Text(" \(report.warning ?? "")")
+                  : Text(report.warning ?? "")
+              } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+              }
+              .multilineTextAlignment(.leading)
+              Spacer(minLength: 8)
+              Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
             }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right").font(.caption)
+            .foregroundStyle(.primary)
+            .statusLine()
+            .contentShape(Rectangle())
           }
-          .font(.footnote).foregroundStyle(.primary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 16).padding(.vertical, 8)
-          .frame(minHeight: 44)
-          .background(.orange.opacity(0.1), ignoresSafeAreaEdges: [])
-          .contentShape(Rectangle())
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("sourceCoverageWarning")
+          .accessibilityHint("Show source accounts and errors")
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("sourceCoverageWarning")
-        .accessibilityHint("Show source accounts and errors")
-      }
-      if inspecting, !relatedWork.isEmpty, let inspectRelated {
-        Menu("Related work", systemImage: "point.3.connected.trianglepath.dotted") {
-          ForEach(relatedWork, id: \.conversationId) { item in
-            Button("\(item.agentId == nil ? "Parent" : "Sub-agent"): \(item.title)") {
-              inspectRelated(item)
+        if inspecting, !relatedWork.isEmpty, let inspectRelated {
+          Menu("Related work", systemImage: "point.3.connected.trianglepath.dotted") {
+            ForEach(relatedWork, id: \.conversationId) { item in
+              Button("\(item.agentId == nil ? "Parent" : "Sub-agent"): \(item.title)") {
+                inspectRelated(item)
+              }
             }
           }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(
-          .vertical, 8
-        )
-        .accessibilityIdentifier("relatedWork")
-      }
-      if let alertNotice {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-          Text(alertNotice).frame(maxWidth: .infinity, alignment: .leading)
-          Button("Dismiss notification notice", systemImage: "xmark") {
-            self.alertNotice = nil
-          }.labelStyle(.iconOnly)
+          .statusLine()
+          .accessibilityIdentifier("relatedWork")
         }
-        .font(.footnote).padding(.horizontal, 16).padding(.vertical, 8)
-        .accessibilityIdentifier("notificationNotice")
+        if let alertNotice {
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Label(alertNotice, systemImage: "bell.badge")
+              .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss notification notice", systemImage: "xmark") {
+              self.alertNotice = nil
+            }
+            .labelStyle(.iconOnly).foregroundStyle(.secondary)
+            // A full touch target that does not make the row taller.
+            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).padding(.vertical, -6)
+          }
+          .statusLine()
+          .accessibilityIdentifier("notificationNotice")
+        }
       }
       transcript.id(model.scope)
       if let error = model.draftError {
@@ -600,14 +590,19 @@ public struct MainChatView: View {
   }
   @ViewBuilder private func laneStatus(_ profile: CoordinatorProfile) -> some View {
     if let state = laneState(profile) {
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
+      HStack(spacing: 10) {
+        if state.waiting {
+          ProgressView().controlSize(.small)
+        } else {
+          Image(systemName: state.retry ? "wifi.exclamationmark" : "exclamationmark.circle")
+            .foregroundStyle(.secondary).accessibilityHidden(true)
+        }
         (model.namesLanes
           ? badge(profile.id).title + Text(" \(state.message)").foregroundStyle(.secondary)
           : Text(state.message).foregroundStyle(.secondary))
-          .font(.footnote).fixedSize(horizontal: false, vertical: true)
+          .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityLabel("\(profile.name.description). \(state.message)")
-        if state.waiting { ProgressView().controlSize(.mini) }
         if state.retry {
           Button("Try again") {
             if !model.paired(profile.id), let coordinators {
@@ -616,10 +611,11 @@ public struct MainChatView: View {
               Task { await model.reconnect(profile.id) }
             }
           }
-          .font(.footnote).accessibilityLabel("Try \(profile.name.description) again")
+          .statusAction()
+          .accessibilityLabel("Try \(profile.name.description) again")
         }
       }
-      .padding(.horizontal, 16).padding(.vertical, 8)
+      .statusLine()
       .accessibilityElement(children: .contain)
       .accessibilityIdentifier("connectionStatusBanner")
     }
@@ -635,8 +631,19 @@ public struct MainChatView: View {
           // one lazy layout so explicit row targets remain discoverable.
           Section {
             if model.rows.isEmpty && model.shownHeld.isEmpty {
-              Text("No messages yet").font(.callout).foregroundStyle(.primary)
-                .frame(maxWidth: .infinity).padding(.vertical, 32)
+              ZStack {
+                // The empty state sits near the middle of the feed, and still gets its own
+                // height when the feed is shorter than it, as with large text in landscape.
+                Color.clear.containerRelativeFrame(.vertical) { height, _ in height * 0.7 }
+                ContentUnavailableView {
+                  Label("No messages yet", systemImage: "bubble.left.and.text.bubble.right")
+                } description: {
+                  if !inspecting, model.connection == .connected {
+                    Text("Send a message to start the conversation.")
+                      .foregroundStyle(.primary.opacity(0.65))
+                  }
+                }
+              }
             }
             if let heldError = model.heldError {
               Text(heldError).font(.callout).foregroundStyle(.red)
@@ -686,6 +693,7 @@ public struct MainChatView: View {
                   Text("Load earlier messages")
                 }
               }
+              .statusAction()
               .disabled(model.loadingHistory).frame(maxWidth: .infinity).padding(.vertical)
               .id(TranscriptControlAnchor.earlier)
               .onScrollVisibilityChange(threshold: 0.1) { visible in
@@ -820,29 +828,37 @@ public struct MainChatView: View {
         scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom)
       }
       .clipped()
+      .overlay(alignment: .top) { ScrollEdgeFade(fading: .top) }
       .safeAreaInset(edge: .bottom, spacing: 0) {
-        if showsLatestBar {
-          HStack {
-            Spacer()
-            Button("Latest", systemImage: "arrow.down") {
-              followsLatest = true
-              historyRequest = .latest(UUID(), scope: model.scope)
-              if reduceMotion {
-                scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom)
-              } else {
-                withAnimation { scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom) }
+        VStack(spacing: 0) {
+          if showsLatestBar {
+            HStack {
+              Spacer()
+              Button("Latest", systemImage: "arrow.down") {
+                jumpsToLatest += 1
+                followsLatest = true
+                historyRequest = .latest(UUID(), scope: model.scope)
+                if reduceMotion {
+                  scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom)
+                } else {
+                  withAnimation {
+                    scroll.scrollTo(TranscriptControlAnchor.latest, anchor: .bottom)
+                  }
+                }
               }
+              .accessibilityIdentifier("latest-messages")
+              .glassButtonStyle().buttonBorderShape(.capsule).tint(.primary)
+              .sensoryFeedback(.impact(weight: .light), trigger: jumpsToLatest)
             }
-            .accessibilityIdentifier("latest-messages")
-            .buttonStyle(.borderedProminent).tint(.primary)
-            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
-            .clipShape(Capsule())
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            // A drag that starts on the bar scrolls the transcript under it.
+            .background { Rectangle().fill(.background).allowsHitTesting(false) }
           }
-          .padding(.horizontal, 16)
-          .padding(.vertical, 8)
-          // A drag that starts on the bar scrolls the transcript under it.
-          .background { Rectangle().fill(.background).allowsHitTesting(false) }
-          .overlay(alignment: .top) { Divider().allowsHitTesting(false) }
+        }
+        .frame(maxWidth: .infinity)
+        .background(alignment: .top) {
+          ScrollEdgeFade(fading: .bottom).offset(y: -ScrollEdgeFade.height)
         }
       }
     }
@@ -981,10 +997,16 @@ public struct MainChatView: View {
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
-    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+    .concentricBackground(.fill.quaternary, fallbackRadius: Self.composerInnerRadius)
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier(id)
   }
+  /// Half of a 44-point control plus the padding around it.
+  private static let composerRadius: CGFloat = 27
+  private static let composerPadding: CGFloat = 5
+  private static let composerInnerRadius = composerRadius - composerPadding
+  private static let composerShape = RoundedRectangle(
+    cornerRadius: composerRadius, style: .continuous)
   private var composerLayout: AnyLayout {
     #if os(iOS)
       AnyLayout(
@@ -1012,156 +1034,168 @@ public struct MainChatView: View {
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
       }
-      if let reply = model.replyTarget {
-        composerContextBanner(
-          heading: "Replying to \(reply.role.speakerLabel)", excerpt: reply.excerpt, lines: 1,
-          id: "replyTargetBanner", cancel: "Cancel reply", cancelID: "cancelReplyButton")
-      } else if let work = model.workResponseTarget?.reference {
-        composerContextBanner(
-          heading: "Responding in \(work.coordinator) chat", excerpt: work.excerpt, lines: 2,
-          id: "workResponseBanner", cancel: "Cancel work response", cancelID: "cancelWorkResponse")
-      }
-      if !model.attachments.isEmpty {
-        HStack {
-          Text("Unsent attachments").font(.caption).foregroundStyle(.secondary)
-          Spacer()
+      VStack(spacing: 6) {
+        if let reply = model.replyTarget {
+          composerContextBanner(
+            heading: "Replying to \(reply.role.speakerLabel)", excerpt: reply.excerpt, lines: 1,
+            id: "replyTargetBanner", cancel: "Cancel reply", cancelID: "cancelReplyButton")
+        } else if let work = model.workResponseTarget?.reference {
+          composerContextBanner(
+            heading: "Responding in \(work.coordinator) chat", excerpt: work.excerpt, lines: 2,
+            id: "workResponseBanner", cancel: "Cancel work response", cancelID: "cancelWorkResponse"
+          )
         }
-        ScrollView(.horizontal) {
-          HStack(spacing: 8) {
-            ForEach(model.attachments) { file in
-              HStack(spacing: 0) {
-                AttachmentLabel(reference: file.reference)
-                Button("Remove \(file.reference.name)", systemImage: "xmark.circle.fill") {
-                  Task { await model.removeAttachment(file) }
+        if !model.attachments.isEmpty {
+          HStack {
+            Text("Unsent attachments").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+          }
+          .padding(.horizontal, 10).padding(.top, 4)
+          ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+              ForEach(model.attachments) { file in
+                HStack(spacing: 0) {
+                  AttachmentLabel(reference: file.reference)
+                  Button("Remove \(file.reference.name)", systemImage: "xmark.circle.fill") {
+                    Task { await model.removeAttachment(file) }
+                  }
+                  .labelStyle(.iconOnly).symbolRenderingMode(.hierarchical)
+                  .foregroundStyle(.secondary).frame(minWidth: 44, minHeight: 44)
+                  .disabled(model.admitting || model.preparingAttachments)
                 }
-                .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
-                .disabled(model.admitting || model.preparingAttachments)
               }
             }
+            .padding(.horizontal, 5)
           }
+          .scrollIndicators(.hidden)
         }
-      }
-      composerLayout {
-        Menu {
-          Section("Attachments") {
-            Button("Choose files", systemImage: "folder") { importingFiles = beginPicker() }
-            #if os(iOS)
-              Button("Choose photo", systemImage: "photo") { choosingPhoto = beginPicker() }
-            #endif
-          }.disabled(
-            model.admitting || model.preparingAttachments || dictating
+        composerLayout {
+          Menu {
+            Section("Attachments") {
+              Button("Choose files", systemImage: "folder") { importingFiles = beginPicker() }
+              #if os(iOS)
+                Button("Choose photo", systemImage: "photo") { choosingPhoto = beginPicker() }
+              #endif
+            }.disabled(
+              model.admitting || model.preparingAttachments || dictating
+                || model.attachments.count >= AttachmentLimits.maximumCount)
+            Menu("Commands", systemImage: "command") {
+              ForEach(model.commands, id: \.usage) { command in
+                Button {
+                  model.insertCommand(command)
+                } label: {
+                  Text(command.usage)
+                  Text(command.description)
+                }
+              }
+            }.disabled(
+              model.admitting || dictating || model.commands.isEmpty
+                || model.workResponseTarget != nil)
+            Picker("Delivery", selection: $model.mode) {
+              Text("Steer").tag(InputMode.steer)
+              Text("Follow-up").tag(InputMode.followUp)
+            }.pickerStyle(.inline).disabled(model.admitting || dictating)
+            if model.busy {
+              Button("Stop response", systemImage: "stop.fill") {
+                let shown = model.scope
+                Task { await model.interrupt(in: shown) }
+              }
+            }
+          } label: {
+            Image(systemName: "plus").controlGlyph(.title3)
+              .frame(width: 44, height: 44).contentShape(Circle())
+          }
+          .tint(.primary).accessibilityLabel("Add attachments or commands")
+          .accessibilityIdentifier("composerMenu").disabled(!model.draftReady)
+          PasteButton(supportedContentTypes: [.image]) { providers in
+            model.attach(providers: providers)
+          }
+          .labelStyle(.iconOnly).buttonBorderShape(.circle)
+          .frame(minWidth: 44, minHeight: 44)
+          .accessibilityLabel("Paste images")
+          .disabled(
+            !model.draftReady || model.preparingAttachments || model.admitting || dictating
               || model.attachments.count >= AttachmentLimits.maximumCount)
-          Menu("Commands", systemImage: "command") {
-            ForEach(model.commands, id: \.usage) { command in
-              Button {
-                model.insertCommand(command)
-              } label: {
-                Text(command.usage)
-                Text(command.description)
+          Group {
+            #if os(iOS)
+              draftField
+            #else
+              // Top-aligned, so a wrapping draft's first line stays beside the chip.
+              HStack(alignment: .top, spacing: 4) {
+                if let recipient = model.shownChip { chip(recipient) }
+                // A key that leaves the text as it was, such as one finishing an inline
+                // prediction, gets no field update, and SwiftUI then drops the next change made in
+                // code, such as Send's clear. A new binding each render gives the field that update.
+                TextField(
+                  placeholder, text: Binding(get: { model.draft }, set: { model.draft = $0 }),
+                  axis: .vertical
+                )
+                .focused($composerFocused)
+                .lineLimit(1...6).textFieldStyle(.plain).padding(.vertical, 11)
+                .padding(.horizontal, 2)
+                .accessibilityLabel("Message the coordinator").accessibilityIdentifier(
+                  "Message the coordinator")
               }
-            }
-          }.disabled(
-            model.admitting || dictating || model.commands.isEmpty
-              || model.workResponseTarget != nil)
-          Picker("Delivery", selection: $model.mode) {
-            Text("Steer").tag(InputMode.steer)
-            Text("Follow-up").tag(InputMode.followUp)
-          }.pickerStyle(.inline).disabled(model.admitting || dictating)
-          if model.busy {
-            Button("Stop response", systemImage: "stop.fill") {
-              let shown = model.scope
-              Task { await model.interrupt(in: shown) }
-            }
+            #endif
           }
-        } label: {
-          Image(systemName: "plus").font(.system(size: 19, weight: .regular))
-            .frame(width: 44, height: 44).contentShape(Circle())
-        }
-        .tint(.primary).accessibilityLabel("Add attachments or commands")
-        .accessibilityIdentifier("composerMenu").disabled(!model.draftReady)
-        PasteButton(supportedContentTypes: [.image]) { providers in
-          model.attach(providers: providers)
-        }
-        .labelStyle(.iconOnly).buttonBorderShape(.circle)
-        .frame(minWidth: 44, minHeight: 44)
-        .accessibilityLabel("Paste images")
-        .disabled(
-          !model.draftReady || model.preparingAttachments || model.admitting || dictating
-            || model.attachments.count >= AttachmentLimits.maximumCount)
-        Group {
+          .disabled(!model.draftReady)
+          // The field drops a rewrite made inside its own write, so the tag moves after it. Tags are
+          // read from committed text alone, so one an input method composes moves once committed.
+          .onChange(of: model.committed) { model.promoteTypedTag() }
+          // Mark the complete editor subview, not a view inside its modifiers.
+          .layoutValue(key: ComposerEditorLayoutKey.self, value: true)
           #if os(iOS)
-            draftField
-          #else
-            // Top-aligned, so a wrapping draft's first line stays beside the chip.
-            HStack(alignment: .top, spacing: 4) {
-              if let recipient = model.shownChip { chip(recipient) }
-              // A key that leaves the text as it was, such as one finishing an inline
-              // prediction, gets no field update, and SwiftUI then drops the next change made in
-              // code, such as Send's clear. A new binding each render gives the field that update.
-              TextField(
-                placeholder, text: Binding(get: { model.draft }, set: { model.draft = $0 }),
-                axis: .vertical
-              )
-              .focused($composerFocused)
-              .lineLimit(1...6).textFieldStyle(.plain).padding(.vertical, 11)
-              .padding(.horizontal, 2)
-              .accessibilityLabel("Message the coordinator").accessibilityIdentifier(
-                "Message the coordinator")
+            if let dictation, dictation.model != .unsupported {
+              MicButton(dictation: dictation, target: dictationTarget)
             }
           #endif
-        }
-        .disabled(!model.draftReady)
-        // The field drops a rewrite made inside its own write, so the tag moves after it. Tags are
-        // read from committed text alone, so one an input method composes moves once committed.
-        .onChange(of: model.committed) { model.promoteTypedTag() }
-        // Mark the complete editor subview, not a view inside its modifiers.
-        .layoutValue(key: ComposerEditorLayoutKey.self, value: true)
-        #if os(iOS)
-          if let dictation, dictation.model != .unsupported {
-            MicButton(dictation: dictation, target: dictationTarget)
-          }
-        #endif
-        Button {
-          if showsStop {
-            let shown = model.scope
-            Task { await model.interrupt(in: shown) }
-          } else {
-            #if os(iOS)
-              composerEditor.submit { text in
-                model.draft = text
-                return model.submit()
-              }
-            #else
-              _ = model.submit()
-            #endif
-          }
-        } label: {
-          Group {
-            if model.admitting || model.preparingAttachments {
-              ProgressView().tint(colorScheme == .dark ? .black : .white)
+          Button {
+            if showsStop {
+              sentOrStopped += 1
+              let shown = model.scope
+              Task { await model.interrupt(in: shown) }
             } else {
-              Image(systemName: showsStop ? "stop.fill" : "arrow.up")
-                .font(.system(size: 15, weight: .semibold))
+              #if os(iOS)
+                let sent = composerEditor.submit { text in
+                  model.draft = text
+                  return model.submit()
+                }
+              #else
+                let sent = model.submit()
+              #endif
+              if sent { sentOrStopped += 1 }
             }
+          } label: {
+            Group {
+              if model.admitting || model.preparingAttachments {
+                ProgressView().tint(colorScheme == .dark ? .black : .white)
+              } else {
+                Image(systemName: showsStop ? "stop.fill" : "arrow.up")
+                  .font(.system(size: 15, weight: .semibold))
+                  .contentTransition(.symbolEffect(.replace))
+                  .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: showsStop)
+              }
+            }
+            // Fixed colors, because glass draws a `.primary` fill as a translucent one.
+            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+            .frame(width: 32, height: 32)
+            .background(colorScheme == .dark ? Color.white : Color.black, in: Circle())
+            .opacity(showsStop || (model.canSend && !dictating) ? 1 : 0.25)
+            .frame(width: 44, height: 44).contentShape(Circle())
           }
-          .foregroundStyle(.background).frame(width: 32, height: 32)
-          .background(.primary, in: Circle())
-          .opacity(showsStop || (model.canSend && !dictating) ? 1 : 0.25)
-          .frame(width: 44, height: 44).contentShape(Circle())
+          .buttonStyle(.plain)
+          .sensoryFeedback(.impact(weight: .light), trigger: sentOrStopped)
+          .disabled(showsStop ? model.connection != .connected : !model.canSend || dictating)
+          .accessibilityLabel(
+            showsStop ? "Stop response" : model.mode == .steer ? "Send message" : "Queue follow-up")
         }
-        .buttonStyle(.plain)
-        .disabled(showsStop ? model.connection != .connected : !model.canSend || dictating)
-        .accessibilityLabel(
-          showsStop ? "Stop response" : model.mode == .steer ? "Send message" : "Queue follow-up")
       }
-      .padding(5)
-      .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 26))
-      .overlay {
-        RoundedRectangle(cornerRadius: 26).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
-      }
+      .padding(Self.composerPadding)
+      .containerShape(Self.composerShape)
+      .glassSurface(in: Self.composerShape)
       if model.addressesByName || model.workResponseTarget != nil {
         RecipientLine(model: model)
       }
@@ -1247,11 +1281,7 @@ public struct MainChatView: View {
       }
     }
     .padding(6).frame(maxWidth: 220)
-    .background(.background, in: RoundedRectangle(cornerRadius: 18))
-    .overlay {
-      RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
-    }
-    .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+    .glassSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 44)
   }
   private var connectionSettings: some View {
@@ -1396,6 +1426,9 @@ public struct MainChatView: View {
         }
       }
       .navigationTitle("Connection")
+      #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+      #endif
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") { presentedSheet = nil }.accessibilityIdentifier("dismissConnection")
@@ -1749,9 +1782,7 @@ private struct HeldMessageRow: View {
           AttachmentLabel(reference: reference)
         }
       }
-      .padding(14)
-      .background(
-        Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      .userBubble()
       Label(
         message.item.accepted
           ? "Held from before the update. Its coordinator already saved it."
@@ -1820,6 +1851,15 @@ private enum HistoryNavigation: Hashable {
   case entry(UUID, entryID: String, scope: FeedScope)
 }
 
+extension View {
+  fileprivate func userBubble(_ shown: Bool = true) -> some View {
+    padding(.horizontal, shown ? 14 : 0).padding(.vertical, shown ? 10 : 0)
+      .background(
+        shown ? AnyShapeStyle(.fill.tertiary) : AnyShapeStyle(.clear),
+        in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+  }
+}
+
 struct MessageRow: View {
   let model: RowModel
   let retry: (String) -> Void
@@ -1858,11 +1898,7 @@ struct MessageRow: View {
   var body: some View {
     VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
       content
-        .padding(isUser ? 14 : 0)
-        .background(
-          isUser ? AnyShapeStyle(Color.primary.opacity(0.07)) : AnyShapeStyle(.clear),
-          in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-        )
+        .userBubble(isUser)
         .frame(
           maxWidth: isUser && !typeSize.isAccessibilitySize ? 520 : .infinity,
           alignment: isUser ? .trailing : .leading)
@@ -1994,7 +2030,8 @@ struct MessageRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            .background(
+              .fill.quaternary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
           }
           .buttonStyle(.plain)
           .accessibilityIdentifier("replyQuoteCard:\(reply.entryId)")
@@ -2096,6 +2133,7 @@ struct RichMessage: View {
   private var copyButtonWidth: CGFloat {
     showsCopyButtons ? CopyBlockButton.trailingWidthABlockKeepsClear : 0
   }
+  private static let blockShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       ForEach(blocks.indices, id: \.self) { index in
@@ -2104,7 +2142,7 @@ struct RichMessage: View {
           Text(text).font(textStyle).lineSpacing(leading).messageTextSelection()
             .fixedSize(horizontal: false, vertical: true)
         case .heading(let text, let level):
-          Text(text).font(compact ? textStyle : level <= 2 ? .title3 : .headline)
+          Text(text).font(compact ? textStyle : level <= 2 ? .title3.weight(.semibold) : .headline)
             .accessibilityAddTraits(.isHeader)
             .messageTextSelection()
         case .quote(let quote, let listItemDepth):
@@ -2126,7 +2164,7 @@ struct RichMessage: View {
         case .code(let code, let language):
           VStack(alignment: .leading, spacing: 8) {
             if showsCopyButtons || !language.isEmpty {
-              Text(language).font(.caption).foregroundStyle(.secondary)
+              Text(language).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 .padding(.trailing, copyButtonWidth)
             }
             ScrollView(.horizontal) {
@@ -2137,7 +2175,7 @@ struct RichMessage: View {
           .overlay(alignment: .trailingFirstTextBaseline) {
             if showsCopyButtons { CopyBlockButton(text: code, label: "Copy code") }
           }
-          .padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+          .padding(12).background(.fill.quaternary, in: Self.blockShape)
         case .table(let rows):
           ScrollView(.horizontal) {
             Grid(alignment: .topLeading, horizontalSpacing: columnSpacing, verticalSpacing: 10) {
@@ -2155,7 +2193,8 @@ struct RichMessage: View {
                 }
               }
             }.padding(12)
-          }.background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+          }
+          .background(.fill.quaternary, in: Self.blockShape)
         }
       }
     }
@@ -2207,6 +2246,9 @@ private struct NoticeDetailsView: View {
       }
       .textSelection(.enabled)
       .navigationTitle("Notice details")
+      #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+      #endif
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") { dismiss() }

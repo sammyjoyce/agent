@@ -94,7 +94,7 @@
       case (nil, .downloading(let fraction, _)):
         ProgressView(value: fraction).progressViewStyle(.circular)
       case (nil, _):
-        Image(systemName: "mic").font(.system(size: 19, weight: .regular))
+        Image(systemName: "mic").controlGlyph(.title3)
           .foregroundStyle(disabled ? .secondary : .primary)
       }
     }
@@ -126,7 +126,7 @@
           .frame(maxWidth: .infinity, alignment: .leading)
           switch status {
           case .downloading:
-            Button("Cancel") { dictation.cancelDownload() }.font(.footnote.weight(.semibold))
+            Button("Cancel") { dictation.cancelDownload() }.statusAction()
           case .notice(let notice):
             if notice == .microphoneDenied {
               Button("Open Settings") {
@@ -134,9 +134,9 @@
                   UIApplication.shared.open(url)
                 }
               }
-              .font(.footnote.weight(.semibold))
+              .statusAction()
             } else if case .downloadFailed = notice {
-              Button("Try again") { dictation.download() }.font(.footnote.weight(.semibold))
+              Button("Try again") { dictation.download() }.statusAction()
             }
             Button("Dismiss dictation notice", systemImage: "xmark") { dictation.dismissNotice() }
               .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
@@ -174,12 +174,14 @@
   private struct Listening: View {
     let dictation: Dictation
     let held: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
       HStack(spacing: 8) {
         Capsule().fill(.red)
           .frame(width: 4 + 36 * CGFloat(dictation.level), height: 6)
           .frame(width: 40, alignment: .leading)
+          .animation(reduceMotion ? nil : .linear(duration: 0.08), value: dictation.level)
           .accessibilityHidden(true)
         if let started = dictation.take?.started {
           TimelineView(.periodic(from: .now, by: 1)) { _ in
