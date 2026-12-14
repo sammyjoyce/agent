@@ -304,6 +304,8 @@
       let outcome = home.staticTexts.matching(sentence).firstMatch
       XCTAssertTrue(outcome.waitForExistence(timeout: 20), home.debugDescription)
       capture("shortcuts-send-outcome", XCUIScreen.main)
+      home.buttons["Done"].firstMatch.tap()
+      XCTAssertTrue(outcome.waitForNonExistence(timeout: 5), home.debugDescription)
       submits = await work.submitRequests()
       XCTAssertEqual(submits.map(\.text), ["Check the build"])
       XCTAssertEqual(submits.map(\.origin), [.siri])
