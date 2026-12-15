@@ -92,14 +92,19 @@ final class SidechatInteractionTests: XCTestCase {
     let titleField = app.textFields["sidechatTitleField"]
     XCTAssertTrue(titleField.waitForExistence(timeout: 5), app.debugDescription)
     titleField.tap()
-    titleField.typeText("Release Prep")
+    titleField.typeText("Release Prep\n")
+    app.typeText("release-notes\n")
+    app.typeText("Track the rollout.")
 
     let createButton = app.buttons["confirmCreateSidechat"]
     XCTAssertTrue(createButton.wait(for: \.isEnabled, toEqual: true, timeout: 5))
     createButton.tap()
 
     try await eventually {
-      await peer.sidechatCreations().contains { $0.title == "Release Prep" }
+      await peer.sidechatCreations().contains {
+        $0.title == "Release Prep" && $0.slug == "release-notes"
+          && $0.charter == "Track the rollout."
+      }
     }
     XCTAssertTrue(
       app.staticTexts["Release Prep"].waitForExistence(timeout: 10), app.debugDescription)
@@ -133,12 +138,21 @@ final class SidechatInteractionTests: XCTestCase {
       pinnedToggle.tap()
     }
 
+    let editTitle = app.textFields["editSidechatTitleField"]
+    editTitle.tap()
+    editTitle.typeText("\n")
+    app.typeText("-v2\n")
+    app.typeText(" Check staging.")
+
     let saveButton = app.buttons["saveSidechatSettings"]
     XCTAssertTrue(saveButton.wait(for: \.isEnabled, toEqual: true, timeout: 5))
     saveButton.tap()
 
     try await eventually {
-      await peer.sidechatUpdates().contains { $0.pinned == true }
+      await peer.sidechatUpdates().contains {
+        $0.pinned == true && $0.slug == "release-notes-v2"
+          && $0.charter == "Track the rollout. Check staging."
+      }
     }
   }
 

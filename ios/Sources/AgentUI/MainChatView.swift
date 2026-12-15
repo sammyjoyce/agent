@@ -688,11 +688,14 @@ public struct MainChatView: View {
               Button {
                 requestHistory()
               } label: {
-                HStack {
-                  if model.loadingHistory { ProgressView().controlSize(.small) }
-                  Text("Load earlier messages")
-                }
+                Text("Load earlier messages")
+                  .opacity(model.loadingHistory ? 0 : 1)
+                  .overlay {
+                    if model.loadingHistory { ProgressView().controlSize(.small) }
+                  }
               }
+              .accessibilityLabel("Load earlier messages")
+              .accessibilityValue(model.loadingHistory ? "Loading" : "")
               .statusAction()
               .disabled(model.loadingHistory).frame(maxWidth: .infinity).padding(.vertical)
               .id(TranscriptControlAnchor.earlier)

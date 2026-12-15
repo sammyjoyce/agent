@@ -321,6 +321,8 @@ struct SidechatsListView: View {
 }
 
 private struct SidechatFormFields: View {
+  private enum Field { case title, slug, charter }
+  @FocusState private var focus: Field?
   @Binding var title: String
   @Binding var slug: String
   @Binding var charter: String
@@ -341,12 +343,18 @@ private struct SidechatFormFields: View {
   var body: some View {
     Section("Topic") {
       TextField("Title", text: $title)
+        .focused($focus, equals: .title)
+        .submitLabel(.next)
+        .onSubmit { focus = .slug }
         .accessibilityIdentifier(titleIdentifier)
       TextField(slugPlaceholder, text: $slug)
         #if os(iOS)
           .textInputAutocapitalization(.never)
         #endif
         .autocorrectionDisabled()
+        .focused($focus, equals: .slug)
+        .submitLabel(.next)
+        .onSubmit { focus = .charter }
         .accessibilityIdentifier(slugIdentifier)
       if let pinned {
         Toggle("Pinned", isOn: pinned)
@@ -354,7 +362,8 @@ private struct SidechatFormFields: View {
       }
     }
     Section {
-      TextField("Standing instructions for this topic (optional)", text: $charter, axis: .vertical)
+      TextField("Standing instructions (optional)", text: $charter, axis: .vertical)
+        .focused($focus, equals: .charter)
         .lineLimit(3...8)
         .accessibilityIdentifier(charterIdentifier)
     } header: {
@@ -408,10 +417,9 @@ struct CreateSidechatSheet: View {
         SidechatFormFields(
           title: $title, slug: $slug, charter: $charter, isolated: $isolated, alerts: $alerts,
           slugPlaceholder: "Slug (optional)",
-          charterFooter:
-            "Applied to every turn in this side chat alongside your coordinator instructions.",
+          charterFooter: "Applies alongside your coordinator instructions on every turn.",
           behaviorFooter:
-            "Shared side chats can be recalled from Main and tasks. Push notifications default to your Main setting and can be turned On or Off per topic.",
+            "Main and tasks can recall shared chats. Push notifications default to Main.",
           titleIdentifier: "sidechatTitleField", slugIdentifier: "sidechatSlugField",
           charterIdentifier: "sidechatCharterField", isolatedIdentifier: "sidechatIsolatedToggle",
           notificationsIdentifier: "sidechatNotificationsPicker")
