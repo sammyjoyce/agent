@@ -13,6 +13,7 @@ import type { AuthorityRecord } from "../../src/generated/AuthorityRecord.js";
 import type { AuthorityState } from "../../src/generated/AuthorityState.js";
 import type { CheckpointRecord } from "../../src/generated/CheckpointRecord.js";
 import type { StopEvidence } from "../../src/generated/StopEvidence.js";
+import type { RecoveryInventory } from "../../src/generated/RecoveryInventory.js";
 import type { UnfinishedDelivery } from "../../src/generated/UnfinishedDelivery.js";
 import type { UnfinishedToolCall } from "../../src/generated/UnfinishedToolCall.js";
 import { protocolLines } from "../../src/protocol.js";
@@ -39,6 +40,7 @@ export interface JoinedReceipt { coordinator_id: string; state_dir: string; thro
 export interface FollowedReceipt { coordinator_id: string; from: number; applied: number }
 export interface ReleasedReceipt { coordinator_id: string; epoch: number; evidence: string; candidate: string; posted: boolean }
 export interface PromotedReceipt { coordinator_id: string; holder: string; epoch: number; sealed_head: number; evidence: StopEvidence | null;
+  recovery: RecoveryInventory; coding_quarantined: boolean;
   missing_credentials: string[]; unfinished_tools: UnfinishedToolCall[]; unfinished_deliveries: UnfinishedDelivery[]; unreadable: string[] }
 
 export const exists = (path: string) => stat(path).then(() => true, () => false);
@@ -215,6 +217,7 @@ async function linkRuntime(runtime: string, bridge: string): Promise<void> {
   await mkdir(join(runtime, "failover"), { recursive: true, mode: 0o700 });
   await symlink(bridge, join(runtime, "bridge.js"));
   await symlink(built("../../src/backup-database.js"), join(runtime, "backup-database.js"));
+  await symlink(built("../../src/failover/inspect.js"), join(runtime, "failover", "inspect.js"));
   await symlink(built("../../src/failover/operator.js"), join(runtime, "failover", "operator.js"));
   await symlink(built("../../src/failover/helper.js"), join(runtime, "failover", "helper.js"));
 }

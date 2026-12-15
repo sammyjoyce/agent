@@ -22,6 +22,7 @@ import type { RuntimeCommand } from "../src/generated/RuntimeCommand.js";
 import type { RuntimeEventKind } from "../src/generated/RuntimeEventKind.js";
 import { ATTACHMENT_CHUNK_BYTES } from "../src/generated/attachment-limits.js";
 import { chatGptBatch } from "./fixtures/chatgpt-history.js";
+import { openCoding, request as codingRequest } from "./fixtures/coding-runtime.js";
 import { node, openScheduled, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
 import { LocalFiles } from "../src/failover/retained-files.js";
 
@@ -408,6 +409,25 @@ test("an offline backup restores into a new directory that the production coordi
     }
     assert.ok(await exists(join(restored, "restore-hold.json")), "a restored store starts held");
     assert.deepEqual(await fingerprint(moved), originalFiles, "restore never touches the old store");
+    const legacy = join(directory, "legacy-restore");
+    await cp(restored, legacy, { recursive: true });
+    await rm(join(legacy, "coding-quarantine"));
+    const beforeRelease = await cli(["--state-dir", legacy, "--json", "backup", "inspect-state"]);
+    assert.equal(beforeRelease.code, 0, beforeRelease.stderr);
+    assert.equal(JSON.parse(beforeRelease.stdout).coding_quarantined, true, "a legacy restore hold also blocks coding");
+    const releaseLegacy = await cli(["--state-dir", legacy, "backup", "release"]);
+    assert.equal(releaseLegacy.code, 0, releaseLegacy.stderr);
+    assert.equal(await readFile(join(legacy, "coding-quarantine"), "utf8"), coordinatorId);
+    assert.equal(await exists(join(legacy, "restore-hold.json")), false);
+    const onDisk = await fingerprint(restored);
+    const inspected = await cli(["--state-dir", restored, "--json", "backup", "inspect-state"]);
+    assert.equal(inspected.code, 0, inspected.stderr);
+    const report = JSON.parse(inspected.stdout);
+    assert.equal(report.coding_quarantined, true);
+    assert.deepEqual(report.recovery.coding, { assignments: 0, claims: 0, operations: 0, holds: [] });
+    assert.equal(report.recovery.applied, null);
+    assert.ok(report.recovery.pi_seq > 0);
+    assert.deepEqual(await fingerprint(restored), onDisk, "an inspection must not recover or modify the held state");
 
     server = await start(restored, jobConfig); await ready(server, restored);
     const restoredRead = await readBack(restored, seeded);
@@ -437,6 +457,8 @@ test("an offline backup restores into a new directory that the production coordi
       assert.equal(released.code, 0, `release attempt ${attempt} is idempotent: ${released.stderr}`);
     }
     assert.equal(await exists(join(restored, "restore-hold.json")), false);
+    assert.equal(await readFile(join(restored, "coding-quarantine"), "utf8"), coordinatorId,
+      "releasing background work cannot authorize effects missing from the archive");
 
     server = await start(restored, jobConfig); await ready(server, restored);
     for (const deadline = Date.now() + 30_000; ;) {
@@ -455,6 +477,12 @@ test("an offline backup restores into a new directory that the production coordi
     assert.ok(releasedCollector.calls.includes("resource_collect"), `the registered worker carried out the collection: ${releasedCollector.calls.join(", ")}`);
     await releasedCollector.close();
     await stop(server);
+
+    const afterRelease = await openCoding(restored);
+    try {
+      await assert.rejects(afterRelease.admit(codingRequest("absent-from-backup")), /held for restored archive/u);
+      assert.deepEqual(await afterRelease.live(), []);
+    } finally { await afterRelease.close(); }
   } finally {
     for (const server of servers) {
       if (server.child.pid !== undefined && server.child.exitCode === null && server.child.signalCode === null) {

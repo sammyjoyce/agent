@@ -14,8 +14,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    AUTHORITY_UNREACHABLE_EXIT, FailoverReport, FailoverRequest, FailoverSession, OperatorReport,
-    OperatorRequest,
+    AUTHORITY_UNREACHABLE_EXIT, FailoverReport, FailoverRequest, FailoverSession, InspectionReport,
+    OperatorReport, OperatorRequest,
 };
 use crate::{
     runtime::WriterLock,
@@ -50,6 +50,12 @@ impl FailoverHelper {
     pub fn locate(script: &Path) -> Result<Self> {
         Self::beside(script, "helper.js", "failover helper")
     }
+}
+
+pub(super) fn inspect(script: &Path, state: &Path) -> Result<InspectionReport> {
+    let reader =
+        FailoverScript::<&Path, InspectionReport>::beside(script, "inspect.js", "state reader")?;
+    reader.finish(reader.request(&state)?)
 }
 
 impl FailoverOperator {
@@ -113,12 +119,18 @@ impl<Request: Serialize, Report: DeserializeOwned> FailoverScript<Request, Repor
     }
 
     fn command(&self, session: &FailoverSession, request: &Request) -> Result<Command> {
+        let mut command = self.request(request)?;
+        command.env("AGENT_FAILOVER", serde_json::to_string(session)?);
+        Ok(command)
+    }
+
+    fn request(&self, request: &Request) -> Result<Command> {
         let mut command = Command::new("node");
         command
             .arg("--no-warnings")
             .arg(&self.path)
             .arg(serde_json::to_string(request)?)
-            .env("AGENT_FAILOVER", serde_json::to_string(session)?)
+            .env_remove("AGENT_FAILOVER")
             .stdin(Stdio::null());
         Ok(command)
     }

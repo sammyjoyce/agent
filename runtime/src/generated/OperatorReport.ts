@@ -3,8 +3,7 @@ import type { AuthorityRecord } from "./AuthorityRecord.js";
 import type { AuthorityReply } from "./AuthorityReply.js";
 import type { CheckpointRecord } from "./CheckpointRecord.js";
 import type { LogPosition } from "./LogPosition.js";
-import type { UnfinishedDelivery } from "./UnfinishedDelivery.js";
-import type { UnfinishedToolCall } from "./UnfinishedToolCall.js";
+import type { PiSequence } from "./PiSequence.js";
 
 /**
  * The operator's one line of output. An authority it could not reach is an
@@ -18,12 +17,8 @@ record: AuthorityRecord | null,
 /**
  * Null when the state directory holds no log position.
  */
-applied: LogPosition | null, } | { "result": "stamped" } | { "result": "stored", checkpoint: CheckpointRecord, files: number, bytes: number, } | { "result": "fetched", checkpoint: CheckpointRecord, files: number, bytes: number, } | { "result": "reply", reply: AuthorityReply, } | { "result": "followed", from: LogPosition, applied: LogPosition, } | { "result": "verified", applied: LogPosition,
+applied: LogPosition | null, } | { "result": "stamped" } | { "result": "stored", checkpoint: CheckpointRecord, files: number, bytes: number, } | { "result": "fetched", checkpoint: CheckpointRecord, files: number, bytes: number, } | { "result": "reply", reply: AuthorityReply, } | { "result": "followed", from: LogPosition, applied: LogPosition, } | { "result": "verified", applied: LogPosition, pi_seq: PiSequence,
 /**
  * How many replicated files matched their records.
  */
-files: number, } | { "result": "unfinished", tools: Array<UnfinishedToolCall>, deliveries: Array<UnfinishedDelivery>,
-/**
- * One sentence for each stored record the operator could not read.
- */
-unreadable: Array<string>, };
+files: number, };

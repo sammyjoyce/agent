@@ -4,12 +4,10 @@ import { Type } from "typebox";
 import type { CodingAssignment } from "../generated/CodingAssignment.js";
 import type { CodingFact } from "../generated/CodingFact.js";
 import type { CodingProducer } from "../generated/CodingProducer.js";
-import { assignmentIn, CodingError, codingDigest, codingKind, factBytes, parseCoding, piTaskId } from "./records.js";
+import { assignmentIn, CodingError, codingDigest, codingKind, codingSupervisorVersion, factBytes, parseCoding, piTaskId } from "./records.js";
 
-export const codingChanged = defineSignal({
-  name: "codingChanged", version: 1,
-  schema: Type.Object({ revision: Type.Integer({ minimum: 1, maximum: 0xffff_ffff }) }, { additionalProperties: false }),
-});
+export const codingRevision = Type.Object({ revision: Type.Integer({ minimum: 1, maximum: 0xffff_ffff }) }, { additionalProperties: false });
+export const codingChanged = defineSignal({ name: "codingChanged", version: 1, schema: codingRevision });
 
 type Receipt = { status: "stored" | "replay" | "full"; through: number; signal?: SignalResult };
 
@@ -24,7 +22,7 @@ async function changed(tx: Tx, assignment: CodingAssignment): Promise<SignalResu
   const id = piTaskId(route.taskId), task = await tx.task(id);
   if (task !== undefined) {
     const input = parseCoding("input", task.input);
-    if (task.kind !== codingKind || task.version !== 1 || !task.background || task.owner !== undefined ||
+    if (task.kind !== codingKind || task.version !== codingSupervisorVersion || !task.background || task.owner !== undefined ||
         input.assignmentId !== assignment.id || input.supervisorGeneration !== assignment.supervisorGeneration) {
       throw new CodingError("Mismatched coding supervisor");
     }

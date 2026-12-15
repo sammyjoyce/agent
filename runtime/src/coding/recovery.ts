@@ -1,0 +1,341 @@
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { createRegistry, type ConversationId, type Cursor, type DocumentRecord, type JsonObject, type Page, type Storage } from "@earendil-works/pi-durable";
+import { Type } from "typebox";
+import { Check } from "typebox/value";
+import type { CodingAssignment } from "../generated/CodingAssignment.js";
+import type { CodingClaim } from "../generated/CodingClaim.js";
+import type { CodingHoldReason } from "../generated/CodingHoldReason.js";
+import type { CodingMember } from "../generated/CodingMember.js";
+import type { CodingOperation } from "../generated/CodingOperation.js";
+import type { CodingParent } from "../generated/CodingParent.js";
+import type { CodingRecovery } from "../generated/CodingRecovery.js";
+import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
+import { PartitionedRecords } from "../partitioned-records.js";
+import { nativeConversationId } from "../tasks.js";
+import { claimKey, codingTaskId } from "./admission.js";
+import { codingChanged, codingRevision } from "./facts.js";
+import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, type ReconcileTask } from "./records.js";
+import { installCodingSupervisor } from "./supervisor.js";
+
+type Hold = (reason: CodingHoldReason, ...subject: unknown[]) => void;
+type Parent = { parent: CodingParent; conversationId: ConversationId };
+type Supervisor = NonNullable<Awaited<ReturnType<Storage["task"]>>>;
+const taskRecords = new PartitionedRecords<JsonObject>("agent.task");
+const digest = /^[0-9a-f]{64}$/u;
+
+async function* scan<T extends { id: number }>(load: (cursor?: Cursor) => Promise<Page<T, Cursor>>) {
+  let cursor: Cursor | undefined, previous = 0;
+  do {
+    const page = await load(cursor);
+    for (const item of page.items) {
+      if (!Number.isSafeInteger(item.id) || item.id <= previous) throw new CodingError("Invalid storage scan order");
+      previous = item.id;
+      yield item;
+    }
+    cursor = page.next;
+    if (cursor && !page.items.length) throw new CodingError("Empty storage continuation");
+  } while (cursor);
+}
+
+async function inventory(storage: Storage, hold: Hold) {
+  const documents = new Map<string, DocumentRecord[]>();
+  for await (const record of scan(cursor => storage.scanDocuments({ scope: { kind: "session" }, at: "current" }, 128, cursor, context))) {
+    if (!record.kind.startsWith("agent.coding.") && !record.kind.startsWith("agent.task.") && record.kind !== "agent.tasks") continue;
+    const group = documents.get(record.kind) ?? [];
+    group.push(record);
+    documents.set(record.kind, group);
+  }
+  async function* read({ kind, version, family }: { kind: string; version: number; family?: true }) {
+    const group = documents.get(kind) ?? [];
+    documents.delete(kind);
+    const keys = new Set<string | undefined>();
+    for (const record of group) {
+      if (record.scope.kind !== "session" || (family ? typeof record.key !== "string" : record.key !== undefined) || keys.has(record.key)) {
+        throw new CodingError("Invalid document address");
+      }
+      keys.add(record.key);
+      const saved = await storage.document(record.id, "current", context);
+      if (!saved || saved.version !== version || saved.record.kind !== kind || saved.record.key !== record.key || saved.record.id !== record.id) {
+        throw new CodingError("Unsupported document");
+      }
+      yield saved;
+    }
+  }
+
+  const parents = new Map<string, Parent>(), assignments = new Map<string, CodingAssignment>();
+  const claims = new Map<string, CodingClaim>(), operations = new Map<string, CodingOperation>();
+  const tasksComplete = await taskRecords.inspect(read, (key, value) => {
+    if (value.coding === undefined) return;
+    const parent = parseCoding("parent", value.coding);
+    if (typeof value.conversation_id !== "string" || typeof value.id !== "string") throw new CodingError("Malformed coding owner");
+    if (key !== value.id || parent.objectiveId !== key || codingTaskId(parent.cause) !== key) hold("missing_link", "parent", key);
+    parents.set(key, { parent, conversationId: nativeConversationId(value.conversation_id) });
+  });
+  if (parents.size && !tasksComplete) hold("incomplete_history", "parents");
+  for await (const { value } of read({ kind: "agent.tasks", version: 1 })) {
+    if (!Array.isArray(value.tasks)) throw new CodingError("Malformed task list");
+    for (const item of value.tasks) {
+      if (item && typeof item === "object" && "coding" in item) hold("missing_link", "legacy", parseCoding("parent", item.coding).objectiveId);
+    }
+  }
+  if (parents.size) {
+    const byConversation = new Map<string, string>();
+    for (const [key, { conversationId }] of parents) {
+      const conversation = await storage.conversation(conversationId, context);
+      if (byConversation.has(String(conversationId)) || conversation?.id !== conversationId || conversation.owner) hold("missing_link", "conversation", key);
+      byConversation.set(String(conversationId), key);
+    }
+    for await (const { record, value } of read({ kind: "agent.task.owners", version: 1, family: true })) {
+      if (record.key && typeof value.task_id === "string" && byConversation.get(record.key) === value.task_id && value.agent_id === null) {
+        byConversation.delete(record.key);
+      } else if (typeof value.task_id === "string" && parents.has(value.task_id) && value.agent_id === null) {
+        hold("missing_link", "owner", value.task_id);
+      }
+    }
+    for (const key of byConversation.values()) hold("missing_link", "owner", key);
+  }
+  if (!await codingAssignments.inspect(read, (key, value) => assignments.set(key, parseCoding("assignment", value)))) hold("incomplete_history", "assignments");
+  if (!await codingClaims.inspect(read, (key, value) => claims.set(key, parseCoding("claim", value)))) hold("incomplete_history", "claims");
+  if (!await codingOperations.inspect(read, (key, value) => operations.set(key, parseCoding("operation", value)))) hold("incomplete_history", "operations");
+  let open = codingOpen.definition.initial();
+  for await (const { value } of read(codingOpen.definition)) open = parseCoding("open", value);
+  for (const kind of documents.keys()) if (kind.startsWith("agent.coding.")) throw new CodingError("Unknown coding document");
+  return { parents, assignments, claims, operations, open };
+}
+
+type Inventory = Awaited<ReturnType<typeof inventory>>;
+
+function plannedReservations(parentId: string, { id, spec }: CodingMember, assignment: CodingAssignment | undefined) {
+  const holder = { type: "assignment", parentId, assignmentId: id, role: spec.role, writerGeneration: assignment?.writerGeneration ?? 1 };
+  return spec.scopes.map(scope => codingDigest([claimKey(scope), holder, scope, assignment?.operationKeys ?? []]));
+}
+
+function checkMembership({ parents, assignments, claims, open }: Inventory, hold: Hold) {
+  const unlinked = new Set(open.assignments), expected = new Set<string>(), outside = new Set<string>();
+  if (unlinked.size !== open.assignments.length) hold("incomplete_history", "open");
+  for (const item of open.outside) {
+    if (outside.has(item.id) || !digest.test(item.fingerprint)) hold("missing_link", "outside", item.id);
+    outside.add(item.id);
+    for (const key of item.claimKeys) {
+      const link = codingDigest([key, item.id]);
+      if (expected.has(link)) hold("missing_link", "outside", item.id);
+      expected.add(link);
+    }
+  }
+  const seeded = new Set<string>();
+  for (const [parentId, { parent }] of parents) {
+    if (!parent.seeded || parent.seeded > parent.assignments.length || !parent.revision || !parent.activation ||
+        !digest.test(parent.fingerprint)) hold("incomplete_history", "parent", parentId);
+    if (parent.stopped) hold("stop_debt", "parent", parentId);
+    for (const [index, member] of parent.assignments.entries()) {
+      const { id, spec, claimKeys } = member;
+      if (!unlinked.delete(id) || id !== codingDigest(["agent.coding.assignment", 1, parentId, spec.slot]) ||
+          codingDigest(claimKeys) !== codingDigest(spec.scopes.map(claimKey)) || new Set(claimKeys).size !== claimKeys.length) {
+        hold("missing_link", "member", id);
+      }
+      for (const edge of spec.prerequisites) {
+        const source = parent.assignments.find(item => item.spec.slot === edge.producer)?.spec;
+        if (!source || source === spec || source.predicate !== edge.predicate || source.subject !== edge.subject || edge.revision !== parent.revision) {
+          hold("missing_link", "prerequisite", id);
+        }
+      }
+      const assignment = assignments.get(id);
+      if (index < parent.seeded) {
+        seeded.add(id);
+        if (!assignment || assignment.parentId !== parentId || assignment.revision !== parent.revision ||
+            codingDigest(assignment.claimKeys) !== codingDigest(claimKeys) ||
+            codingDigest(assignment.cursors.map(cursor => cursor.producer)) !== codingDigest(spec.producers)) hold("missing_link", "member", id);
+      }
+      for (const link of plannedReservations(parentId, member, assignment)) expected.add(link);
+    }
+  }
+  for (const id of unlinked) hold("missing_link", "open", id);
+  for (const id of assignments.keys()) if (!seeded.has(id)) hold("missing_link", "member", id);
+  for (const [key, claim] of claims) {
+    if (claim.key !== key) hold("missing_link", "claim", key);
+    if (claim.revision < claim.reservations.length) hold("incomplete_history", "claim", key);
+    for (const { holder, scope, operationKeys } of claim.reservations) {
+      hold("protected_claim", "claim", key, holder);
+      const link = holder.type === "outside" ? codingDigest([key, codingDigest(holder)]) : codingDigest([key, holder, scope, operationKeys]);
+      if (!expected.delete(link) || claimKey(scope) !== key || (holder.type === "outside" && operationKeys.length)) hold("missing_link", "claim", key);
+    }
+  }
+  for (const link of expected) hold("missing_link", "reservation", link);
+}
+
+function checkAssignment(id: string, assignment: CodingAssignment, operations: Map<string, CodingOperation>, hold: Hold) {
+  if (assignment.id !== id || !assignment.writerGeneration || !assignment.supervisorGeneration || !assignment.claimKeys.length ||
+      new Set(assignment.operationKeys).size !== assignment.operationKeys.length) hold("missing_link", "assignment", id);
+  for (const key of assignment.operationKeys) if (operations.get(key)?.assignmentId !== id) hold("missing_link", "operation", key);
+  for (const attempt of [...assignment.activeAttemptRefs, ...assignment.drainingAttemptRefs]) hold("unverified_instance", id, attempt);
+  for (const decision of assignment.decisionRefs) hold("pending_decision", id, decision);
+  if (assignment.desired === "drain" || assignment.drainingAttemptRefs.length || assignment.route.type === "aborted") hold("stop_debt", "assignment", id);
+  if (assignment.route.type === "orphaned") hold("orphan_supervisor", "task", assignment.route.previousTaskId);
+  const cursors = new Map(assignment.cursors.map(cursor => [codingDigest(cursor.producer), cursor.through]));
+  const received = new Set<string>();
+  let incomplete = assignment.incomplete || assignment.processedRev > assignment.factRev || assignment.factRev !== assignment.facts.length ||
+    cursors.size !== assignment.cursors.length || assignment.cursors.reduce((count, cursor) => count + cursor.through, 0) !== assignment.facts.length;
+  for (const fact of assignment.facts) {
+    const source = codingDigest(fact.producer), key = source + ":" + fact.sequence;
+    if (fact.assignmentId !== id || fact.writerGeneration !== assignment.writerGeneration || !cursors.has(source)) hold("missing_link", "fact", id);
+    if (!fact.sequence || fact.sequence > (cursors.get(source) ?? 0) || received.has(key)) incomplete = true;
+    received.add(key);
+  }
+  if (incomplete) hold("incomplete_history", "assignment", id);
+}
+
+function checkOperations({ assignments, operations, parents }: Inventory, hold: Hold) {
+  for (const [key, operation] of operations) {
+    const assignment = assignments.get(operation.assignmentId), parent = assignment && parents.get(assignment.parentId)?.parent;
+    if (operation.key !== key || operationKey(operation) !== key || !assignment?.operationKeys.includes(key) ||
+        !parent || parent.cause.coordinator !== operation.coordinator || parent.seeded !== parent.assignments.length) hold("missing_link", "operation", key);
+    if (!operation.ordinals.length) hold("pending_operation", "operation", key);
+    const dispatches = new Set<string>();
+    for (const [index, dispatch] of operation.ordinals.entries()) {
+      if (dispatch.ordinal !== index + 1 || dispatches.has(dispatch.dispatchId) || !dispatch.writerGeneration ||
+          (assignment && dispatch.writerGeneration > assignment.writerGeneration) || dispatch.updatedAt < dispatch.createdAt) {
+        hold("incomplete_history", "operation", key);
+      }
+      dispatches.add(dispatch.dispatchId);
+      const disposition = dispatch.disposition;
+      switch (disposition) {
+        case "prepared": hold("pending_operation", "operation", key); break;
+        case "attempting": case "unknown": hold("uncertain_operation", "operation", key); break;
+        case "accepted": case "observed":
+          if (!dispatch.verificationRefs.length) hold("unverified_outcome", "operation", key);
+          break;
+        case "withdrawn": case "notSent": break;
+        default: disposition satisfies never;
+      }
+    }
+  }
+}
+
+// Pi persists first-writer-wins signal values in task memos, separate from the sleep and wake keys.
+const signalMemo = Type.Union([
+  Type.Object({ expired: Type.Literal(true) }, { additionalProperties: false }),
+  Type.Object({ version: Type.Literal(codingChanged.version), consumed: Type.Optional(Type.Literal(true)),
+    value: codingRevision,
+  }, { additionalProperties: false }),
+]);
+const signalPrefix = "pi.signal." + codingChanged.name + "/";
+
+function checkSignals(task: Supervisor, generation: number, assignment: CodingAssignment | undefined, hold: Hold) {
+  const { state } = task;
+  const route = assignment?.route;
+  const arm = route?.type === "current" ? route.arm : undefined;
+  const wake = state.status === "pending" || state.status === "running" ? state.wake : undefined;
+  if (state.status === "sleeping") {
+    const signal = state.signals?.[0];
+    if (!Number.isSafeInteger(state.until) || state.signals?.length !== 1 || signal?.signal !== codingChanged.name || typeof signal.key !== "string") {
+      throw new CodingError("Unsupported coding sleep");
+    }
+    if (assignment && (!arm || arm !== signal.key)) hold("missing_link", "arm", task.id);
+  } else if (wake) {
+    if (wake.reason !== "expired" && (wake.reason !== "signal" || wake.signal !== codingChanged.name || typeof wake.key !== "string")) {
+      throw new CodingError("Unsupported coding wake");
+    }
+    if (assignment && (!arm || (wake.reason === "signal" && wake.key !== arm))) hold("missing_link", "wake", task.id);
+  } else if (arm && !task.abortRequested) hold("missing_link", "arm", task.id);
+  if (route?.type === "current" && arm && (!route.ordinal || arm !== generation + ":" + route.ordinal)) hold("missing_link", "arm", task.id);
+  let woke = false;
+  for (const [name, memo] of Object.entries(task.memos ?? {})) {
+    if (!name.startsWith(signalPrefix) || !Check(signalMemo, memo)) throw new CodingError("Incompatible coding signal");
+    const key = name.slice(signalPrefix.length), ordinal = Number(key.split(":")[1]);
+    if (!Number.isSafeInteger(ordinal) || ordinal < 1 || key !== generation + ":" + ordinal ||
+        (route?.type === "current" && ordinal > route.ordinal) || (assignment && "value" in memo && memo.value.revision > assignment.factRev)) {
+      hold("incomplete_history", "signal", task.id);
+    }
+    if (arm === key && wake) woke = wake.reason === "expired" ? "expired" in memo : "consumed" in memo;
+    if ("value" in memo && (key !== arm || wake) && !memo.consumed) hold("incomplete_history", "signal", task.id);
+    if (state.status === "sleeping" && key === arm && "consumed" in memo) hold("incomplete_history", "signal", task.id);
+  }
+  if (route?.type === "current") {
+    const memos = task.memos ?? {};
+    const outstanding = arm && !Object.hasOwn(memos, signalPrefix + arm) ? 1 : 0;
+    if ((wake && !woke) || Object.keys(memos).length + outstanding !== route.ordinal) hold("incomplete_history", "signal", task.id);
+  }
+}
+
+function supervisorId({ route }: CodingAssignment) {
+  return route.type === "current" ? route.taskId : route.previousTaskId;
+}
+
+async function checkSupervisors(storage: Storage, { assignments, parents }: Inventory, hold: Hold, definition: ReconcileTask["definition"]) {
+  const linked = new Set<string>(), generations = new Map<string, number>();
+  for await (const task of scan(cursor => storage.scanTasks({}, 128, cursor, context))) {
+    if (!task.kind.startsWith("agent.coding.")) continue;
+    if (task.kind !== definition.name || task.version !== definition.version || typeof task.abortRequested !== "boolean" || typeof task.background !== "boolean") {
+      throw new CodingError("Unsupported coding task");
+    }
+    const { assignmentId: id, supervisorGeneration: generation } = parseCoding("input", task.input);
+    if (generation !== (generations.get(id) ?? 0) + 1) hold("incomplete_history", "generation", id);
+    generations.set(id, generation);
+    const assignment = assignments.get(id), owner = assignment && parents.get(assignment.parentId);
+    const { state } = task;
+    const terminal = state.status === "terminal" || state.status === "completing";
+    const checkpoint = terminal ? undefined : parseCoding("checkpoint", state.checkpoint);
+    if ((checkpoint && typeof definition.phases[checkpoint.phase] !== "function") || state.status === "waiting" ||
+        (!terminal && state.status !== "pending" && state.status !== "running" && state.status !== "sleeping") ||
+        (terminal && (task.memos !== undefined || !["aborted", "completed", "failed", "faulted", "orphaned"].includes(state.outcome.status)))) {
+      throw new CodingError("Unsupported coding supervisor state");
+    }
+    const owned = task.background && task.owner === undefined && !task.abandonOnRestart && task.conversationId === owner?.conversationId;
+    if (!owned || !generation) hold("missing_link", "task", task.id);
+    const current = owned && assignment && supervisorId(assignment) === task.id && generation === assignment.supervisorGeneration;
+    if (!terminal) {
+      checkSignals(task, generation, current ? assignment : undefined, hold);
+      if ((checkpoint?.phase === "inspect" && owner && checkpoint.seeded > owner.parent.seeded) ||
+          (checkpoint?.phase === "park" && !digest.test(checkpoint.observed)) ||
+          (state.status === "sleeping" && checkpoint?.phase !== "inspect")) hold("incomplete_history", "checkpoint", task.id);
+    }
+    const retiredPredecessor = owned && assignment && generation < assignment.supervisorGeneration &&
+      (checkpoint?.phase === "retire" || (terminal && (state.outcome.status === "completed" || state.outcome.status === "aborted")));
+    if (retiredPredecessor) continue;
+    if (!current) {
+      hold("orphan_supervisor", "task", task.id);
+      hold("missing_link", "task", task.id);
+    } else {
+      linked.add(id);
+      if (assignment.route.type !== "current" && (!terminal || (assignment.route.type === "aborted" && state.outcome.status !== "aborted"))) {
+        hold("missing_link", "task", task.id);
+      }
+      if (checkpoint?.phase === "retire") hold("incomplete_history", "checkpoint", task.id);
+    }
+    if (task.abortRequested) hold("stop_debt", "assignment", id);
+    if (terminal) {
+      const reason = state.outcome.status === "faulted" ? "faulted_supervisor" : state.outcome.status === "orphaned" ? "orphan_supervisor" : "terminal_supervisor";
+      hold(reason, "task", task.id);
+    }
+  }
+  for (const [id, assignment] of assignments) {
+    if (!linked.has(id)) {
+      hold("missing_supervisor", "task", supervisorId(assignment));
+      hold("missing_link", "task", supervisorId(assignment));
+    }
+  }
+}
+
+/** Inspect a consistent Pi copy without opening a Harness or publishing any state. */
+export async function inspectCoding(storage: Storage, installed = installCodingSupervisor(createRegistry())): Promise<CodingRecovery> {
+  const { definition } = installed.registered();
+  const holds = new Map<string, CodingRecoveryHold>();
+  const hold: Hold = (reason, ...identity) => {
+    const subject = codingDigest(["agent.coding.recovery", 1, ...identity]);
+    holds.set(reason + ":" + subject, { subject, reason });
+  };
+  let section = "records";
+  try {
+    const records = await inventory(storage, hold);
+    checkMembership(records, hold);
+    for (const [id, assignment] of records.assignments) checkAssignment(id, assignment, records.operations, hold);
+    checkOperations(records, hold);
+    section = "supervisors";
+    await checkSupervisors(storage, records, hold, definition);
+    return { assignments: records.assignments.size, claims: records.claims.size, operations: records.operations.size,
+      holds: [...holds].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, hold]) => hold) };
+  } catch {
+    // Driver and Chord exceptions may include raw document contents or addresses.
+    throw new CodingError("Cannot inspect incompatible or malformed coding " + section);
+  }
+}

@@ -1,0 +1,72 @@
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Harness, type HarnessOptions, type Registry, type Storage } from "@earendil-works/pi-durable";
+import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
+import type { ConversationModels } from "../models.js";
+import { TaskStore } from "../tasks.js";
+import { CodingError, type ReconcileTask } from "./records.js";
+import { inspectCoding } from "./recovery.js";
+import { installCodingSupervisor } from "./supervisor.js";
+
+type Access = { kind: "held"; reason: "restored archive" | "incomplete history" } | { kind: "compatible"; registered(): ReconcileTask };
+
+function namespaceHold({ reason }: CodingRecoveryHold): boolean {
+  switch (reason) {
+    case "incomplete_history": case "missing_link": case "missing_supervisor": return true;
+    case "protected_claim": case "pending_operation": case "uncertain_operation": case "unverified_outcome":
+    case "orphan_supervisor": case "terminal_supervisor": case "faulted_supervisor": case "unverified_instance":
+    case "pending_decision": case "stop_debt": return false;
+    default: reason satisfies never; throw new CodingError("Unknown coding recovery hold");
+  }
+}
+
+async function quarantined(directory: string): Promise<boolean> {
+  for (const name of ["restore-hold.json", "coding-quarantine"]) {
+    try { await lstat(join(directory, name)); return true; }
+    catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) return true;
+    }
+  }
+  return false;
+}
+
+/** Reader compatibility permits local supervision, never an external effect or a grant. */
+export class CodingAuthority {
+  private constructor(private readonly tasks: TaskStore, private readonly access: Access) {}
+
+  requireSupervisor(tasks: TaskStore): ReconcileTask {
+    if (this.tasks !== tasks) throw new CodingError("Coding authority belongs to another session");
+    if (this.access.kind === "held") throw new CodingError("Coding held for " + this.access.reason);
+    return this.access.registered();
+  }
+
+  /** Open only the storage that passed inspection. Pi rewrites interrupted tasks during open, not resume. */
+  static async open(directory: string, storage: Storage, options: HarnessOptions & { registry: Registry }, inference: ConversationModels,
+    ready: (signal: AbortSignal) => Promise<void>) {
+    let authority: CodingAuthority | undefined;
+    try {
+      const installed = installCodingSupervisor(options.registry, {
+        ready,
+        requireTasks() {
+          if (!authority) throw new CodingError("Coding session has not opened");
+          authority.requireSupervisor(authority.tasks);
+          return authority.tasks;
+        },
+      });
+      const report = await inspectCoding(storage, installed);
+      const access: Access = await quarantined(directory) ? { kind: "held", reason: "restored archive" }
+        : report.holds.some(namespaceHold) ? { kind: "held", reason: "incomplete history" }
+        : { kind: "compatible", registered: installed.registered };
+      installed.registered();
+      if (access.kind === "held") installed.unregisterSupervisor();
+      const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
+      const tasks = new TaskStore(harness, inference);
+      authority = new CodingAuthority(tasks, access);
+      return { harness, tasks, authority };
+    } catch (error) {
+      await storage.close(BACKGROUND_CONTEXT);
+      throw error;
+    }
+  }
+}

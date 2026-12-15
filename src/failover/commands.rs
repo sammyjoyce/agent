@@ -25,7 +25,7 @@ use crate::{
 };
 
 pub use super::receipts::{
-    Checkpointed, Enrolled, Followed, Joined, Promoted, Released, Status, Uploaded,
+    Checkpointed, Enrolled, Followed, Inspected, Joined, Promoted, Released, Status, Uploaded,
 };
 
 const EVIDENCE_POLL: Duration = Duration::from_millis(500);
@@ -788,6 +788,27 @@ pub(crate) async fn post_released(
     .map(|()| true)
 }
 
+/// Inspect a consistent copy without an authority session, an epoch claim or a writer lock.
+pub fn inspect_state(state: &Path, script: &Path) -> Result<Inspected> {
+    let super::InspectionReport {
+        tools,
+        deliveries,
+        unreadable,
+        recovery,
+    } = super::script::inspect(script, state)?;
+    ensure!(
+        recovery.reader_version == 1 && recovery.versions.application == env!("CARGO_PKG_VERSION"),
+        "Incompatible recovery reader or application version"
+    );
+    Ok(Inspected {
+        unfinished_tools: tools,
+        unfinished_deliveries: deliveries,
+        unreadable,
+        recovery,
+        coding_quarantined: backup::coding_quarantined(state),
+    })
+}
+
 pub struct Promotion {
     pub replace_epoch: OwnerEpoch,
     pub old_owner_stopped: Option<String>,
@@ -809,7 +830,7 @@ pub fn promote(
     let record = authority.enrolled()?;
     let owned =
         matches!(record.state, AuthorityState::Active { holder: owner, .. } if owner == holder);
-    let (evidence, applied) = if owned {
+    let (evidence, expected) = if owned {
         (None, state_head(&record.state))
     } else {
         if state_epoch(&record.state) != promotion.replace_epoch {
@@ -830,22 +851,29 @@ pub fn promote(
         )?;
         let (evidence, head) =
             stop_evidence(&authority, &lock, state, holder, sealed, promotion.wait)?;
-        apply_log(&authority, &lock, state)?;
-        let applied = match authority.run(&OperatorRequest::Verify {
-            state: state.to_owned(),
-        })? {
-            OperatorReport::Verified { applied, .. } => applied,
-            other => return Err(unexpected("verify", &other)),
-        };
-        ensure!(
-            applied == head,
-            "{} holds the log through position {}, and the sealed head is {}",
-            state.display(),
-            applied.get(),
-            head.get()
-        );
-        (Some(evidence), applied)
+        (Some(evidence), head)
     };
+    apply_log(&authority, &lock, state)?;
+    let (applied, pi_seq) = match authority.run(&OperatorRequest::Verify {
+        state: state.to_owned(),
+    })? {
+        OperatorReport::Verified {
+            applied, pi_seq, ..
+        } => (applied, pi_seq),
+        other => return Err(unexpected("verify", &other)),
+    };
+    ensure!(
+        applied == expected,
+        "{} holds the log through position {}, and the sealed head is {}",
+        state.display(),
+        applied.get(),
+        expected.get()
+    );
+    let inspected = inspect_state(state, script)?;
+    ensure!(
+        inspected.recovery.applied == Some(applied) && inspected.recovery.pi_seq == pi_seq,
+        "The inspected log position or Pi sequence does not match the verified state"
+    );
     let active = authority.command(
         "this activation",
         AuthorityCommand::Activate {
@@ -857,17 +885,6 @@ pub fn promote(
         bail!("The authority accepted the activation and reported no owner");
     };
     backup::release_locked(&lock, state)?;
-    let (unfinished_tools, unfinished_deliveries, unreadable) =
-        match authority.run(&OperatorRequest::Unfinished {
-            state: state.to_owned(),
-        })? {
-            OperatorReport::Unfinished {
-                tools,
-                deliveries,
-                unreadable,
-            } => (tools, deliveries, unreadable),
-            other => return Err(unexpected("unfinished", &other)),
-        };
     let mut missing_credentials = Vec::new();
     if !state.join("auth.json").is_file() {
         missing_credentials.push("auth.json");
@@ -882,9 +899,7 @@ pub fn promote(
         sealed_head: head,
         evidence,
         missing_credentials,
-        unfinished_tools,
-        unfinished_deliveries,
-        unreadable,
+        inspected,
     })
 }
 

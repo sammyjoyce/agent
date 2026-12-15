@@ -10,6 +10,7 @@ import type { CodingReservation } from "../generated/CodingReservation.js";
 import type { CodingScope } from "../generated/CodingScope.js";
 import type { CodingSpec } from "../generated/CodingSpec.js";
 import type { TaskStore } from "../tasks.js";
+import type { CodingAuthority } from "./authority.js";
 import { CodingError, codingAssignments, codingClaims, codingDigest, codingOpen, parseCoding, type ReconcileTask } from "./records.js";
 
 /** UUIDv8. The stored cause and full request digest must also match on replay. */
@@ -137,7 +138,8 @@ export async function seedMember(tx: Tx, task: ReconcileTask, conversationId: Co
 }
 
 /** Internal admission for already-authorized, resolved plans. No model or client route. */
-export async function admitCoding(tasks: TaskStore, task: ReconcileTask, input: CodingRequest): Promise<string> {
+export async function admitCoding(tasks: TaskStore, authority: CodingAuthority, input: CodingRequest): Promise<string> {
+  authority.requireSupervisor(tasks);
   const request = parseCoding("request", structuredClone(input));
   const id = codingTaskId(request.cause), fingerprint = codingDigest(request);
   const assignments = plan(id, request.assignments);
@@ -145,6 +147,7 @@ export async function admitCoding(tasks: TaskStore, task: ReconcileTask, input: 
   if (!first) throw new CodingError("Empty coding plan");
   await tasks.prepare();
   const created = await tasks.session.commit(async tx => {
+    const task = authority.requireSupervisor(tasks);
     const previous = await tasks.codingIn(tx, id);
     if (previous !== undefined) {
       if (codingDigest(previous.parent.cause) !== codingDigest(request.cause) || previous.parent.fingerprint !== fingerprint) {

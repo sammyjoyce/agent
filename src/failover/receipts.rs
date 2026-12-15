@@ -292,12 +292,20 @@ pub struct Promoted {
     pub evidence: Option<StopEvidence>,
     /// Credentials that do not replicate and that this host lacks.
     pub missing_credentials: Vec<&'static str>,
+    #[serde(flatten)]
+    pub inspected: Inspected,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Inspected {
     /// Tool calls the old epoch started and did not finish.
     pub unfinished_tools: Vec<UnfinishedToolCall>,
     /// Phone notifications the old epoch claimed and did not finish.
     pub unfinished_deliveries: Vec<UnfinishedDelivery>,
     /// Stored records the report could not read.
     pub unreadable: Vec<String>,
+    pub recovery: super::RecoveryInventory,
+    pub coding_quarantined: bool,
 }
 
 impl fmt::Display for Promoted {
@@ -321,6 +329,33 @@ impl fmt::Display for Promoted {
                 f,
                 "\nThis host lacks credentials that do not replicate: {}.",
                 self.missing_credentials.join(", ")
+            )?;
+        }
+        write!(
+            f,
+            "\n{}\nStart the coordinator with `beep-boop serve`.",
+            self.inspected
+        )
+    }
+}
+
+impl fmt::Display for Inspected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Recovery reader {} inspected Pi sequence {}. Managed effects require reconciliation.",
+            self.recovery.reader_version,
+            self.recovery.pi_seq.get()
+        )?;
+        if self.coding_quarantined {
+            f.write_str("\nManaged coding remains quarantined after restore. Releasing background work cannot lift this hold.")?;
+        }
+        for hold in &self.recovery.coding.holds {
+            write!(
+                f,
+                "\nCoding hold {:?} for {}.",
+                hold.reason,
+                hold.subject.as_str()
             )?;
         }
         for call in &self.unfinished_tools {
@@ -347,9 +382,15 @@ impl fmt::Display for Promoted {
                 delivery.installation_id
             )?;
         }
+        for id in &self.recovery.uncertain_rex_documents {
+            write!(
+                f,
+                "\nRex document {id} has an unresolved mutation. Inspect its target before takeover."
+            )?;
+        }
         for sentence in &self.unreadable {
             write!(f, "\n{sentence}")?;
         }
-        f.write_str("\nStart the coordinator with `beep-boop serve`.")
+        Ok(())
     }
 }
