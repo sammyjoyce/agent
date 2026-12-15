@@ -3,6 +3,7 @@ import { StringDecoder } from "node:string_decoder";
 import { isIPv4 } from "node:net";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
+import type { CodingStorage } from "./generated/CodingStorage.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
 import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
 import type { ApnsConfig } from "./generated/ApnsConfig.js";
@@ -44,6 +45,13 @@ async function schema(name: string): Promise<object> {
 }
 
 ajv.addSchema(await schema("event"), "event");
+ajv.addSchema(await schema("coding-storage"), "coding-storage");
+
+export function validCoding<K extends keyof CodingStorage>(kind: K, value: unknown): value is CodingStorage[K] {
+  const validate = ajv.getSchema<CodingStorage[K]>(`coding-storage#/properties/${kind}`);
+  if (validate === undefined) throw new Error("Missing coding storage schema");
+  return validate(value) === true;
+}
 export const validRequest = ajv.compile<RuntimeRequest>(await schema("request"));
 export const validEvent = ajv.compile<RuntimeEvent>({ $ref: "event" });
 export const validProvider = ajv.compile<ModelProvider>({ $ref: "event#/$defs/ModelProvider" });

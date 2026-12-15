@@ -102,13 +102,13 @@ export class GoalStore implements GoalPolicy {
       case "main": return { kind: "main" };
       case "task":
         if (target.agent_id !== null) throw new TaskError(AGENT);
-        return this.ordinary(await this.tasks.get(target.task_id));
+        return this.ordinary(await this.tasks.get(target.task_id, "native"));
       case "conversation": {
         if (target.conversation_id === ROOT_CONVERSATION_ID.toString()) return { kind: "main" };
         const owner = await this.tasks.findOwner(target.conversation_id);
         if (owner === undefined) throw new TaskError("This conversation has no task yet. Continue it with a message, then set its goal.");
         if (owner.agent !== undefined) throw new TaskError(AGENT);
-        return this.ordinary(owner.task);
+        return this.ordinary(await this.tasks.get(owner.task.id, "native"));
       }
       default: { const unhandled: never = target; throw new TaskError(`Unknown goal target ${JSON.stringify(unhandled)}`); }
     }

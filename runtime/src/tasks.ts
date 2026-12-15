@@ -20,6 +20,8 @@ import type { TaskInputReconciliation } from "./generated/TaskInputReconciliatio
 import type { TaskInputReceipt } from "./generated/TaskInputReceipt.js";
 import type { TaskState } from "./generated/TaskState.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
+import type { CodingParent } from "./generated/CodingParent.js";
+import { parseCoding } from "./coding/records.js";
 import type { JobRunReceipt } from "./generated/JobRunReceipt.js";
 import { TASK_SUMMARY_MAX_UTF16_UNITS } from "./generated/task-limits.js";
 import { noticeContextModel, placeNoticeContext } from "./notice_context.js";
@@ -68,6 +70,7 @@ function entryHasToolCalls(entry: EntryRecord | undefined): boolean {
   ) === true;
 }
 export function sourceReference(source: SourceRef): string { return JSON.stringify([source.provider, source.account, source.thread_id]); }
+type StoredTask = TaskRecord & { coding?: CodingParent };
 type TaskIndex = { tasks: TaskRecord[] };
 type TaskCreate = { id?: string; title: string; outcome: string; sources?: SourceRef[]; job_id?: string; model?: ModelSelection; scheduled_run?: JobRunReceipt; delivery_conversation_id?: string };
 type WorkerInput = Extract<RuntimeCommand, { type: "run_task" }>;
@@ -199,6 +202,12 @@ export function nativeConversationId(value: string): ConversationId {
 }
 
 export class TaskError extends Error {}
+function codingOnly(task: StoredTask): boolean {
+  return task.coding !== undefined && parseCoding("parent", task.coding).mode === "codingOnly";
+}
+function requireNative(task: StoredTask): void {
+  if (codingOnly(task)) throw new TaskError("A coding-only task cannot run a native actor");
+}
 function notStarted(message: string): TaskError {
   return new TaskError(`Worker creation did not start, so no terminal was created (${message}); it will be retried on the next dispatch`);
 }
@@ -300,7 +309,7 @@ function paneWithoutWorker(presence: WorkerPresence | undefined): boolean {
 
 /** Application metadata lives on Pi's commit line, beside its conversations. */
 export class TaskStore {
-  private readonly recordsStore = new PartitionedRecords<TaskRecord>("agent.task");
+  private readonly recordsStore = new PartitionedRecords<StoredTask>("agent.task");
   private readonly running = new Map<string, TaskActor>();
   /** Turns a Stop ended, as opposed to a pause, which aborts the same signal but keeps the actor's inputs. */
   private readonly stoppedTurns = new WeakSet<AbortController>();
@@ -344,7 +353,7 @@ export class TaskStore {
       owner.task_id = task.id; owner.agent_id = agentId;
     }
   }
-  private async taskIn(tx: Tx, id: string): Promise<TaskRecord | undefined> {
+  private async taskIn(tx: Tx, id: string): Promise<StoredTask | undefined> {
     const saved = await this.recordsStore.valueIn(tx, id);
     if (saved !== undefined) return saved;
     if ((await tx.doc(this.recordsStore.directory)).complete) return undefined;
@@ -432,9 +441,9 @@ export class TaskStore {
         await current.exit.catch(() => {});
         continue;
       }
+      const task = await this.get(ref.task_id, "native"), mode = this.mode(task);
       const execution = this.execution;
       if (execution === undefined || !execution.available()) return { state: "unavailable", reason: "Coordinator background execution is unavailable; its input is retained" };
-      const task = await this.get(ref.task_id), mode = this.mode(task);
       const placement = await this.placement(task, ref, mode);
       if (placement.type === "unplaced" || placement.type === "host_offline") return { state: placement.type, reason: placement.reason };
       if (!await this.hasAdmittedWork(task, ref)) return { state: "no_work" };
@@ -451,7 +460,7 @@ export class TaskStore {
     for (const submission of (await this.session.inspect(BACKGROUND_CONTEXT)).submissions) {
       if (submission.type === "input" && (submission.status === "queued" || submission.status === "placed")) live.add(submission.conversationId.toString());
     }
-    for (const task of await this.list()) {
+    for (const task of await this.list("native")) {
       for (const agentId of [undefined, ...task.agents.map((agent) => agent.id)]) {
         const actor = this.actor(task, agentId);
         if (actor.pending.length === 0 && !live.has(actor.conversation_id)) continue;
@@ -614,12 +623,13 @@ export class TaskStore {
     if ("binding" in worker) return { ...worker, host: savedHost(worker.host), binding: { ...worker.binding } };
     return { ...worker, host: savedHost(worker.host) };
   }
-  private savedTask(task: TaskRecord): TaskRecord {
+  private savedTask(saved: StoredTask): TaskRecord {
+    const { coding: _private, ...task } = saved;
     return { ...task, model: savedModel(task.model), worker: this.savedWorker(task.worker),
       agents: (task.agents ?? []).map((agent) => ({ ...agent, model: savedModel(agent.model), worker: this.savedWorker(agent.worker) })) };
   }
   async selection(id: string, fallback: ModelSelection, agentId?: string): Promise<ModelSelection> {
-    const task = await this.get(id); const actor = this.actor(task, agentId);
+    const task = await this.get(id, "native"); const actor = this.actor(task, agentId);
     if (actor.model !== null) return actor.model;
     const launch = actor.worker.state === "unassigned" ? null : actor.worker.host.launch?.model;
     const selected = await this.inference.legacy(await this.conversation(actor.conversation_id), savedModel(launch) ?? fallback);
@@ -691,6 +701,7 @@ export class TaskStore {
       const task = await this.taskIn(tx, id);
       this.assertSource(provenance.conversation_id);
       if (task === undefined) throw new TaskError("Unknown task");
+      requireNative(task);
       this.refuseConfinedWrite(task);
       task.agents ??= [];
       let reconciliation: TaskInputReconciliation | undefined;
@@ -709,6 +720,7 @@ export class TaskStore {
         }
         reconciliation = { original: { request_id: input.reconciles_input, submission_id: original.id.toString() }, recovery_inputs: recoveryInputs };
       }
+      if (input.state.state === "resolved" && task.coding !== undefined) throw new TaskError("Coding obligations must settle before resolution");
       if (input.state.state === "resolved" && !this.canResolve(task)) throw new TaskError("Wait for unfinished task agents before resolving the task");
       if (proof !== undefined) {
         if (task.conversation_id !== provenance.conversation_id) throw new TaskError("A goal check records only in its own task");
@@ -944,19 +956,30 @@ export class TaskStore {
     return { task, agent };
   }
 
-  async list(): Promise<TaskRecord[]> {
+  async list(only?: "native"): Promise<TaskRecord[]> {
     await this.prepare();
     const tasks: TaskRecord[] = [];
-    for await (const task of this.recordsStore.values(this.session)) tasks.push(this.savedTask(task));
+    for await (const task of this.recordsStore.values(this.session)) {
+      if (only !== "native" || !codingOnly(task)) tasks.push(this.savedTask(task));
+    }
     return tasks
       .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id));
   }
-  async get(id: string): Promise<TaskRecord> {
+  async get(id: string, only?: "native"): Promise<TaskRecord> {
     await this.prepare();
     const saved = await this.recordsStore.get(this.session, id);
-    const task = saved === undefined ? undefined : this.savedTask(saved);
-    if (task === undefined) throw new TaskError("Unknown task");
-    return task;
+    if (saved === undefined) throw new TaskError("Unknown task");
+    if (only === "native") requireNative(saved);
+    return this.savedTask(saved);
+  }
+  /** Private parent draft. Unlike findIn, this must never cross the client boundary. */
+  async codingIn(tx: Tx, id: string): Promise<{ conversationId: ConversationId; parent: CodingParent } | undefined> {
+    const saved = await this.taskIn(tx, id);
+    if (saved === undefined) return undefined;
+    if (saved.coding === undefined || saved.id !== id) throw new TaskError("Coding identity collides with another task");
+    const parent = parseCoding("parent", saved.coding);
+    if (parent.objectiveId !== id || parent.seeded > parent.assignments.length) throw new TaskError("Inconsistent coding parent");
+    return { conversationId: nativeConversationId(saved.conversation_id), parent };
   }
   async canReleaseIn(tx: Tx, id: string): Promise<boolean> {
     const task = await this.taskIn(tx, id);
@@ -1232,16 +1255,20 @@ export class TaskStore {
     return links;
   }
   /** Creation can share the admission commit with durable background work. */
-  async createIn(tx: Tx, input: TaskCreate): Promise<{ id: TaskRecord["id"]; native?: ConversationId }> {
+  async createIn(tx: Tx, input: TaskCreate, coding?: CodingParent): Promise<{ id: TaskRecord["id"]; native?: ConversationId }> {
     const id = input.id ?? randomUUID();
     if (input.title.trim().length === 0 || input.outcome.trim().length === 0) throw new TaskError("Task title and outcome are required");
     refuseScheduledJobSources(input.sources ?? []);
     const sources = [...input.sources ?? [], ...input.job_id === undefined ? [] : [{ provider: "scheduled_jobs", account: "local", thread_id: input.job_id }]];
     const previous = await this.taskIn(tx, id);
-    if (previous !== undefined) return { id: previous.id };
+    if (previous !== undefined) {
+      if (coding !== undefined || previous.coding !== undefined) throw new TaskError("Task ID is already reserved");
+      return { id: previous.id };
+    }
     const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
     const now = Date.now();
-    const task: TaskRecord = { id, model: input.model ?? null, conversation_id: conversation.id.toString(), title: input.title.trim(), outcome: input.outcome.trim(),
+    const task: StoredTask = { id, model: input.model ?? null, conversation_id: conversation.id.toString(), title: input.title.trim(), outcome: input.outcome.trim(),
+      ...(coding === undefined ? {} : { coding }),
       summary: "", state: { state: "open" }, worker: { state: "unassigned" }, sources, pending: [], agents: [], started_at: now, updated_at: now,
       ...(input.scheduled_run === undefined ? {} : { scheduled_run: input.scheduled_run }),
       ...(input.delivery_conversation_id === undefined ? {} : { delivery_conversation_id: input.delivery_conversation_id }) };
@@ -1268,10 +1295,12 @@ export class TaskStore {
   async updateIn(tx: Tx, id: string, change: (task: TaskRecord) => void | Promise<void>): Promise<void> {
     const task = await this.taskIn(tx, id);
     if (task === undefined) throw new TaskError("Unknown task");
+    requireNative(task);
     Object.assign(task, this.savedTask(task));
     const resolved = task.state.state === "resolved";
     const sources = task.sources.map(source => ({ ...source }));
     await change(task);
+    if (!resolved && task.state.state === "resolved" && task.coding !== undefined) throw new TaskError("Coding obligations must settle before resolution");
     if (!resolved && task.state.state === "resolved" && this.goals !== undefined) {
       const verdict = await this.goals.resolutionIn(tx, task, {});
       if (verdict.type === "rejected") throw new TaskError(verdict.message);
@@ -1283,6 +1312,7 @@ export class TaskStore {
   async relinkSourcesIn(tx: Tx, id: string, add: readonly SourceRef[], remove: readonly SourceRef[]): Promise<void> {
     const task = await this.taskIn(tx, id);
     if (task === undefined) throw new TaskError("Unknown task");
+    requireNative(task);
     const existing = new Set(task.sources.map(sourceReference)), removals = new Set(remove.map(sourceReference));
     const added = add.filter((source) => {
       const reference = sourceReference(source);
@@ -1337,14 +1367,14 @@ export class TaskStore {
     return this.enqueueActor(id, content, inputId, undefined, delivered, mode, attachments, undefined, origin, sender);
   }
   async enqueueScheduled(id: string, content: string, occurrence: ScheduledOccurrence): Promise<TaskRecord> {
-    await this.budget?.resetSlice(await this.get(id));
+    await this.budget?.resetSlice(await this.get(id, "native"));
     return this.enqueueActor(id, content, occurrence.id, undefined, undefined, undefined, undefined, occurrence);
   }
   async input(input: WorkerInput, content: string, inputId: string, mode?: InputMode, attachments?: AttachmentRef[], origin?: InputOrigin): Promise<TaskRecord> {
     const active = this.running.get(this.actorKey(input.task_id, input.agent_id));
     if (active?.turn.phase === "stopping") await active.turn.finished.catch(() => {});
     // A direct user message begins a fresh budget slice for this task.
-    await this.budget?.resetSlice(await this.get(input.task_id));
+    await this.budget?.resetSlice(await this.get(input.task_id, "native"));
     return this.enqueueActor(input.task_id, content, inputId, input.agent_id, undefined, mode, attachments, undefined, origin);
   }
   async continueAgent(id: string, agentId: string, content: string, inputId: string, call?: HostCall, mode?: InputMode, admitted?: () => void, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
@@ -1360,7 +1390,7 @@ export class TaskStore {
   }
   private async enqueueActor(id: string, content: string, inputId: string, agentId?: string, delivered?: TaskOutcome, mode?: InputMode, attachments?: AttachmentRef[], scheduled?: ScheduledOccurrence, origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
     validateInput(content, attachments);
-    const owner = await this.get(id);
+    const owner = await this.get(id, "native");
     this.requireSchedulerAdmission(owner, scheduled);
     const store = this.attachments;
     if (attachments !== undefined && attachments.length > 0) {
@@ -1445,7 +1475,7 @@ export class TaskStore {
     } catch { /* The durable outbox still owns admission through this actor. */ }
   }
   async createAgent(taskId: string, input: { id: string; title: string; outcome: string; input: string; inputId: string; model?: ModelSelection; attachments?: AttachmentRef[] }): Promise<TaskAgentRecord> {
-    this.requireSchedulerAdmission(await this.get(taskId));
+    this.requireSchedulerAdmission(await this.get(taskId, "native"));
     if (input.title.trim().length === 0 || input.title.length > 80 || input.outcome.trim().length === 0 ||
         input.outcome.length > 4000) {
       throw new TaskError("An agent needs a title, bounded outcome, and instruction");
@@ -1669,7 +1699,7 @@ export class TaskStore {
   }
   /** Transfer an offline host's task to another connected host while preserving conversation and resource lineage. */
   async transferTask(id: string, targetHostSelector: string, call?: HostCall, cwd?: string): Promise<TaskRecord> {
-    const initial = await this.get(id);
+    const initial = await this.get(id, "native");
     if (this.isConfined(initial) || this.isBackgroundTask(initial)) {
       throw new TaskError("Scheduled job tasks execute on the coordinator host and cannot be transferred");
     }
@@ -1755,6 +1785,7 @@ export class TaskStore {
     }
   }
   async dispatch(id: string, host: WorkerHost, call: HostCall, origin?: WorkerRef): Promise<TaskRecord> {
+    await this.get(id, "native");
     await this.resources?.attach(id);
     return this.ownThenPresent({ task_id: id }, () => this.presentPane(id, host, call, origin));
   }
@@ -2266,7 +2297,7 @@ export class TaskStore {
     const ref: ActorRef = { task_id: input.task_id, ...(input.agent_id === undefined ? {} : { agent_id: input.agent_id }) };
     const key = this.actorKey(ref.task_id, ref.agent_id);
     if (observer === undefined && (this.running.get(key)?.phase ?? "closing") !== "closing") throw new TaskError("This task already has an attached worker");
-    this.requireSchedulerAdmission(await this.get(input.task_id));
+    this.requireSchedulerAdmission(await this.get(input.task_id, "native"));
     const confirmed = await this.confirmBinding(input, call);
     let task = confirmed.task, worker: Extract<WorkerState, { state: "bound" | "resuming" }> = confirmed.worker;
     const attached: ActorObserver | undefined = observer === undefined ? undefined

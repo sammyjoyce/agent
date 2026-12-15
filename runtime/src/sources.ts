@@ -428,7 +428,7 @@ export class SourceJournal {
     return (await this.due()).length > 0;
   }
   private async due(): Promise<DueTask[]> {
-    return (await this.tasks.list()).flatMap((task) => task.state.state === "waiting" && task.state.next_check !== null &&
+    return (await this.tasks.list("native")).flatMap((task) => task.state.state === "waiting" && task.state.next_check !== null &&
       task.pending.length === 0 && !this.tasks.isRunning(task.id) && !this.tasks.isConfined(task) &&
       Number.isFinite(Date.parse(task.state.next_check)) && Date.parse(task.state.next_check) <= Date.now()
       ? [{ id: task.id, next_check: task.state.next_check }] : []);

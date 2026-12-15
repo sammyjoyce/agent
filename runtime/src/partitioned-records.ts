@@ -16,13 +16,14 @@ export class PartitionedRecords<T extends JsonObject> {
   private readonly membership;
   private preparing: Promise<void> | undefined;
   private emptyLegacy = false;
-  constructor(kind: string, checkpointRecords = true) {
+  constructor(kind: string, checkpointRecords: boolean | number = true, legacy: "migrate" | "none" = "migrate") {
     this.directory = defineDoc<{ count: number; migrated: number; complete: boolean }>({ kind: kind + ".directory", scope: "session", version: 1,
-      initial: () => ({ count: 0, migrated: 0, complete: false }), checkpointWhen: () => true });
+      initial: () => ({ count: 0, migrated: 0, complete: legacy === "none" }), checkpointWhen: () => true });
     this.pages = defineDocFamily<{ keys: string[] }, null>({ kind: kind + ".pages", scope: "session", family: true, version: 1,
       initial: () => ({ keys: [] }), checkpointWhen: () => true });
     this.records = defineDocFamily<{ value: T | null; ordinal: number }, null>({ kind: kind + ".records", scope: "session", family: true, version: 1,
-      initial: () => ({ value: null, ordinal: -1 }), checkpointWhen: () => checkpointRecords });
+      initial: () => ({ value: null, ordinal: -1 }), checkpointWhen: (_value, _ops, info) =>
+        typeof checkpointRecords === "number" ? info.deltasSinceBase >= checkpointRecords : checkpointRecords });
     this.membership = defineDocFamily<{ keys: string[] }, null>({ kind: kind + ".membership", scope: "session", family: true, version: 1,
       initial: () => ({ keys: [] }), checkpointWhen: () => false });
   }

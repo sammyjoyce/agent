@@ -1,0 +1,1203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodingStorage",
+  "description": "Entry points for the generated storage validators, separate from the wire schemas.",
+  "type": "object",
+  "properties": {
+    "assignment": {
+      "$ref": "#/$defs/CodingAssignment"
+    },
+    "checkpoint": {
+      "$ref": "#/$defs/CodingCheckpoint"
+    },
+    "claim": {
+      "$ref": "#/$defs/CodingClaim"
+    },
+    "fact": {
+      "$ref": "#/$defs/CodingFact"
+    },
+    "input": {
+      "$ref": "#/$defs/CodingSupervisorInput"
+    },
+    "open": {
+      "$ref": "#/$defs/CodingOpen"
+    },
+    "operation": {
+      "$ref": "#/$defs/CodingOperation"
+    },
+    "outside": {
+      "$ref": "#/$defs/CodingOutside"
+    },
+    "parent": {
+      "$ref": "#/$defs/CodingParent"
+    },
+    "request": {
+      "$ref": "#/$defs/CodingRequest"
+    }
+  },
+  "required": [
+    "request",
+    "parent",
+    "assignment",
+    "open",
+    "claim",
+    "operation",
+    "outside",
+    "fact",
+    "input",
+    "checkpoint"
+  ],
+  "$defs": {
+    "CodingAssignment": {
+      "type": "object",
+      "properties": {
+        "activeAttemptRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "claimKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cursors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingCursor"
+          },
+          "maxItems": 16
+        },
+        "decisionRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "desired": {
+          "$ref": "#/$defs/CodingIntent"
+        },
+        "drainingAttemptRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "factRev": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingFact"
+          },
+          "maxItems": 128
+        },
+        "id": {
+          "type": "string"
+        },
+        "incomplete": {
+          "type": "boolean"
+        },
+        "lastCompleteInspection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operationKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "priorAttemptRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "processedRev": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "proofRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "route": {
+          "$ref": "#/$defs/CodingSupervisorRoute"
+        },
+        "supervisorGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "writerGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "id",
+        "parentId",
+        "revision",
+        "writerGeneration",
+        "supervisorGeneration",
+        "route",
+        "desired",
+        "claimKeys",
+        "operationKeys",
+        "activeAttemptRefs",
+        "drainingAttemptRefs",
+        "priorAttemptRefs",
+        "decisionRefs",
+        "proofRefs",
+        "factRev",
+        "processedRev",
+        "cursors",
+        "facts",
+        "incomplete"
+      ]
+    },
+    "CodingCause": {
+      "type": "object",
+      "properties": {
+        "coordinator": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "coordinator",
+        "origin",
+        "principal",
+        "requestId"
+      ]
+    },
+    "CodingCheckpoint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "type": "string",
+              "const": "inspect"
+            },
+            "seeded": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "phase",
+            "seeded"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observed": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "const": "park"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "phase",
+            "observed"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "type": "string",
+              "const": "retire"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "phase"
+          ]
+        }
+      ]
+    },
+    "CodingClaim": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "reservations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingReservation"
+          },
+          "maxItems": 128
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "key",
+        "revision",
+        "reservations"
+      ]
+    },
+    "CodingCursor": {
+      "type": "object",
+      "properties": {
+        "producer": {
+          "$ref": "#/$defs/CodingProducer"
+        },
+        "through": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "producer",
+        "through"
+      ]
+    },
+    "CodingDispatch": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "string"
+        },
+        "challengeDigest": {
+          "type": "string"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "dispatchId": {
+          "type": "string"
+        },
+        "disposition": {
+          "$ref": "#/$defs/CodingDisposition"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "ordinal": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "receiptRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "verificationRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "writerGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ordinal",
+        "dispatchId",
+        "epoch",
+        "writerGeneration",
+        "challengeDigest",
+        "attempt",
+        "disposition",
+        "createdAt",
+        "updatedAt",
+        "receiptRefs",
+        "verificationRefs"
+      ]
+    },
+    "CodingDisposition": {
+      "type": "string",
+      "enum": [
+        "prepared",
+        "withdrawn",
+        "attempting",
+        "unknown",
+        "accepted",
+        "observed",
+        "notSent"
+      ]
+    },
+    "CodingEdge": {
+      "type": "object",
+      "properties": {
+        "predicate": {
+          "type": "string"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "producer",
+        "revision",
+        "predicate",
+        "subject"
+      ]
+    },
+    "CodingFact": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string"
+        },
+        "deadline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidenceRef": {
+          "type": "string"
+        },
+        "producer": {
+          "$ref": "#/$defs/CodingProducer"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "writerGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignmentId",
+        "writerGeneration",
+        "producer",
+        "sequence",
+        "evidenceRef"
+      ]
+    },
+    "CodingHolder": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "assignmentId": {
+              "type": "string"
+            },
+            "parentId": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/CodingRole"
+            },
+            "type": {
+              "type": "string",
+              "const": "assignment"
+            },
+            "writerGeneration": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "parentId",
+            "assignmentId",
+            "writerGeneration",
+            "role"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "principal": {
+              "type": "string"
+            },
+            "provenance": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "outside"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "principal",
+            "provenance"
+          ]
+        }
+      ]
+    },
+    "CodingIntent": {
+      "type": "string",
+      "enum": [
+        "inspect",
+        "drain"
+      ]
+    },
+    "CodingMember": {
+      "type": "object",
+      "properties": {
+        "claimKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/$defs/CodingSpec"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "spec",
+        "claimKeys"
+      ]
+    },
+    "CodingMode": {
+      "type": "string",
+      "enum": [
+        "codingOnly",
+        "mixed"
+      ]
+    },
+    "CodingOpen": {
+      "type": "object",
+      "properties": {
+        "assignments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "outside": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingProtection"
+          },
+          "maxItems": 128
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignments",
+        "outside"
+      ]
+    },
+    "CodingOperation": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string"
+        },
+        "cause": {
+          "type": "string"
+        },
+        "coordinator": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "ordinals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingDispatch"
+          },
+          "maxItems": 128
+        },
+        "payloadDigest": {
+          "type": "string"
+        },
+        "preconditionsDigest": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "key",
+        "coordinator",
+        "assignmentId",
+        "cause",
+        "slot",
+        "target",
+        "payloadDigest",
+        "preconditionsDigest",
+        "ordinals"
+      ]
+    },
+    "CodingOutside": {
+      "type": "object",
+      "properties": {
+        "principal": {
+          "type": "string"
+        },
+        "provenance": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingScope"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "principal",
+        "provenance",
+        "scopes"
+      ]
+    },
+    "CodingParent": {
+      "type": "object",
+      "properties": {
+        "acceptedEvidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "activation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "assignments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingMember"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "budgetRef": {
+          "type": "string"
+        },
+        "cause": {
+          "$ref": "#/$defs/CodingCause"
+        },
+        "cleanupRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "continuationRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "destination": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "grantRef": {
+          "type": "string"
+        },
+        "isolation": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/CodingMode"
+        },
+        "objectiveId": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "seeded": {
+          "description": "Prefix with committed assignments and Pi tasks. Equal to length once sealed.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "stopped": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "version",
+        "objectiveId",
+        "cause",
+        "fingerprint",
+        "mode",
+        "isolation",
+        "destination",
+        "grantRef",
+        "budgetRef",
+        "revision",
+        "activation",
+        "stopped",
+        "assignments",
+        "seeded",
+        "acceptedEvidence",
+        "continuationRefs",
+        "cleanupRefs"
+      ]
+    },
+    "CodingProducer": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "incarnation": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "attempt",
+        "incarnation"
+      ]
+    },
+    "CodingProtection": {
+      "type": "object",
+      "properties": {
+        "claimKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "fingerprint",
+        "claimKeys"
+      ]
+    },
+    "CodingRequest": {
+      "type": "object",
+      "properties": {
+        "assignments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingSpec"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "attachmentRefs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "budgetRef": {
+          "type": "string"
+        },
+        "cause": {
+          "$ref": "#/$defs/CodingCause"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "grantRef": {
+          "type": "string"
+        },
+        "isolation": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/CodingMode"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cause",
+        "mode",
+        "isolation",
+        "destination",
+        "title",
+        "outcome",
+        "grantRef",
+        "budgetRef",
+        "attachmentRefs",
+        "assignments"
+      ]
+    },
+    "CodingReservation": {
+      "type": "object",
+      "properties": {
+        "holder": {
+          "$ref": "#/$defs/CodingHolder"
+        },
+        "operationKeys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "releaseEvidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scope": {
+          "$ref": "#/$defs/CodingScope"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "holder",
+        "scope",
+        "operationKeys",
+        "releaseEvidence"
+      ]
+    },
+    "CodingRole": {
+      "type": "string",
+      "enum": [
+        "writer",
+        "review"
+      ]
+    },
+    "CodingScope": {
+      "description": "A resolved permission boundary, never a user-supplied filesystem glob.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "forge": {
+              "type": "string"
+            },
+            "paths": {
+              "description": "No proven paths means the whole repository.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 128
+            },
+            "pulls": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "maxItems": 16
+            },
+            "repositoryId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "repository"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "forge",
+            "repositoryId",
+            "branch",
+            "pulls",
+            "paths"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "checkout"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "device"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "port"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "stack"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "release"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "pool"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "key"
+          ]
+        }
+      ]
+    },
+    "CodingSpec": {
+      "type": "object",
+      "properties": {
+        "briefRef": {
+          "type": "string"
+        },
+        "deadline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "predicate": {
+          "type": "string"
+        },
+        "prerequisites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingEdge"
+          },
+          "maxItems": 16
+        },
+        "producers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingProducer"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "role": {
+          "$ref": "#/$defs/CodingRole"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingScope"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "slot": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slot",
+        "role",
+        "briefRef",
+        "subject",
+        "predicate",
+        "prerequisites",
+        "scopes",
+        "producers"
+      ]
+    },
+    "CodingSupervisorInput": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string"
+        },
+        "supervisorGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignmentId",
+        "supervisorGeneration"
+      ]
+    },
+    "CodingSupervisorRoute": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "arm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ordinal": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "taskId": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "current"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "taskId",
+            "ordinal"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "previousTaskId": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "aborted"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "previousTaskId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "previousTaskId": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "orphaned"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "previousTaskId"
+          ]
+        }
+      ]
+    },
+    "UtcMillis": {
+      "description": "An absolute instant that has the same exact representation in Rust and JS.",
+      "type": "integer",
+      "format": "int64"
+    }
+  }
+}

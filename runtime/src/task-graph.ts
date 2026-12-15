@@ -10,6 +10,7 @@ import type { TaskGraphSidechat } from "./generated/TaskGraphSidechat.js";
 import type { TaskGraphSnapshot } from "./generated/TaskGraphSnapshot.js";
 import type { TaskGraphState } from "./generated/TaskGraphState.js";
 import { buildActiveWork } from "./active-work.js";
+import { codingKind } from "./coding/records.js";
 import { firstMeaningfulLine, piToolPresentation, toolPresentationSummary } from "./message-presentation.js";
 import type { SidechatStore } from "./sidechats.js";
 import type { TaskStore } from "./tasks.js";
@@ -243,7 +244,8 @@ export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore,
 }
 
 function shownToWatchers(graph: TaskGraphSnapshot): string {
-  return JSON.stringify([graph.work, graph.omitted, graph.omitted_work]);
+  const coding = graph.nodes.filter(node => node.kind.type === "other" && node.kind.name === codingKind);
+  return JSON.stringify([graph.work, graph.omitted, graph.omitted_work, coding]);
 }
 
 export async function watchTaskGraph(
@@ -266,7 +268,7 @@ export async function watchTaskGraph(
           const relevant = publication.changes.some((change) => {
             if (change.type === "task") return true;
             if (change.type !== "document") return false;
-            if (change.record.kind.startsWith("agent.task") || change.record.kind.startsWith("agent.sidechat")) return true;
+            if (change.record.kind.startsWith("agent.task") || change.record.kind.startsWith("agent.coding.") || change.record.kind.startsWith("agent.sidechat")) return true;
             if (change.record.kind === LiveDoc.definition.kind) {
               return change.kind !== "change" || change.ops.length === 0 || change.ops.some((op) => {
                 const path = op[1];
