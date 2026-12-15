@@ -1909,7 +1909,7 @@ final class ChatModel {
   /// took its source with it.
   private func remove(_ source: RestoredSource) async {
     switch source.kind {
-    case .live: await lanes.first { $0.id == source.lane }?.session?.discard(source.item)
+    case .live: await lanes.first { $0.id == source.lane }?.session?.withdrawRestored(source.item)
     case .held(let queue):
       guard let hold = holds.first(where: { $0.queue.id == queue }) else { return }
       do { try await hold.store.discard(source.item) } catch {
@@ -2097,7 +2097,6 @@ final class ChatModel {
     }
   }
   func retry(_ inputID: String) async { await lane(holding: inputID)?.session?.retry(inputID) }
-  /// Discard on a refused row. Its original leaves the outbox and is recorded withdrawn.
   func discard(_ inputID: String) async {
     await lane(holding: inputID)?.session?.discard(inputID)
   }

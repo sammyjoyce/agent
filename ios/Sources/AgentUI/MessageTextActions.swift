@@ -19,13 +19,17 @@ extension View {
   func messageTextActions(
     _ text: String,
     onReply: (() -> Void)? = nil,
-    onStartSidechat: (() -> Void)? = nil
+    onStartSidechat: (() -> Void)? = nil,
+    discarding copies: [UnsentCopy] = [],
+    onDiscard: @escaping (UnsentCopy) -> Void = { _ in }
   ) -> some View {
     modifier(
       MessageTextActions(
         text: text,
         onReply: onReply,
-        onStartSidechat: onStartSidechat))
+        onStartSidechat: onStartSidechat,
+        copies: copies,
+        onDiscard: onDiscard))
   }
 }
 
@@ -38,6 +42,8 @@ private struct MessageTextActions: ViewModifier {
   let text: String
   let onReply: (() -> Void)?
   let onStartSidechat: (() -> Void)?
+  let copies: [UnsentCopy]
+  let onDiscard: (UnsentCopy) -> Void
   @State private var selection: Selection?
 
   func body(content: Content) -> some View {
@@ -60,6 +66,12 @@ private struct MessageTextActions: ViewModifier {
         if let onStartSidechat {
           Button("Start side chat from this", systemImage: "bubble.left.and.bubble.right") {
             onStartSidechat()
+          }
+        }
+        if !copies.isEmpty {
+          Divider()
+          ForEach(copies) { copy in
+            Button(copy.action, systemImage: "trash", role: .destructive) { onDiscard(copy) }
           }
         }
       }

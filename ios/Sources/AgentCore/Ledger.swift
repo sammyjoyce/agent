@@ -34,7 +34,8 @@ struct OutboxItem: Codable, Equatable, Sendable {
   var queuedAt: TimeInterval
   /// true once the coordinator rejected this input, or an attempt failed before it was ever written,
   /// as when its upload was refused. It stays until its submit is written again or the coordinator
-  /// reports it accepted or placed. Absent otherwise. Only a refused item may be withdrawn.
+  /// reports it accepted or placed. Absent otherwise. A Send that carries its restored copy
+  /// withdraws it only while refused.
   var refused: Bool?
   /// true from `stage` until a session first writes its submit. It is removed, and the outbox saved,
   /// before that write, so every later session knows whether the input may have left the phone.
@@ -72,13 +73,31 @@ struct Ledger: Codable, Equatable, Sendable {
     /// When the Send was queued, which ranks it for the cap. nil in records saved before it was
     /// kept, which rank by their entry.
     var queuedAt: TimeInterval?
-    /// true once its queued item was removed because the user sent a restored copy instead. Absent
-    /// once the coordinator placed it.
+    /// true once its queued item was removed because the user discarded it or sent a restored copy
+    /// instead. Absent once the coordinator placed it.
     var withdrawn: Bool?
     /// true while the coordinator reports holding a withdrawn input anyway. It may still place it.
     var held: Bool?
+    /// Discarded without a refusal. The phone cannot say the recipient did not get it.
+    var unconfirmed: Bool?
+    /// A late placement still needs a Siri receipt. Never keep the discarded text.
+    var siriDigest: String?
+
+    var status: SendStatus {
+      let progress: SendStatus.Progress
+      if withdrawn != true {
+        progress = .placed
+      } else if held == true {
+        progress = .held
+      } else {
+        progress = unconfirmed == true ? .discarded : .withdrawn
+      }
+      return SendStatus(recipients: recipients, progress: progress)
+    }
+
     enum CodingKeys: String, CodingKey {
-      case recipients, withdrawn, held
+      case recipients, withdrawn, held, unconfirmed
+      case siriDigest = "siri_digest"
       case inputID = "input_id"
       case entryID = "entry_id"
       case queuedAt = "queued_at"

@@ -470,8 +470,8 @@ final class ComposerInteractionTests: XCTestCase {
     XCTAssertEqual(toPersonal, [text])
   }
 
-  // Work refuses its copy of a message to both. Its line offers Restore and Discard. Discard
-  // removes Work's original, and the line reads "Not sent to Work" with no Restore.
+  // Work refuses its copy of a message to both. Its line offers Restore and Discard. Discard asks
+  // once, then removes Work's original, and the line reads "Not sent to Work" with no Restore.
   func testDiscardingARefusedCopyReadsNotSentToItsCoordinator() async throws {
     let (app, work, personal) = try await launchWithWorkAndPersonal()
     defer { app.terminate() }
@@ -490,6 +490,8 @@ final class ComposerInteractionTests: XCTestCase {
     XCTAssertTrue(restore.waitForExistence(timeout: 10), "Work's refused copy offers Restore")
     XCTAssertTrue(discard.exists, "Work's refused copy offers Discard")
     discard.tap()
+    XCTAssertTrue(app.staticTexts["Discard Work's copy?"].waitForExistence(timeout: 5))
+    app.buttons["Discard copy"].tap()
     let notSent = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Not sent to Work'"))
       .firstMatch
     XCTAssertTrue(notSent.waitForExistence(timeout: 5), "Work's discarded copy reads Not sent")
@@ -3588,7 +3590,7 @@ final class RestoreInteractionTests: XCTestCase {
 
   // One saved coordinator refuses a message, and the user restores it. /status from the Commands
   // menu replaces the draft, and Send delivers /status. The restored message never went, so the
-  // original still needs attention and offers Restore. Discard then removes it: "Not sent".
+  // original still needs attention and offers Restore. Discard then asks once and removes it.
   func testACommandPickedOverARestoredDraftKeepsTheOriginalUntilDiscarded() async throws {
     continueAfterFailure = true
     executionTimeAllowance = 120
@@ -3645,9 +3647,12 @@ final class RestoreInteractionTests: XCTestCase {
     let discard = app.buttons["Discard"]
     XCTAssertTrue(discard.exists, "The refused original offers Discard")
     discard.tap()
+    XCTAssertTrue(app.staticTexts["Discard this message?"].waitForExistence(timeout: 5))
+    app.buttons["Discard message"].tap()
     XCTAssertTrue(
-      app.staticTexts["Not sent"].waitForExistence(timeout: 5), "The discarded original")
-    XCTAssertFalse(app.staticTexts["Needs attention"].exists)
+      app.staticTexts["Needs attention"].waitForNonExistence(timeout: 5), "The discarded original")
+    XCTAssertFalse(app.staticTexts[text].exists, "The discarded original is still shown")
+    XCTAssertFalse(app.staticTexts["Not sent"].exists)
     XCTAssertFalse(restore.exists, "Restore is offered for a discarded message")
     let submitted = await work.submits()
     XCTAssertEqual(submitted, [command], "Only /status reached Work")
@@ -3659,7 +3664,8 @@ final class RestoreInteractionTests: XCTestCase {
 
   // One saved coordinator refuses a message, so it needs attention, with Restore and Discard. The
   // connection drops and comes back. The coordinator still holds no copy, so its refusal is its
-  // latest word, and the message still needs attention, with no Check / retry. Discard removes it.
+  // latest word, and the message still needs attention, with no Check / retry. Discard asks once
+  // and removes it.
   func testARefusedMessageStillNeedsAttentionAfterAReconnect() async throws {
     continueAfterFailure = true
     executionTimeAllowance = 120
@@ -3702,6 +3708,9 @@ final class RestoreInteractionTests: XCTestCase {
     let discard = app.buttons["Discard"]
     XCTAssertTrue(discard.exists)
     discard.tap()
-    XCTAssertTrue(app.staticTexts["Not sent"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Discard this message?"].waitForExistence(timeout: 5))
+    app.buttons["Discard message"].tap()
+    XCTAssertTrue(app.staticTexts["Needs attention"].waitForNonExistence(timeout: 5))
+    XCTAssertFalse(app.staticTexts["Invented: water the plants on Friday"].exists)
   }
 }

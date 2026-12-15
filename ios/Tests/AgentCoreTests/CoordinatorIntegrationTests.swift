@@ -208,7 +208,8 @@ func twoCoordinatorFeedRoutesOnlyToAddressedCoordinators() async throws {
   func answered(_ receipt: Receipt) -> Bool {
     switch receipt.status {
     case .placed, .pending(.uncertain, _), .pending(.rejected, _): true
-    case .pending(.sending, _), .pending(.saved, _), .pending(.withdrawn, _), .notSent, .unknown:
+    case .pending(.sending, _), .pending(.saved, _), .pending(.withdrawn, _), .notSent, .discarded,
+      .unknown:
       false
     }
   }

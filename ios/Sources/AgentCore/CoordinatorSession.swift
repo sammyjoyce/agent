@@ -87,9 +87,8 @@ public struct SendStatus: Sendable, Equatable {
     /// Still in this coordinator's outbox.
     case pending(Delivery)
     case placed
-    /// Its queued item was removed because the user sent a restored copy instead, and the
-    /// coordinator refused it.
     case withdrawn
+    case discarded
     /// Its queued item was withdrawn, but the coordinator reports holding it. It may still place it.
     case held
   }
@@ -423,9 +422,28 @@ public actor CoordinatorSession {
       publish()
       return false
     }
+    reconcileSavedSends()
     inherited = Set(pending.map(\.request.inputId))
     loaded = true
     return true
+  }
+
+  /// A placement can reach disk before outbox removal. A withdrawal, in contrast, commits
+  /// only when the outbox no longer holds the item.
+  private func reconcileSavedSends() {
+    for index in pending.indices {
+      let item = pending[index]
+      guard let send = ledger.sends[item.sendID], send.inputID == item.request.inputId else {
+        continue
+      }
+      if send.withdrawn == true {
+        ledger.sends[item.sendID] = nil
+      } else {
+        pending[index].accepted = true
+        pending[index].refused = nil
+        transcript.delivery(item.request.inputId, .saved)
+      }
+    }
   }
 
   public func disconnect() async {
@@ -623,8 +641,8 @@ public actor CoordinatorSession {
   /// What this phone holds of earlier Siri copies of `message`.
   public func siriEarlier(_ message: SiriMessage) throws(SiriNotSent) -> SiriEarlier {
     guard !retired, inspectedConversation == nil, sidechatTarget == nil else { throw .removed }
-    guard loadOutbox() else { throw .outboxUnreadable }
-    return .find(message, pending: pending, receipts: siriReceipts, now: Date())
+    guard loadOutbox(), !ledgerUnread || rereadLedger() else { throw .outboxUnreadable }
+    return .find(message, pending: pending, ledger: ledger, receipts: siriReceipts, now: Date())
   }
 
   /// Sends `message` as the person confirmed it against `confirmed`, and waits until `deadline`
@@ -644,9 +662,11 @@ public actor CoordinatorSession {
     switch confirmed {
     case .accepted(let savedAt): return .alreadyDelivered(savedAt)
     case .waiting(let id, _):
-      // Two asks that confirmed this copy write one ID, which the coordinator dedupes, so only
-      // what became of the copy itself decides.
-      guard loadOutbox() else { return .notSent(.outboxUnreadable) }
+      do {
+        if case .accepted(let savedAt) = try siriEarlier(message) {
+          return .alreadyDelivered(savedAt)
+        }
+      } catch { return .notSent(error) }
       guard
         let item = pending.first(where: { $0.request.inputId == id }),
         item.request.origin == .siri, item.request.text == message.text
@@ -842,6 +862,7 @@ public actor CoordinatorSession {
   /// exchange that writes it, or nil when none started.
   @discardableResult public func retry(_ inputID: String) -> UUID? {
     guard !retired, actions.count < 32, snapshot.connection == .connected,
+      !ledgerUnread || rereadLedger(),
       let item = pending.first(where: { $0.request.inputId == inputID }), item.accepted != true,
       item.request.origin.map(accepts) ?? true
     else { return nil }
@@ -910,26 +931,55 @@ public actor CoordinatorSession {
     return .committed
   }
 
-  /// Removes a refused item, once a Send carried its restored copy unchanged or the user discarded
-  /// it, with files no other item uses, and records it withdrawn. That holds only while the
-  /// coordinator's latest word is a refusal, so an item written again or accepted since stays
-  /// queued and reconciles as any other. An address edit, a reconnect or a cancelled Check / retry
-  /// in between changes nothing. An attempt that has not written it is cancelled. A coordinator
-  /// may still place an input it refused, so the withdrawn input stays watched, and its record
-  /// follows what the coordinator reports.
+  /// Removes the local copy, not history. A coordinator that received the input may still place it.
   public func discard(_ inputID: String) {
-    guard let item = pending.first(where: { $0.request.inputId == inputID }), item.refused == true
+    guard !retired,
+      let item = pending.first(where: { $0.request.inputId == inputID }), item.accepted != true
     else { return }
-    if acknowledge(inputID) != nil {
-      for attempt in unwritten where attempt.inputID == inputID {
-        actions[attempt.action]?.cancel()
-      }
-      transcript.delivery(inputID, .withdrawn)
-      ledger.sends[item.sendID] = Ledger.Send(
-        inputID: inputID, recipients: item.recipients, queuedAt: item.queuedAt, withdrawn: true)
-      saveLedger()
-    }
+    if withdraw(item) { transcript.retirePending(inputID) }
     publish()
+  }
+
+  /// Withdraws a refused item once a Send carried its restored copy unchanged. Its row stays and
+  /// reads "Not sent". That holds only while the coordinator's latest word is a refusal, so an
+  /// item written again or accepted since stays queued and reconciles as any other. An address
+  /// edit, a reconnect or a cancelled Check / retry in between changes nothing.
+  public func withdrawRestored(_ inputID: String) {
+    guard !retired, let item = pending.first(where: { $0.request.inputId == inputID }),
+      item.refused == true
+    else { return }
+    if withdraw(item) { transcript.delivery(inputID, .withdrawn) }
+    publish()
+  }
+
+  /// Record the ID before removing its outbox item so a crash cannot lose both. On relaunch
+  /// reconcileSavedSends rolls back a withdrawal whose outbox write never committed.
+  private func withdraw(_ item: OutboxItem) -> Bool {
+    let inputID = item.request.inputId
+    guard !ledgerUnread || rereadLedger() else {
+      snapshot.error = "Could not read the delivery record. The message stays queued."
+      return false
+    }
+    guard ledger.sends[item.sendID] == nil else { return false }
+    ledger.sends[item.sendID] = Ledger.Send(
+      inputID: inputID, recipients: item.recipients, queuedAt: item.queuedAt, withdrawn: true,
+      unconfirmed: item.refused == true ? nil : true,
+      siriDigest: item.request.origin == .siri ? SiriReceipt.digest(item.request.text) : nil)
+    guard saveLedger() else {
+      ledger.sends[item.sendID] = nil
+      snapshot.error = "Could not save the delivery record. The message stays queued."
+      return false
+    }
+    guard acknowledge(inputID) != nil else {
+      ledger.sends[item.sendID] = nil
+      saveLedger()
+      return false
+    }
+    unsent[inputID] = nil
+    for attempt in unwritten where attempt.inputID == inputID {
+      actions[attempt.action]?.cancel()
+    }
+    return true
   }
 
   public func loadEarlier(anchorID: String? = nil) async {
@@ -1056,6 +1106,7 @@ public actor CoordinatorSession {
         }
         stream = opened
         connection = opened
+        if ledgerUnread { _ = rereadLedger() }
         let stream = opened
         let request: NativeRequest =
           if let inspectedConversation {
@@ -1867,7 +1918,6 @@ public actor CoordinatorSession {
       tellVoice(value.inputId, .rejected)
       transcript.work(value.inputId, nil)
       if mark(value.inputId, refused: true) == .withdrawn {
-        // The user already sent its copy, so this refusal needs nothing more.
         transcript.delivery(value.inputId, .withdrawn)
       } else {
         transcript.delivery(value.inputId, .rejected)
@@ -1968,6 +2018,11 @@ public actor CoordinatorSession {
         : nil
       acknowledge(inputID, receipt: receipt)
     } else if let sendID = withdrawal(of: inputID), let send = ledger.sends[sendID] {
+      if let digest = send.siriDigest {
+        let receipt = SiriReceipt(
+          digest: digest, inputID: inputID, sentAt: Date().timeIntervalSince1970)
+        guard acknowledge(inputID, receipt: receipt) != nil else { return }
+      }
       record(
         inputID, entryID: entryID, sendID: sendID, recipients: send.recipients,
         queuedAt: send.queuedAt)
@@ -2015,6 +2070,7 @@ public actor CoordinatorSession {
     ledger.sends.merge(saved.sends) { _, saved in saved }
     if let newest = saved.entries.values.map(\.receivedAt).max() { stamps.seed(newest) }
     ledgerUnread = false
+    reconcileSavedSends()
     stampRows()
     schedulePublish()
     return true
@@ -2059,11 +2115,7 @@ public actor CoordinatorSession {
         ?? row.entryID.flatMap { ledger.entries[$0]?.sendID ?? sentEntries[$0] }
       return row
     }
-    snapshot.sends = ledger.sends.mapValues { send in
-      let progress: SendStatus.Progress =
-        send.withdrawn != true ? .placed : send.held == true ? .held : .withdrawn
-      return SendStatus(recipients: send.recipients, progress: progress)
-    }
+    snapshot.sends = ledger.sends.mapValues(\.status)
     for item in pending where snapshot.sends[item.sendID] == nil {
       let row = snapshot.rows.first { $0.inputID == item.request.inputId }
       snapshot.sends[item.sendID] = SendStatus(
@@ -2109,9 +2161,11 @@ public actor CoordinatorSession {
       }
       return .queued
     }
-    guard let sendID = withdrawal(of: inputID) else { return nil }
-    if (ledger.sends[sendID]?.held == true) == refused {
-      ledger.sends[sendID]?.held = refused ? nil : true
+    guard let sendID = withdrawal(of: inputID), var send = ledger.sends[sendID] else { return nil }
+    send.held = refused ? nil : true
+    send.unconfirmed = nil
+    if send != ledger.sends[sendID] {
+      ledger.sends[sendID] = send
       saveLedger()
     }
     return .withdrawn
