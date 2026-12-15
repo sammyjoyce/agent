@@ -142,6 +142,17 @@ test("reject unbounded, cyclic and mismatched plans and pre-existing native iden
   await pump(async () => (await app.parent(id)).seeded === 2);
 });
 
+test("dismissing a request cannot resolve a task with outstanding coding assignments", async t => {
+  const app = await fixture(t);
+  const task_id = await app.admit({ ...request("mixed", "review"), mode: "mixed" });
+  const since = Date.now();
+  await app.tasks.update(task_id, task => {
+    task.state = { state: "waiting", target: "owner", actor: "owner", next_check: null, since };
+  });
+  assert.deepEqual(await app.tasks.dismissOwnerWaits([{ task_id, since }], { type: "owner" }), [{ task_id, outcome: "busy" }]);
+  assert.equal((await app.tasks.get(task_id)).state.state, "waiting");
+});
+
 test("coding-only tasks reject implicit and direct native work, while mixed and native owners keep native inputs", async t => {
   const app = await fixture(t), id = await app.admit(request());
   let calls = 0;

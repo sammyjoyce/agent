@@ -1800,11 +1800,11 @@ export class TaskStore {
     for (const ref of wake) this.wakeActor(ref.task_id, ref.agent_id);
     return results;
   }
-  private async dismissOwnerWaitIn(tx: Tx, task: TaskRecord, since: number | undefined, dismissal: TaskDismissal): Promise<OwnerWaitDismissalOutcome> {
+  private async dismissOwnerWaitIn(tx: Tx, task: StoredTask, since: number | undefined, dismissal: TaskDismissal): Promise<OwnerWaitDismissalOutcome> {
     const current = ownerWaitSince(task);
     if (current === undefined) return "not_waiting";
     if (since !== undefined && since !== current) return "changed";
-    if (this.isConfined(task) || await this.hasLiveWorkIn(tx, task)) return "busy";
+    if (task.coding !== undefined || this.isConfined(task) || await this.hasLiveWorkIn(tx, task)) return "busy";
     for (const agent of task.agents ?? []) if (agent.state.state === "open") {
       agent.state = { state: "failed", reason: DISMISSED_AGENT }; agent.updated_at = dismissal.at;
     }
