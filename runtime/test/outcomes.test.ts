@@ -582,13 +582,39 @@ test("empty, failed and aborted native child answers remain failures", async (t)
   });
 });
 
+test("dismissal preserves a child report that has not been delivered to its parent", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-child-report-")); const app = await open(directory);
+  try {
+    const parent = await app.prepare();
+    app.faux.setResponses([fauxAssistantMessage("Please review the terms.")]);
+    await app.run(parent);
+    const child = await childCommand(app, parent);
+    await app.session.commit(tx => app.tasks.withdrawIn(tx, parent.task_id, child.agent_id, () => true), BACKGROUND_CONTEXT);
+    await app.tasks.reportAgent(parent.task_id, child.agent_id, "The term changed.");
+    await app.tasks.update(parent.task_id, task => {
+      task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+    });
+    const result = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
+    assert.deepEqual(result, [{ task_id: parent.task_id, outcome: "busy" }]);
+    await app.run(child);
+    const saved = await app.tasks.get(parent.task_id);
+    assert.equal(saved.pending.filter(input => input.content.includes("The term changed.")).length, 1);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("reopening after a native child final uses its durable receipt and rejects a newer unanswered generation", { timeout: 15_000 }, async (t) => {
   for (const newerFailure of [false, true]) await t.test(newerFailure ? "newer native failure" : "completed final", async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-child-recovery-")); let app = await open(directory);
     const controller = new AbortController(); let resume = () => {}, releaseExecution = () => {};
     let running: Promise<unknown> | undefined;
     try {
-      const command = await childCommand(app), answer = "The native bounded review finished before parent delivery.";
+      const parent = await app.prepare();
+      app.faux.setResponses([fauxAssistantMessage("I will ask for a review.")]);
+      await app.run(parent);
+      const command = await childCommand(app, parent), answer = "The native bounded review finished before parent delivery.";
+      await app.tasks.update(parent.task_id, task => {
+        task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+      });
       let pause = () => {}; const paused = new Promise<void>((resolve) => { pause = resolve; });
       const gate = new Promise<void>((resolve) => { resume = resolve; }); let boundaries = 0;
       app.faux.setResponses([fauxAssistantMessage(answer)]);
@@ -608,6 +634,9 @@ test("reopening after a native child final uses its durable receipt and rejects 
       assert.ok(native?.type === "input" && native.status === "done");
       await app.session.close(BACKGROUND_CONTEXT); controller.abort(); resume(); await running; running = undefined; releaseExecution();
       app = await open(directory);
+      const dismissal = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
+      assert.deepEqual(dismissal, [{ task_id: parent.task_id, outcome: "busy" }], "The parent has not received the child final yet");
+      assert.equal((await app.tasks.get(parent.task_id)).state.state, "waiting");
       if (newerFailure) {
         const reopened = await app.tasks.conversation(child.conversation_id);
         await reopened.configure({ model: { provider: "unavailable-fixture", modelId: "missing" } }, BACKGROUND_CONTEXT);

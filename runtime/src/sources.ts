@@ -181,6 +181,14 @@ export class SourceJournal {
     }
     return false;
   }
+  async hasPendingResultIn(tx: Tx, taskId: string, conversationId: string): Promise<boolean> {
+    const related = await tx.doc(Related, "outcome:" + JSON.stringify([taskId, conversationId]), null);
+    const key = related.keys.at(-1);
+    if (key === undefined) return false;
+    const record = await this.records.valueIn(tx, key);
+    if (record === undefined) throw new TaskError("Source event index is incomplete");
+    return record.decision === null;
+  }
   async deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void> {
     const record = (await this.relatedIn(tx, "outcome:" + JSON.stringify([outcome.task_id, outcome.conversation_id]))).reverse().find((record) => record.decision === null && record.outcome !== undefined &&
       JSON.stringify(record.outcome) === JSON.stringify(outcome));
