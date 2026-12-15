@@ -540,9 +540,13 @@ omit `owner_wait` still support **Respond** but do not offer **Dismiss**.
 `beep-boop tasks waits` lists requests. `beep-boop tasks dismiss TASK_ID` closes
 the current request without a reply. Add `--reason "Lease replaced"` to record
 why. Use `tasks waits --stale` to preview the older requests before running
-`tasks dismiss --stale`. Both commands refuse an incomplete work list. Main and
-side chats can use `list_owner_waits` and `dismiss_owner_waits`. The dismissal
-tool requires a reason and each wait's `since`.
+`tasks dismiss --stale`. Both commands refuse an incomplete work list. The
+phone hides **Clear all** when a coordinator omits work rows.
+
+Main and side chats can use `list_owner_waits` and `dismiss_owner_waits`.
+The list returns a page of `waits` and a `next` cursor. Pass the cursor as
+`after` until `next` is null. Agent dismissals require a reason and each
+wait's `since`, even through the CLI.
 
 A dismissal returns `dismissed`, `not_waiting`, `changed` for a different wait,
 or `busy` for live work. The coordinator keeps the summary and records

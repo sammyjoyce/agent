@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { defineExtension, defineTool, GenerationTask, hook, ROOT_CONVERSATION_ID, type Extension, type Harness, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { DEFAULT_MODEL } from "./models.js";
-import { agentPresentation, commandPresentation, outputPreview, type MessageContent } from "./message-presentation.js";
+import { agentPresentation, commandPresentation, excerpt, outputPreview, type MessageContent } from "./message-presentation.js";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskAgentRecord } from "./generated/TaskAgentRecord.js";
@@ -492,25 +492,37 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
       } }),
     record,
   ] });
+  const observedWait = Type.Object({ task_id: Type.String({ minLength: 1 }), since: Type.Integer({ minimum: 0 }) });
   const ownerWaits = defineExtension({ name: "owner-waits", tools: [
     defineTool({ name: "list_owner_waits", replay: "safe",
-      description: "List the requests shown to the owner under \"Needs you\": each task's ID, title, summary, since (when the wait began, for dismiss_owner_waits), age, and stale (unanswered for 7 days or more). Use it when the owner asks about these requests, or to find requests to verify before dismissing them.",
-      parameters: Type.Object({}),
-      async execute(_args, api) {
+      description: "List the requests shown to the owner under \"Needs you\": each task's ID, title, summary, since (when the wait began, for dismiss_owner_waits), age, and stale (unanswered for 7 days or more). Pass next as after until next is null to see all requests, newest first.",
+      parameters: Type.Object({ after: Type.Optional(observedWait) }),
+      async execute({ after }, api) {
         executions.assertOwnerChat(api.conversationId.toString());
-        const waits = await readOwnerWaits(tasks);
+        const requests = await readOwnerWaits(tasks);
         const now = Date.now();
-        return output(waits.map((wait) => ({ ...wait, age: waitAge(now - wait.since) })));
+        const waits: (typeof requests[number] & { age: string })[] = [];
+        // Keep the JSON intact below Pi's 50 KiB limit, even for multi-byte summaries.
+        let remaining = 32 * 1024;
+        for (const wait of requests) {
+          if (after !== undefined && (wait.since > after.since ||
+              (wait.since === after.since && wait.task_id.localeCompare(after.task_id) <= 0))) continue;
+          const row = { ...wait, title: excerpt(wait.title, 180) ?? "Untitled", age: waitAge(now - wait.since) };
+          remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
+          const last = waits.at(-1);
+          if (remaining < 0 && last !== undefined) return output({ waits, next: { task_id: last.task_id, since: last.since } });
+          waits.push(row);
+        }
+        return output({ waits, next: null });
       } }),
     defineTool({ name: "dismiss_owner_waits",
       description: "Close \"Needs you\" requests without an answer. Each task resolves with your reason on record, and a later message reopens it. Use it when the owner asks you to, or after you read the task and verify the request is resolved, superseded, or no longer relevant. Age alone is not enough. Never dismiss a request that still needs the owner's decision, such as an unpaid invoice or an approval. Pass each since from list_owner_waits so a newer request on the same task stays open. Each result is dismissed, not_waiting, changed (a newer request is waiting) or busy (the task is working).",
       parameters: Type.Object({
-        waits: Type.Array(Type.Object({ task_id: Type.String({ minLength: 1 }), since: Type.Integer({ minimum: 0 }) }), { minItems: 1, maxItems: 64 }),
+        waits: Type.Array(observedWait, { minItems: 1, maxItems: 64 }),
         reason: Type.String({ minLength: 1, maxLength: OWNER_WAIT_DISMISSAL_REASON_LIMIT, description: "Why these requests no longer need the owner, in one sentence the owner can read." }) }),
       async execute(args, api) {
         const conversation_id = api.conversationId.toString();
         executions.assertOwnerChat(conversation_id);
-        if (args.reason.trim().length === 0) throw new TaskError("Say why these requests no longer need the owner");
         return output(await tasks.dismissOwnerWaits(args.waits, { type: "agent", conversation_id }, args.reason));
       } }),
   ] });

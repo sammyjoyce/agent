@@ -632,6 +632,34 @@ test("actionable source decisions reach main with exact originals so a later yes
   } finally { releaseMain?.(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("a due follow-up cannot put a dismissed owner request back while advancing its next check", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-source-")); const app = await open(directory);
+  try {
+    const task = await app.tasks.create({ title: "Lab renewal", outcome: "Check the lease" });
+    await app.tasks.update(task.id, record => {
+      record.state = { state: "waiting", actor: "owner", target: "owner", next_check: new Date(Date.now() - 1000).toISOString() };
+    });
+    app.faux.setResponses([
+      async () => {
+        const result = await app.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "owner" });
+        assert.equal(result[0]?.outcome, "dismissed");
+        return fauxAssistantMessage(fauxToolCall("record_task", { task_id: task.id, summary: "Renew the lease?",
+          state: { state: "waiting", actor: "owner", target: "owner", next_check: new Date(Date.now() + 3600000).toISOString() } }),
+          { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage(fauxToolCall("notify", { keys: [], task_id: task.id, text: "Renew the lease?" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Nothing further."),
+    ]);
+    await app.triage();
+    const { state } = await app.tasks.get(task.id);
+    assert.ok(state.state === "resolved" && state.dismissal !== undefined);
+    assert.deepEqual(app.notices, []);
+    assert.equal(await app.sources.hasWork(), false);
+    await app.tasks.enqueue(task.id, "Revisit the lease after the revised offer.");
+    assert.equal((await app.tasks.get(task.id)).state.state, "open");
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("due task follow-ups use the same triage path and must advance their durable wait", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-source-")); const app = await open(directory);
   try {

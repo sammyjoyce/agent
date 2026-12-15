@@ -748,6 +748,9 @@ export class TaskStore {
       if (task === undefined) throw new TaskError("Unknown task");
       requireNative(task);
       this.refuseConfinedWrite(task);
+      if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+        throw new TaskError("This request was dismissed. Only new input can reopen it. Do not repeat the question.");
+      }
       task.agents ??= [];
       let reconciliation: TaskInputReconciliation | undefined;
       if (input.reconciles_input !== undefined) {
@@ -1771,6 +1774,12 @@ export class TaskStore {
   async dismissOwnerWaits(waits: readonly OwnerWaitRef[], actor: TaskDismissalActor, reason?: string): Promise<OwnerWaitDismissalResult[]> {
     await this.prepare();
     const text = reason?.trim() ?? "";
+    if (actor.type === "agent") {
+      if (text.length === 0) throw new TaskError("Say why these requests no longer need the owner");
+      if (waits.some(wait => wait.since === undefined)) {
+        throw new TaskError("Use dismiss_owner_waits with each request's since from list_owner_waits");
+      }
+    }
     if (text.length > OWNER_WAIT_DISMISSAL_REASON_LIMIT) throw new TaskError(`A dismissal reason is at most ${OWNER_WAIT_DISMISSAL_REASON_LIMIT} characters`);
     const { results, wake } = await this.ownerWaitTurn(waits.map((wait) => wait.task_id), () => this.session.commit(async (tx) => {
       const dismissal: TaskDismissal = { actor, reason: text || null, at: Date.now() };

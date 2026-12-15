@@ -181,7 +181,11 @@ test("a dismissal fails an idle open agent with its task, survives a reopened st
     const idle = (await first.tasks.get(task.id)).agents[0];
     assert.ok(idle?.state.state === "open" && idle.pending.length === 0, "The agent is open with nothing to run");
 
-    assert.deepEqual(await first.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "agent", conversation_id: ROOT_CONVERSATION_ID.toString() }, "Superseded"),
+    const agent = { type: "agent", conversation_id: ROOT_CONVERSATION_ID.toString() } as const;
+    const wait = { task_id: task.id, since: task.updated_at };
+    await assert.rejects(first.tasks.dismissOwnerWaits([{ task_id: task.id }], agent, "Superseded"), /since/);
+    await assert.rejects(first.tasks.dismissOwnerWaits([wait], agent), /Say why/);
+    assert.deepEqual(await first.tasks.dismissOwnerWaits([wait], agent, "Superseded"),
       [{ task_id: task.id, outcome: "dismissed" }]);
     const dismissed = await first.tasks.get(task.id);
     assert.deepEqual(dismissed.agents[0]?.state, { state: "failed", reason: "Dismissed with its task, whose request no longer needs the owner" });
@@ -273,6 +277,40 @@ test("the CLI lists owner waits, dismisses only the old ones and reads the decis
     [{ task_id: old.id, outcome: "not_waiting" }]);
 });
 
+test("the model can page through large summaries to the oldest request after clearing a page", async () => {
+  await scenario(async (app) => {
+    const summary = "例".repeat(4000);
+    const since = Date.now() - 9 * DAY;
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const task = await waitingTask(app, "Review " + i, summary);
+      await app.tasks.update(task.id, record => { record.state = { ...ownerWait, since }; });
+      ids.push(task.id);
+    }
+    const { root, release } = await attachMain(app);
+    try {
+      ids.sort();
+      const seen: string[] = [];
+      let after: JsonObject | null = null;
+      for (let i = 0; i < ids.length; i++) {
+        const call = "page-" + i;
+        const result = reply(await mainTurn(app, root, [[call, "list_owner_waits", after === null ? {} : { after }]]), call);
+        assert.equal(result.isError, false, result.text);
+        const page = JSON.parse(result.text);
+        for (const wait of page.waits) {
+          assert.equal(wait.summary, summary);
+          seen.push(wait.task_id);
+          await app.tasks.dismissOwnerWaits([wait], { type: "owner" });
+        }
+        after = page.next;
+        if (after === null) break;
+      }
+      assert.equal(after, null);
+      assert.deepEqual(seen, ids);
+    } finally { release(); }
+  });
+});
+
 test("main lists the owner's requests as Needs you shows them and dismisses one as its own action, with a required reason", async () => {
   await scenario(async (app) => {
     const fresh = await waitingTask(app, "Fee approval", "Approve the invented fee?");
@@ -283,10 +321,10 @@ test("main lists the owner's requests as Needs you shows them and dismisses one 
     try {
       const listed = reply(await mainTurn(app, root, [["list", "list_owner_waits", {}]]), "list");
       assert.equal(listed.isError, false, listed.text);
-      assert.deepEqual(JSON.parse(listed.text), [
+      assert.deepEqual(JSON.parse(listed.text), { waits: [
         { task_id: fresh.id, title: "Fee approval", summary: "Approve the invented fee?", since: fresh.updated_at, age: "0 minutes", stale: false },
         { task_id: old.id, title: "Lease renewal", summary: "Sign the invented lease?", since, age: "9 days", stale: true },
-      ]);
+      ], next: null });
 
       const refused = await mainTurn(app, root, [
         ["no-since", "dismiss_owner_waits", { waits: [{ task_id: old.id }], reason: "Superseded" }],
@@ -306,7 +344,7 @@ test("main lists the owner's requests as Needs you shows them and dismisses one 
       assert.deepEqual(resolved.state.dismissal?.actor, { type: "agent", conversation_id: root.id.toString() }, "Beep Boop's dismissal is recorded as its own");
       assert.equal(resolved.state.dismissal?.reason, "Superseded by the renewed lease");
       assert.equal(resolved.state.evidence, `Beep Boop, from conversation ${root.id.toString()}, dismissed this request without a reply: Superseded by the renewed lease.`);
-      assert.deepEqual(JSON.parse(reply(await mainTurn(app, root, [["after", "list_owner_waits", {}]]), "after").text).map((wait: { task_id: string }) => wait.task_id), [fresh.id]);
+      assert.deepEqual(JSON.parse(reply(await mainTurn(app, root, [["after", "list_owner_waits", {}]]), "after").text).waits.map((wait: { task_id: string }) => wait.task_id), [fresh.id]);
     } finally { release(); }
   });
 });
