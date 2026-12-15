@@ -2015,9 +2015,14 @@ final class ChatModel {
       } catch { failure = error.localizedDescription }
     }
   }
+
+  var canPasteImages: Bool {
+    draftReady && !admitting && !preparingAttachments && !dictationInProgress
+  }
+
   @discardableResult
   func attach(providers: [NSItemProvider]) -> Task<Void, Never>? {
-    guard !preparingAttachments, let fileImport = beginAttachmentImport() else { return nil }
+    guard canPasteImages, let fileImport = beginAttachmentImport() else { return nil }
     let claim = claimBegin()
     return Task {
       defer { endAttachmentImport(fileImport) }

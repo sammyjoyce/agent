@@ -359,7 +359,7 @@ final class AgentUITests: XCTestCase {
       steer.last?.hasPrefix("Message the coordinator Message Beep Boop Text field") == true,
       "\(steer)")
     XCTAssertTrue(
-      steer.dropLast().last?.hasPrefix("Paste images") == true,
+      steer.dropLast().last?.hasPrefix("Add attachments or commands") == true,
       "The placeholder is not a stop of its own: \(steer)")
     app.buttons["composerMenu"].tap()
     app.buttons["Follow-up"].tap()
@@ -374,7 +374,7 @@ final class AgentUITests: XCTestCase {
     // iOS 27.3 can report "Keyboard visible" instead of the focused element's speech.
     // Check the starting focus by walking one stop back, then read the draft on return.
     let previous = try voiceOver.moveBackward().utterance
-    XCTAssertTrue(previous.hasPrefix("Paste images"), previous)
+    XCTAssertTrue(previous.hasPrefix("Add attachments or commands"), previous)
     let typed = try voiceOver.moveForward().utterance
     XCTAssertTrue(typed.contains("Message the coordinator Text field Is editing Abc"), typed)
   }
