@@ -1063,7 +1063,7 @@ export class TaskStore {
   async canReleaseIn(tx: Tx, id: string): Promise<boolean> {
     const task = await this.taskIn(tx, id);
     if (task === undefined) return false;
-    return this.quiescent(task) && task.state.state === "resolved";
+    return this.quiescent(task) && task.state.state === "resolved" && task.state.dismissal === undefined;
   }
   private quiescent(task: TaskRecord): boolean {
     task.agents ??= [];

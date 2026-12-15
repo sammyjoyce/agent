@@ -552,7 +552,8 @@ A dismissal returns `dismissed`, `not_waiting`, `changed` for a different wait,
 or `busy` for live work. The coordinator keeps the summary and records
 `dismissal: { actor, reason, at }` on the resolved task. It marks idle open
 agents as failed, pauses an unfinished goal, and records a settled outcome.
-Dismissal is not proof that the work succeeded. A later input reopens the task.
+Dismissal does not settle an unanswered scheduled run or authorize worktree
+cleanup. A later input reopens the task.
 
 A goal binds one objective to one task. It lives in the Pi document family
 `agent.goal`, keyed by task, and main keeps a pointer to its goal. Every goal

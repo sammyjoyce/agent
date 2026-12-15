@@ -101,6 +101,11 @@ test("waiting tasks, unsettled child consumers and other hosts hold resources; r
     await app.tasks.update(task.id, (saved) => { saved.state = { state: "waiting", actor: "Upstream check", next_check: null }; });
     await app.resources.collect(hostId, async () => { throw new Error("A waiting task must retain its worktree"); });
     assert.deepEqual((await app.resources.list())[0]?.consumers, [task.id]);
+    await app.tasks.update(task.id, saved => { saved.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null }; });
+    const dismissed = await app.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "owner" });
+    assert.equal(dismissed[0]?.outcome, "dismissed");
+    await app.resources.collect(hostId, async () => { throw new Error("Dismissal cannot authorize worktree cleanup"); });
+    assert.deepEqual((await app.resources.list())[0]?.consumers, [task.id]);
     const childId = randomUUID();
     await app.tasks.createAgent(task.id, { id: childId, title: "Review", outcome: "Review change", input: "Inspect change", inputId: randomUUID() });
     await app.tasks.update(task.id, (saved) => { saved.state = { state: "resolved", evidence: "Parent finished" }; });
