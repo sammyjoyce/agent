@@ -28,7 +28,7 @@ function validateNode(node: AgentNode): void {
 function upsert(registry: Registry, node: AgentNode): void {
   validateNode(node);
   if (node.capabilities) {
-    const { coding_version, coding_endpoint, ...ordinary } = node.capabilities;
+    const { coding_version: _version, coding_endpoint: _endpoint, ...ordinary } = node.capabilities;
     node = { ...node, capabilities: ordinary };
   }
   if (registry.nodes.some((saved) => saved.node.host_id !== node.host_id && name(saved.node.name) === name(node.name))) {

@@ -6,7 +6,10 @@ use uuid::Uuid;
 use super::{Worker, close, effect, event, runtime};
 use crate::{
     TEST_HANG_LIMIT,
-    broker::{Broker, initialize, observations::Reader},
+    broker::{
+        Broker, initialize,
+        observations::{Channel, Reader},
+    },
     config::{NodeAccess, NodePolicy},
     models::ModelSelection,
     protocol::coding::{
@@ -138,6 +141,11 @@ async fn only_a_trusted_peer_can_register_an_allowed_id() {
     let (directory, runtime) = runtime().await;
     let (mut node, policy) = node(directory.path(), false);
     let broker = broker(directory.path(), None, Some(policy), &runtime);
+    let denied = broker
+        .execute(effect("not-registered", HostCommand::MachineSnapshot))
+        .await;
+    assert!(matches!(&denied, HostResult::Failed { message, .. } if message.contains("policy")));
+    refused(denied);
     refused(broker.execute(HostCommand::MachineSnapshot).await);
     refused(
         broker
@@ -363,6 +371,64 @@ async fn snapshot(
     .await
     .unwrap();
     pending.await.unwrap()
+}
+
+#[tokio::test]
+async fn a_stalled_worker_cannot_lose_an_earlier_watch_cancellation() {
+    let (directory, runtime) = runtime().await;
+    let (node, _) = node(directory.path(), false);
+    let target = target(
+        &RuntimeEventKind::WorkerReady {
+            connection_id: Uuid::new_v4().to_string(),
+            coordinator_id: Some(runtime.coordinator_id()),
+            owner_epoch: None,
+            coding_version: Some(1),
+        },
+        &node,
+    );
+    let channel = Channel::new(target.route.clone());
+    let mut outgoing = channel.releases();
+    let limits = tokio::sync::Semaphore::new(2);
+    let (_control, live) = watch::channel(false);
+    let make_watch = || ObservationSubscription {
+        target: target.clone(),
+        subscription_id: Uuid::new_v4(),
+        session_id: format!("session:{}", Uuid::new_v4()),
+        window_id: format!("window:{}", Uuid::new_v4()),
+        block_id: format!("block:{}", Uuid::new_v4()),
+    };
+    let failed_snapshot = async |subscription: &ObservationSubscription| {
+        let command = HostCommand::Observe {
+            subscription: Box::new(subscription.clone()),
+            cursor: None,
+        };
+        channel
+            .read(&command, live.clone(), &limits, async {
+                super::super::unavailable()
+            })
+            .await
+    };
+    let watches = [make_watch(), make_watch(), make_watch()];
+    for watch in &watches[..2] {
+        assert!(matches!(
+            failed_snapshot(watch).await,
+            HostResult::Observed {
+                update: ObservationUpdate::Incomplete { .. },
+                ..
+            }
+        ));
+    }
+    let overflow = failed_snapshot(&watches[2]).await;
+    assert_eq!(outgoing.try_recv().unwrap(), watches[0]);
+    refused(overflow);
+    assert!(matches!(
+        failed_snapshot(&watches[2]).await,
+        HostResult::Observed { .. }
+    ));
+    for watch in &watches[1..] {
+        assert_eq!(&outgoing.try_recv().unwrap(), watch);
+    }
+    close(runtime).await;
 }
 
 #[tokio::test]

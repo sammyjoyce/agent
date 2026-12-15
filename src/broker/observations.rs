@@ -208,7 +208,8 @@ impl Channel {
         if let HostCommand::Observe { subscription, .. } = command {
             let mut watches = self.watches.lock().await;
             watches.retain(|_, entry| entry.expires > Instant::now());
-            if watches.len() >= PER_NODE || watches.contains_key(&subscription.subscription_id) {
+            let reserved = watches.len() + self.releases.len();
+            if reserved >= PER_NODE || watches.contains_key(&subscription.subscription_id) {
                 return refused();
             }
             watches.insert(
@@ -259,10 +260,8 @@ impl Channel {
                 response
             }
             (HostCommand::Observe { subscription, .. }, _) => {
-                self.watches
-                    .lock()
-                    .await
-                    .remove(&subscription.subscription_id);
+                let mut watches = self.watches.lock().await;
+                watches.remove(&subscription.subscription_id);
                 match &response {
                     HostResult::Observed {
                         subscription: actual,

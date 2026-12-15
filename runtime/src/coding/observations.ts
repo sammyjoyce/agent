@@ -15,8 +15,9 @@ import type { WorkerRef } from "../generated/WorkerRef.js";
 export type ObservationCall = (command: HostCommand, signal: AbortSignal) => Promise<HostResult>;
 type Description = Extract<HostResult, { type: "described" }>;
 type Attempt = Pick<ObservationTarget, "assignment_id" | "writer_generation" | "attempt_id">;
-type Observation = { type: "incomplete"; reason: Invalidation } |
-  { type: "snapshot"; process: TerminalProcessState; invalidated: Promise<Invalidation> };
+type IncompleteReason = Invalidation | "refused";
+type Observation = { type: "incomplete"; reason: IncompleteReason } |
+  { type: "snapshot"; process: TerminalProcessState; invalidated: Promise<IncompleteReason> };
 const uuid = /^(?!00000000-0000-0000-0000-000000000000)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 
 function fresh(description: Description): boolean {
@@ -71,7 +72,9 @@ export class CodingObservations {
     const subscription: ObservationSubscription = { target, subscription_id: randomUUID(), session_id, window_id, block_id };
     const read = async (cursor: number | null) => {
       const result = await this.call?.({ type: "on_node", host_id, command: { type: "observe", subscription, cursor } }, signal);
-      if (!current() || result?.type !== "observed") return { type: "incomplete", reason: "disconnected" } as const;
+      if (!current()) return { type: "incomplete", reason: "disconnected" } as const;
+      if (result?.type === "failed" && result.delivery === "not_started") return { type: "incomplete", reason: "refused" } as const;
+      if (result?.type !== "observed") return { type: "incomplete", reason: "disconnected" } as const;
       if (!isDeepStrictEqual(subscription, result.subscription) || result.sequence !== (cursor === null ? 0 : cursor + 1)) {
         return { type: "incomplete", reason: "gap" } as const;
       }
@@ -79,7 +82,7 @@ export class CodingObservations {
     };
     const snapshot = await read(null);
     if (snapshot.type === "incomplete") return snapshot;
-    const invalidated = read(0).then((next): Invalidation => next.type === "incomplete" ? next.reason : "gap", (): Invalidation => "disconnected");
+    const invalidated = read(0).then((next): IncompleteReason => next.type === "incomplete" ? next.reason : "gap", (): Invalidation => "disconnected");
     return { ...snapshot, invalidated };
   }
 }

@@ -361,7 +361,12 @@ impl Broker {
             .as_ref()
             .is_some_and(|policy| !policy.nodes.get(id).is_some_and(|access| access.general()))
         {
-            return not_started();
+            return HostResult::Failed {
+                delivery: Some(HostDelivery::NotStarted),
+                message:
+                    "Node policy does not allow general work on this host. No command was started."
+                        .into(),
+            };
         }
         if self.local.as_ref().is_some_and(|node| node.host_id == id) {
             return self.executor.execute_cancelled(command, cancelled).await;

@@ -95,6 +95,9 @@ test("deployment roles filter inventory, probes, fallback and registered reads b
   const signals: string[] = [];
   const call: ObservationCall = async (command) => {
     assert.equal(command.type, "on_node");
+    if (command.type === "on_node" && command.command.type === "observe") {
+      return { type: "failed", delivery: "not_started", message: "No watch slots available" };
+    }
     if (command.type !== "on_node" || command.command.type !== "describe") assert.fail("Unexpected managed discovery");
     signals.push(command.host_id);
     return { type: "described", target: command.command.target, rex_api_revision: 18,
@@ -128,11 +131,12 @@ test("deployment roles filter inventory, probes, fallback and registered reads b
     assert.deepEqual(signals, []);
     const description = await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal);
     assert.ok(description);
+    const pane = { ...binding, host_id: laptop.host_id, rex_instance_id: route.endpoint.instance_id };
+    assert.deepEqual(await env.coding.observe(description, pane, controller.signal), { type: "incomplete", reason: "refused" });
     assert.deepEqual(signals, [laptop.host_id]);
     env.setConnected([laptop.host_id], { ...placement, coding: [{ ...route, connection_id: randomUUID() }] });
     assert.deepEqual(await env.hosts("/", null, hosts), []);
     assert.equal(await env.defaultHost(hosts), null);
-    const pane = { ...binding, host_id: laptop.host_id, rex_instance_id: route.endpoint.instance_id };
     assert.equal((await env.coding.observe(description, pane, controller.signal)).type, "incomplete");
     env.setConnected([], placement); env.setConnected([laptop.host_id], placement);
     assert.equal(await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal), undefined);
