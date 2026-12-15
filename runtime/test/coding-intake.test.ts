@@ -53,7 +53,7 @@ async function fixture(t: TestContext) {
     digest: codingDigest(["agent.coding.plan", 1, plan.origin, input, plan.change]) } as const;
   const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, plan.change));
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, quiescent: true, inventoryRef: "test-only", observedAt: Date.now() });
-  const open = () => CodingIntake.open(app.tasks, app.authority, startup);
+  const open = () => CodingIntake.install(app.tasks, app.authority, startup);
   return { ...app, registry, directory, plan, startup, command, open, reopen };
 }
 
@@ -122,7 +122,7 @@ test("the owner and a named device admit one authorized plan, inspect the same l
 
 test("no caller, stale lane or changed project, effect, head, digest or cause can substitute for coordinator approval", async t => {
   const app = await fixture(t), service = await app.open();
-  const denied = await CodingIntake.open(app.tasks, app.authority, undefined);
+  const denied = await CodingIntake.install(app.tasks, app.authority, undefined);
   await assert.rejects(denied.run(owner, app.command), CodingError);
   for (const caller of [{ ...owner, lane: "changed" }, { ...owner, epoch: "42" }, { ...peer, coordinator: "other" },
     { ...peer, identity: { type: "peer", peerId: "device-b" } } as const]) {
@@ -217,7 +217,7 @@ test("startup binds legacy and unrelated workers to one exact target, even acros
   await app.tasks.dispatch(unrelated.id, host, call);
   assert.deepEqual(emitted, ["spawn_workspace_worker"]);
   const next = await app.reopen();
-  await CodingIntake.open(next.tasks, next.authority, undefined);
+  await CodingIntake.install(next.tasks, next.authority, undefined);
   await assert.rejects(next.tasks.dispatch(scoped.id, host, call), CodingError);
   assert.deepEqual(emitted, ["spawn_workspace_worker"]);
   await next.tasks.dispatch(unclassified.id, host, call);
@@ -237,7 +237,7 @@ test("a disabled policy cannot convert protected jobs and inputs back into ordin
     assert.equal((await service.job({ ...occurrence, job: changed })).type, "held");
   }
   const next = await app.reopen();
-  const disabled = await CodingIntake.open(next.tasks, next.authority, undefined);
+  const disabled = await CodingIntake.install(next.tasks, next.authority, undefined);
   assert.equal(disabled.reservedInput(app.command.requestId), true);
   assert.equal((await disabled.job({ ...occurrence, id: "manual:next" })).type, "held");
   assert.equal((await disabled.job({ ...occurrence, id: "manual:next", job: { ...job, id: "ordinary" } })).type, "native");
@@ -267,7 +267,7 @@ test("captured feedback and an authenticated poll race both devices without laun
   poll.origin = { type: "github", account: source.account, eventId: event.id, version: event.version, digest: codingDigest(event) };
   poll.request.cause = { ...poll.request.cause, requestId: "poll:v1", origin: "github" };
   app.startup.policy.plans.push(feedback, poll);
-  const service = await CodingIntake.open(app.tasks, app.authority, app.startup, reports);
+  const service = await CodingIntake.install(app.tasks, app.authority, app.startup, reports);
   const dispatcher = new FeedbackDispatcher(reports, app.tasks, new CoordinatorEnvironment(app.session), service);
   const journal = new SourceJournal(app.session, app.tasks);
   const intake = service.source(source);
@@ -294,7 +294,7 @@ test("captured feedback and an authenticated poll race both devices without laun
   await writeFile(reports.path(requestId), JSON.stringify({ ...bundle, description: "different" }));
   await assert.rejects(service.run(peer, repair), CodingError);
   const next = await app.reopen();
-  const disabled = await CodingIntake.open(next.tasks, next.authority, undefined);
+  const disabled = await CodingIntake.install(next.tasks, next.authority, undefined);
   assert.equal(disabled.reservedFeedback(bundle), true);
   const protectedAccount = disabled.source(source); assert.ok(protectedAccount);
   await assert.rejects(protectedAccount.resolve({ ...event, version: "2" }), CodingError);

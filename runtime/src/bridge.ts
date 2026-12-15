@@ -235,7 +235,7 @@ async function openApplication(): Promise<Application> {
   const imports = new HistoryImports(harness, histories, files);
   const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"), sidechats);
   const feedback = new FeedbackStore(files, tasks);
-  const coding = await CodingIntake.open(tasks, authority, codingStartup === undefined ? undefined : JSON.parse(codingStartup), feedback);
+  const coding = await CodingIntake.install(tasks, authority, codingStartup === undefined ? undefined : JSON.parse(codingStartup), feedback);
   const repairs = new FeedbackDispatcher(feedback, tasks, environment, coding);
   const executions = new Executions();
   await executions.prepareRecovery(harness);

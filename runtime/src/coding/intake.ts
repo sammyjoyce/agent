@@ -49,7 +49,7 @@ export class CodingIntake {
   private readonly holds = new Set<string>();
   private native?: AnswerAccess;
 
-  static async open(tasks: TaskStore, authority: CodingAuthority, startup: unknown, feedback?: FeedbackStore) {
+  static async install(tasks: TaskStore, authority: CodingAuthority, startup: unknown, feedback?: FeedbackStore) {
     const intake = new CodingIntake(tasks, authority, startup, feedback);
     const previous = await tasks.session.snapshot(codingOpen, BACKGROUND_CONTEXT);
     const saved = previous?.nativeDispatchExclusions ?? [];

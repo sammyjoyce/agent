@@ -198,7 +198,7 @@ test("a changed startup plan with the original lane, head and grant reference ca
   const { route } = await f.assignment();
   assert.ok(route.type === "current");
   const request = { ...f.input, outcome: "Unrelated objective" };
-  const intake = await CodingIntake.open(f.app.tasks, f.app.authority, { lane: lane.lane, epoch: lane.epoch,
+  const intake = await CodingIntake.install(f.app.tasks, f.app.authority, { lane: lane.lane, epoch: lane.epoch,
     policy: { coordinator: lane.coordinator, plans: [
       { origin: { type: "chat", project: "demo" }, request, change, responders: [{ type: "unixOwner" }],
         observedAt: f.app.clock.now(), expiresAt: f.app.clock.now() + 30_000 },
@@ -218,7 +218,7 @@ test("Pi resumes a reserved answer through the private receiver and only inspect
       observedAt: f.app.clock.now(), expiresAt: f.app.clock.now() + 30_000 },
   ] } });
   const connect = async () => {
-    const intake = await CodingIntake.open(f.app.tasks, f.app.authority, startup());
+    const intake = await CodingIntake.install(f.app.tasks, f.app.authority, startup());
     return intake.connectNative(access);
   };
   c.loseReply();
