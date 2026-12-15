@@ -23,6 +23,10 @@ const LOCAL_ON_PURPOSE: Record<string, string> = {
 
 /** Files allowed exactly these write calls and no other. */
 const PINNED: Record<string, { readonly why: string; readonly calls: Readonly<Record<string, number>> }> = {
+  "bridge.ts": { why: "CodingAuthority.open starts a session over existing Pi storage.", calls: { open: 1 } },
+  "coding/authority.ts": { why: "The CodingAuthority.open declaration and Harness.open refer to session recovery, not file creation.", calls: { open: 2 } },
+  "failover/inspect.ts": { why: "Offline inspection creates and removes a private temporary directory for the SQLite snapshot.",
+    calls: { mkdtemp: 1, rm: 1 } },
   "attachment-upload.ts": { why: "An upload before it completes, which no reader takes as real until RetainedFiles writes its complete metadata.",
     calls: { mkdir: 2, chmod: 1, writeFile: 2, open: 2, rename: 1, write: 1 } },
   "protocol.ts": { why: "StringDecoder.write decodes the input stream and writes no file.", calls: { write: 1 } },
