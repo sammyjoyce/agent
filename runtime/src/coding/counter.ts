@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { TaskRuntime, Tx } from "@earendil-works/pi-durable";
 import type { CodingAssignment } from "../generated/CodingAssignment.js";
@@ -26,6 +26,7 @@ export type CounterGrant = Readonly<{
 export type CounterAccess = {
   readonly tasks: TaskStore;
   readonly route: CodingRoute;
+  readonly attemptId: string;
   readonly grant: CounterGrant | undefined;
   readonly closed: AbortSignal;
   /** Run handoff synchronously at emission, after HostRequests has confirmed the owner. */
@@ -54,7 +55,7 @@ function live(access: CounterAccess, tasks: TaskStore, coordinator: string) {
 async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access: CounterAccess, now: number) {
   const { grant } = access;
   const member = parent.assignments.find(item => item.id === assignment.id);
-  if (!grant || !member || !live(access, tasks, parent.cause.coordinator) || parent.stopped || assignment.desired !== "inspect" ||
+  if (!grant || !uuid.test(access.attemptId) || !member || !live(access, tasks, parent.cause.coordinator) || parent.stopped || assignment.desired !== "inspect" ||
       parent.objectiveId !== codingTaskId(parent.cause) || parent.seeded !== parent.assignments.length ||
       assignment.id !== grant.assignmentId || assignment.id !== codingDigest(["agent.coding.assignment", 1, parent.objectiveId, member.spec.slot]) ||
       !grant.revision || parent.revision !== grant.revision || assignment.revision !== grant.revision ||
@@ -125,6 +126,26 @@ function pendingCounter(operation: CodingOperation, route: CodingRoute) {
 }
 
 type Evidence = { key: string; dispatchId: string; receipt: EffectReceipt | undefined; observed: string | undefined };
+type CounterPermit = { dispatchId: string; observed: string; deadline: number; watched: ReadonlySet<string> };
+
+function handoffGuard(access: CounterAccess, claim: CounterPermit, assignmentId: string) {
+  let revoked = false;
+  const observer = access.tasks.session.observeCommits({ advance({ changes }) {
+    for (const change of changes) {
+      if (change.type !== "document") continue;
+      if (change.record.key && claim.watched.has(change.record.key)) revoked = true;
+      if (change.record.kind === codingOpen.definition.kind && (change.kind !== "change" ||
+          !Array.isArray(change.value.assignments) || !change.value.assignments.includes(assignmentId))) revoked = true;
+    }
+  }, end() { revoked = true; } });
+  return {
+    async eligible(tx: Tx, subject: Snapshot | undefined, now: number) {
+      return subject?.observed === claim.observed && !!await eligibleIn(tx, subject, access, now) && !revoked;
+    },
+    current: (now: number) => !revoked && claim.deadline > now,
+    detach: () => observer.detach(),
+  };
+}
 
 /** The permission is lexical to this invocation. Nothing in the returned evidence can authorize a send. */
 export async function actCounter(runtime: Runtime, context: Context, checkpoint: Checkpoint, access: CounterAccess | undefined,
@@ -132,8 +153,9 @@ export async function actCounter(runtime: Runtime, context: Context, checkpoint:
   if (!access) return;
   const { key } = checkpoint;
   const route = structuredClone(access.route);
+  const attempt = access.attemptId;
   const signal = AbortSignal.any([runtime.signal, access.closed]);
-  const active = () => !signal.aborted && live(access, requireTasks(), route.coordinator_id) && codingDigest(access.route) === codingDigest(route);
+  const active = () => !signal.aborted && access.attemptId === attempt && live(access, requireTasks(), route.coordinator_id) && codingDigest(access.route) === codingDigest(route);
   const call = async (command: CounterCommand, allowed: () => boolean) => {
     if (!allowed()) return;
     const frame = { type: "on_node", host_id: route.host_id, command: structuredClone(command) } as const;
@@ -143,7 +165,6 @@ export async function actCounter(runtime: Runtime, context: Context, checkpoint:
       handedOff = true;
     }).catch(() => undefined);
   };
-  const attempt = randomUUID();
   let work: { type: "prepare"; target: EffectTarget } | { type: "inspect"; target: EffectTarget; dispatchId: string } | undefined;
   await runtime.commit(async tx => {
     const subject = await read(tx);
@@ -178,7 +199,7 @@ export async function actCounter(runtime: Runtime, context: Context, checkpoint:
       codingDigest(challenge.target) !== codingDigest(expected)) return;
   const valid = () => consent() && challenge.expires_at_ms > runtime.now();
   const challengeDigest = createHash("sha256").update(challenge.nonce).digest("hex");
-  let permit: { dispatchId: string; observed: string; deadline: number; watched: Set<string> } | undefined;
+  let permit: CounterPermit | undefined;
   await runtime.commit(async tx => {
     const subject = await read(tx);
     if (!subject || subject.observed !== checkpoint.observed) return;
@@ -189,7 +210,7 @@ export async function actCounter(runtime: Runtime, context: Context, checkpoint:
     const counter = { target: expected, activation: subject.parent.activation, receiverBoot: challenge.receiver_boot, expiresAt: challenge.expires_at_ms };
     const dispatchId = codingDigest([counter, challengeDigest]);
     operation.ordinals.push({ ordinal: 1, dispatchId, epoch: String(route.owner_epoch ?? "local"), writerGeneration: expected.writer_generation,
-      challengeDigest, attempt, disposition: "attempting", createdAt: now, updatedAt: now, receiptRefs: [], verificationRefs: [], counter });
+      challengeDigest, attempt: expected.attempt_id, disposition: "attempting", createdAt: now, updatedAt: now, receiptRefs: [], verificationRefs: [], counter });
     parseCoding("operation", operation);
     const claimed = await read(tx);
     if (claimed) {
@@ -202,25 +223,17 @@ export async function actCounter(runtime: Runtime, context: Context, checkpoint:
   const claim = permit;
   permit = undefined;
 
-  // A gate can wait while a stop or a new fact commits. Invalidate the final read through emission.
-  let current = false;
-  const observer = access.tasks.session.observeCommits({ advance({ changes }) {
-    for (const change of changes) {
-      if (change.type !== "document") continue;
-      if (change.record.key && claim.watched.has(change.record.key)) current = false;
-      if (change.record.kind === codingOpen.definition.kind && (change.kind !== "change" ||
-          !Array.isArray(change.value.assignments) || !change.value.assignments.includes(expected.assignment_id))) current = false;
-    }
-  }, end() { current = false; } });
+  const guard = handoffGuard(access, claim, expected.assignment_id);
   try {
+    let eligible = false;
     await runtime.commit(async tx => {
-      const subject = await read(tx);
-      current = subject?.observed === claim.observed && !!await eligibleIn(tx, subject, access, runtime.now());
+      eligible = await guard.eligible(tx, await read(tx), runtime.now());
     }, context);
-    const result = await call({ type: "apply", challenge }, () => current && claim.deadline > runtime.now() && valid());
-    return { key, dispatchId: claim.dispatchId, observed: current && consent() ? claim.observed : undefined,
+    const current = () => eligible && guard.current(runtime.now());
+    const result = await call({ type: "apply", challenge }, () => current() && valid());
+    return { key, dispatchId: claim.dispatchId, observed: current() && consent() ? claim.observed : undefined,
       receipt: result?.type === "applied" ? result.receipt : undefined };
-  } finally { observer.detach(); }
+  } finally { guard.detach(); }
 }
 
 export async function settleCounterIn(tx: Tx, evidence: Evidence, current: Snapshot | undefined, now: number): Promise<void> {

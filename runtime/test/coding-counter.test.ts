@@ -87,6 +87,9 @@ for (const epoch of [1, null]) {
     assert.deepEqual(first.verificationRefs, []);
     assert.equal(receipt.target.grant_digest, codingDigest(app.grant));
     assert.equal(receipt.target.expected_revision, 1);
+    await assert.rejects(app.hosts.call(77, { type: "on_node", host_id: app.route.host_id,
+      command: { type: "prepare", target: receipt.target } }), /requires a supervisor/);
+    assert.deepEqual(app.log().events, events);
     const nonce = app.nonce(); assert.ok(nonce);
     await app.close();
     const db = await readFile(join(directory, "session.sqlite"));
@@ -120,12 +123,12 @@ test("the ordinary supervisor cannot turn a matching request into authority", as
 test("a private grant bound to another session or a different request cannot prepare", async t => {
   const foreign = await openCoding(await sandbox(t));
   const route = counterRoute(null);
-  const { input, assignmentId, grant } = counterPlan(route);
+  const { input, assignmentId, grant, attemptId } = counterPlan(route);
   let calls = 0;
   try {
     for (const scope of ["different-session", "different-request"]) {
       const app = await openCoding(await sandbox(t), undefined, undefined, undefined, tasks => ({
-        tasks: scope === "different-session" ? foreign.tasks : tasks, route, grant, closed: new AbortController().signal,
+        tasks: scope === "different-session" ? foreign.tasks : tasks, route, grant, attemptId, closed: new AbortController().signal,
         async call() { calls++; return { type: "failed", message: "Not allowed" }; },
       }));
       try {

@@ -1,3 +1,5 @@
+mod durable;
+
 use std::{
     fs, os::unix::fs::DirBuilderExt, path::Path, process::Command, sync::Arc, time::Duration,
 };
@@ -24,7 +26,7 @@ use crate::{
     protocol::{
         AgentNode, CoordinatorBootstrap, CoordinatorSettings, HostCommand, HostDelivery,
         HostResult, RuntimeCommand, RuntimeEventKind,
-        coding::{EffectAction, EffectChallenge, EffectReceipt, EffectTarget},
+        coding::{CodingRoute, EffectAction, EffectChallenge, EffectReceipt, EffectTarget},
     },
     runtime::{OwnerClaim, Runtime},
     serialized_spawn::SerializedSpawn,
@@ -41,10 +43,27 @@ struct Lab {
     consumed: mpsc::UnboundedReceiver<EffectReceipt>,
 }
 
+fn synthetic_grant(route: CodingRoute) -> EffectTarget {
+    EffectTarget {
+        route,
+        assignment_id: "a".repeat(64).try_into().unwrap(),
+        writer_generation: 1,
+        attempt_id: Uuid::new_v4(),
+        key: "b".repeat(64).try_into().unwrap(),
+        ordinal: 1,
+        grant_digest: "c".repeat(64).try_into().unwrap(),
+        payload_digest: "d".repeat(64).try_into().unwrap(),
+        preconditions_digest: "e".repeat(64).try_into().unwrap(),
+        target_digest: "f".repeat(64).try_into().unwrap(),
+        expected_revision: 7,
+        action: EffectAction::Counter,
+    }
+}
+
 impl Lab {
     async fn new(local: bool, ttl: Duration) -> Self {
         let (directory, runtime) = runtime().await;
-        Self::start(directory, runtime, local, ttl).await
+        Self::start(directory, runtime, local, ttl, synthetic_grant).await
     }
 
     async fn start(
@@ -52,6 +71,7 @@ impl Lab {
         runtime: Arc<Runtime>,
         local: bool,
         ttl: Duration,
+        authorize: fn(CodingRoute) -> EffectTarget,
     ) -> Self {
         let (mut node, policy) = node(directory.path(), local);
         node.capabilities.as_mut().unwrap().counter_version = Some(1);
@@ -84,20 +104,7 @@ impl Lab {
             )
             .unwrap(),
         };
-        let grant = EffectTarget {
-            route,
-            assignment_id: "a".repeat(64).try_into().unwrap(),
-            writer_generation: 1,
-            attempt_id: Uuid::new_v4(),
-            key: "b".repeat(64).try_into().unwrap(),
-            ordinal: 1,
-            grant_digest: "c".repeat(64).try_into().unwrap(),
-            payload_digest: "d".repeat(64).try_into().unwrap(),
-            preconditions_digest: "e".repeat(64).try_into().unwrap(),
-            target_digest: "f".repeat(64).try_into().unwrap(),
-            expected_revision: 7,
-            action: EffectAction::Counter,
-        };
+        let grant = authorize(route);
         if local {
             refused(broker.execute(effect(HOST, prepare(&grant))).await);
         }
@@ -301,7 +308,14 @@ async fn releasing_an_archive_leaves_the_rust_counter_writer_quarantined() {
     let claim = OwnerClaim::acquire(restored.path(), &script, None).unwrap();
     let runtime = Arc::new(Runtime::start(&script, claim).unwrap());
     assert!(!runtime.restore_held());
-    let lab = Lab::start(restored, runtime, true, Duration::from_secs(10)).await;
+    let lab = Lab::start(
+        restored,
+        runtime,
+        true,
+        Duration::from_secs(10),
+        synthetic_grant,
+    )
+    .await;
     refused(lab.send(prepare(&lab.grant)).await);
     lab.finish().await;
 }
@@ -406,7 +420,11 @@ impl Peer {
     }
 
     async fn exchange(&mut self, lab: &Lab, command: HostCommand) -> HostResult {
-        let (result, ()) = tokio::join!(lab.send(command), async {
+        self.forward(lab, effect(HOST, command)).await
+    }
+
+    async fn forward(&mut self, lab: &Lab, command: HostCommand) -> HostResult {
+        let (result, ()) = tokio::join!(lab.broker.execute(command), async {
             let (id, request) = self.frame().await;
             self.submit(&id, &request);
             let result = self.result(&id).await;

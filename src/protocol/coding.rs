@@ -78,7 +78,6 @@ pub struct EffectTarget {
 }
 
 impl EffectTarget {
-    /// A reconnect changes only the transport identity, not the authorized operation.
     pub(crate) fn bound_to(&self, route: &CodingRoute) -> Option<Self> {
         let mut bound = self.clone();
         bound.route.connection_id = route.connection_id;
