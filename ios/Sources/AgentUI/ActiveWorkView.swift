@@ -49,7 +49,8 @@ struct ActiveWorkSummary: Equatable, Sendable {
   var stripParts: [(text: String, needsOwner: Bool)] {
     var parts: [(text: String, needsOwner: Bool)] = []
     if runningCount > 0 { parts.append(("\(runningCount) running", false)) }
-    if waitingOwnerCount > 0 { parts.append(("\(waitingOwnerCount) needs you", true)) }
+    let replies = waitingOwnerCount
+    if replies > 0 { parts.append((replies == 1 ? "1 needs you" : "\(replies) need you", true)) }
     if waitingExternalCount > 0 { parts.append(("\(waitingExternalCount) waiting", false)) }
     if omittedCount > 0 { parts.append(("+\(omittedCount) more", false)) }
     return parts

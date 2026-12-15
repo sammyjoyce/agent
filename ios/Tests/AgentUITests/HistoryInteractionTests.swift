@@ -2529,6 +2529,34 @@ final class HistoryInteractionTests: XCTestCase {
     XCTAssertTrue(submittedAfterClosing.isEmpty)
   }
 
+  func testLoadEarlierKeepsItsSizeWhileWaitingForHistory() async throws {
+    let peer = InteractionPeer()
+    let recent = NativeEventHistory(
+      messages: [
+        .init(continuation: false, entryId: "now", finalChunk: true, role: .final, text: "Ready.")
+      ],
+      nextCursor: "older", pageComplete: true)
+    let older = NativeEventHistory(
+      messages: [
+        .init(continuation: false, entryId: "then", finalChunk: true, role: .user, text: "Hi.")
+      ],
+      nextCursor: nil, pageComplete: true)
+    await peer.history(initial: recent, pages: ["older": older], latest: recent)
+    await peer.hold("older")
+    let app = try await launchMessages([], peer: peer, preserveHistory: true)
+    let load = app.buttons["Load earlier messages"]
+    XCTAssertTrue(load.waitForExistence(timeout: 5))
+    let idle = load.frame
+    load.tap()
+    try await eventually { await peer.cursors() == ["older"] && !load.isEnabled }
+    let pending = load.frame
+    XCTAssertEqual(load.value as? String, "Loading")
+    await peer.release("older")
+    XCTAssertTrue(app.staticTexts["Hi."].waitForExistence(timeout: 5))
+    XCTAssertEqual(pending.width, idle.width, accuracy: 1)
+    XCTAssertEqual(pending.height, idle.height, accuracy: 1)
+  }
+
   func testTopPagingPreservesVisibleGroupAndLatestReloadsTheActualTail() async throws {
     continueAfterFailure = false
     executionTimeAllowance = 120
@@ -3197,7 +3225,7 @@ final class HistoryInteractionTests: XCTestCase {
     try await peer.publish(.taskGraph(.init(graph: graph)))
     XCTAssertTrue(strip.waitForExistence(timeout: 10))
     XCTAssertTrue(
-      app.staticTexts["1 running · 2 needs you · 1 waiting · +2 more"].waitForExistence(timeout: 5))
+      app.staticTexts["1 running · 2 need you · 1 waiting · +2 more"].waitForExistence(timeout: 5))
 
     strip.tap()
     XCTAssertTrue(app.navigationBars["Active work"].waitForExistence(timeout: 5))

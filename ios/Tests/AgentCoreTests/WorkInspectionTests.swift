@@ -714,6 +714,51 @@ private func inspectionJob(
   }
 #endif
 
+@Test func activeWorkRepliesFollowTheSelectedRequestNotItsParent() throws {
+  let statuses: [ActiveWorkStatus] = [.running, .waitingExternal, .waitingOwner]
+  for parentStatus in statuses {
+    for childStatus in statuses {
+      let child = ActiveWorkChild(
+        agentId: "review", conversationId: "child", status: childStatus, title: "Review", tools: [])
+      let row = ActiveWorkRow(
+        id: "work-1", lane: ProfileID(), laneEpoch: 3, laneName: "Work",
+        item: ActiveWorkItem(
+          children: [child], conversationId: "parent", id: "1", isJob: false,
+          status: parentStatus, taskId: "task-1", title: "Build"))
+      #expect((row.responseTarget() != nil) == (parentStatus == .waitingOwner))
+      if childStatus == .waitingOwner {
+        let target = try #require(row.responseTarget(for: child))
+        #expect(target.reference.conversationID == "child")
+        #expect(target.reference.agentID == "review")
+        #expect(target.reference.taskID == "task-1")
+        #expect(target.reference.lane == row.lane)
+        #expect(target.laneEpoch == 3)
+      } else {
+        #expect(row.responseTarget(for: child) == nil)
+      }
+    }
+  }
+}
+
+@Test(arguments: [0, 1, 2, 5, 11])
+func activeWorkStripPrioritizesAndPluralizesReplyCounts(_ count: Int) {
+  let lane = ProfileID()
+  let rows = (0...count).map { index in
+    ActiveWorkRow(
+      id: String(index), lane: lane, laneEpoch: 0, laneName: "Work",
+      item: ActiveWorkItem(
+        conversationId: String(index), id: "task:\(index)", isJob: false,
+        status: index == 0 ? .running : .waitingOwner, title: "Task \(index)"))
+  }
+  let summary = ActiveWorkSummary(omittedCount: 0, items: rows)
+  #expect(summary.leadingStatus == (count == 0 ? .running : .waitingOwner))
+  switch count {
+  case 0: #expect(summary.stripText == "1 running")
+  case 1: #expect(summary.stripText == "1 running · 1 needs you")
+  default: #expect(summary.stripText == "1 running · \(count) need you")
+  }
+}
+
 @MainActor @Test
 func activeWorkSummaryHidesCurrentlyViewedChatAndKeepsTasksJobsAndOtherSidechats() {
   let (directory, root) = temporaryProfile()
