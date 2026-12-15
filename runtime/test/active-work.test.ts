@@ -106,6 +106,17 @@ test("a background compaction in the conversation of a task that waits for the o
   assert.deepEqual(shown(work), [["Fee approval", "waiting_owner", 900]]);
 });
 
+test("a current owner question stays visible beside a running child", () => {
+  const child: TaskAgentRecord = { id: "review", conversation_id: "41", title: "Review", outcome: "Check the fee", summary: "",
+    model: null, state: { state: "open" }, worker: { state: "unassigned" }, pending: [], updated_at: 900 };
+  const task = taskRecord("task-fee", "40", "Fee approval", { agents: [child], summary: "Approve the fee?",
+    state: { state: "waiting", actor: "Owner", next_check: null, target: "owner" } });
+  const [row] = buildActiveWork([turnNode(42, "41")], [task], actors);
+  assert.equal(row?.status, "waiting_owner");
+  assert.equal(row.detail, "Approve the fee?");
+  assert.equal(row.children?.[0]?.status, "running");
+});
+
 test("a job's turn beside an older background compaction and the scheduler gives one row, the job, timed from the turn", () => {
   const job = taskRecord("task-count", "50", "Nightly count", { sources: [{ provider: "scheduled_jobs", account: "local", thread_id: "nightly-count" }] });
   const work = buildActiveWork([

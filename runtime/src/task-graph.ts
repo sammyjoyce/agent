@@ -12,7 +12,7 @@ import type { TaskGraphState } from "./generated/TaskGraphState.js";
 import { buildActiveWork } from "./active-work.js";
 import { firstMeaningfulLine, piToolPresentation, toolPresentationSummary } from "./message-presentation.js";
 import type { SidechatStore } from "./sidechats.js";
-import { TaskError, type TaskStore } from "./tasks.js";
+import type { TaskStore } from "./tasks.js";
 import { watchDerived } from "./watch-derived.js";
 
 export const TASK_GRAPH_NODE_LIMIT = 500;
@@ -23,7 +23,7 @@ function joinPolicy(policy: JoinPolicy): TaskGraphJoinPolicy {
   switch (policy) {
     case "failFast": return "fail_fast";
     case "allSettled": return "all_settled";
-    case "any": throw new Error("Unsupported Pi join policy: any");
+    case "any": return "any";
     default: { const unsupported: never = policy; throw new Error("Unsupported Pi join policy: " + JSON.stringify(unsupported)); }
   }
 }
@@ -32,7 +32,12 @@ function graphState(state: NativeState): TaskGraphState {
   switch (state.status) {
     case "pending": case "running": return { status: state.status, phase: state.phase };
     case "waiting": return { status: "waiting", phase: state.phase, on: [...state.on], policy: joinPolicy(state.policy) };
-    case "sleeping": return state.until === undefined ? { status: "waiting", phase: state.phase, on: [], policy: "all_settled" } : { status: "sleeping", phase: state.phase, until: state.until };
+    case "sleeping": {
+      if (state.until === undefined || state.signals?.length) {
+        return { status: "waiting_signal", phase: state.phase, ...(state.until === undefined ? {} : { until: state.until }) };
+      }
+      return { status: "sleeping", phase: state.phase, until: state.until };
+    }
     case "completing": return { status: "completing", outcome: state.outcome };
     default: { const unsupported: never = state; throw new Error("Unsupported Pi task state: " + JSON.stringify(unsupported)); }
   }
@@ -149,7 +154,56 @@ async function currentActors(
   return { actors, sidechatActors };
 }
 
-export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore): Promise<TaskGraphSnapshot> {
+const GRAPH_VERSION = 1;
+
+function legacyState(state: TaskGraphState): boolean {
+  return state.status !== "waiting_signal" && !(state.status === "waiting" && state.policy === "any");
+}
+
+function projectGraph(graph: TaskGraphSnapshot, version: number | undefined): TaskGraphSnapshot {
+  const extended = version === GRAPH_VERSION;
+  const byId = new Map(graph.conversations.map(row => [row.conversation_id, row]));
+  const visible = new Set<string>();
+  const listed = new Set<number>();
+  const cost = (value: object) => Buffer.byteLength(JSON.stringify(value)) + 1;
+  let budget = TASK_GRAPH_BYTE_LIMIT - 256;
+  const questions = graph.work.filter(row => row.status === "waiting_owner");
+  const others = graph.work.filter(row => row.status !== "waiting_owner");
+  const included = new Set([...questions, ...others].filter(row => {
+    const bytes = cost(row);
+    if (bytes > budget) return false;
+    budget -= bytes;
+    return true;
+  }));
+  const work = graph.work.filter(row => included.has(row));
+  const nodes = graph.nodes.filter(node => {
+    if (!extended && !legacyState(node.state)) return false;
+    if (node.owner !== null && !listed.has(node.owner)) return false;
+    const ids = new Set([node.conversation_id, ...node.conversations]);
+    let bytes = cost(node);
+    for (const id of ids) {
+      if (visible.has(id)) continue;
+      const row = byId.get(id);
+      if (row === undefined) return false;
+      if (row.actor.type === "agent") ids.add(row.actor.parent_conversation_id);
+      bytes += cost(row);
+    }
+    if (bytes > budget) return false;
+    budget -= bytes;
+    listed.add(node.id);
+    for (const id of ids) visible.add(id);
+    return true;
+  });
+  const omittedWork = graph.work.length - work.length;
+  return {
+    graph_version: GRAPH_VERSION, nodes, work,
+    conversations: graph.conversations.filter(row => visible.has(row.conversation_id)),
+    omitted: graph.omitted + graph.nodes.length - nodes.length,
+    ...(omittedWork === 0 ? {} : { omitted_work: omittedWork }),
+  };
+}
+
+export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore, version?: number): Promise<TaskGraphSnapshot> {
   const live = await liveFrame(tasks);
   const listed = shallowestFirst(live, TASK_GRAPH_NODE_LIMIT);
   const [liveDocs, inspected, { actors, sidechatActors }, records] = await Promise.all([
@@ -185,14 +239,11 @@ export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore)
     omitted: live.length - listed.length,
     work: buildActiveWork(nodes, records, actors, sidechatActors),
   };
-  if (Buffer.byteLength(JSON.stringify(snapshot)) > TASK_GRAPH_BYTE_LIMIT) {
-    throw new TaskError("The task graph is too large to send; read one task with tasks read");
-  }
-  return snapshot;
+  return projectGraph(snapshot, version);
 }
 
 function shownToWatchers(graph: TaskGraphSnapshot): string {
-  return JSON.stringify([graph.work, graph.omitted]);
+  return JSON.stringify([graph.work, graph.omitted, graph.omitted_work]);
 }
 
 export async function watchTaskGraph(
@@ -200,9 +251,10 @@ export async function watchTaskGraph(
   emit: (graph: TaskGraphSnapshot) => void,
   failed: (error: unknown) => void,
   sidechats?: SidechatStore,
+  version?: number,
 ): Promise<() => Promise<void>> {
   return watchDerived({
-    read: () => readTaskGraph(tasks, sidechats),
+    read: () => readTaskGraph(tasks, sidechats, version),
     identity: shownToWatchers,
     subscribe: async (schedule) => {
       const graphObs = await tasks.session.observeTaskGraph({

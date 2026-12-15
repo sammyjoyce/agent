@@ -12,6 +12,10 @@ import type { TaskGraphNode } from "./TaskGraphNode.js";
  */
 export type TaskGraphSnapshot = {
 /**
+ * Highest supported opt-in graph version. Absent on older coordinators.
+ */
+graph_version?: number, omitted_work?: number,
+/**
  * Live native tasks, an owner always before the tasks it owns.
  */
 nodes: Array<TaskGraphNode>,

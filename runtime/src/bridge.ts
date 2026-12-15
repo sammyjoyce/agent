@@ -459,12 +459,14 @@ function observeTaskGraph(
   tasks: TaskStore,
   sidechats: SidechatStore,
   errorMessage: string,
+  graphVersion: number | undefined,
 ): Promise<() => Promise<void>> {
   return watchTaskGraph(
     tasks,
     (graph) => observer.publish({ type: "task_graph", graph }),
     () => failure(id, "internal", errorMessage),
     sidechats,
+    graphVersion,
   );
 }
 
@@ -1119,7 +1121,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "list_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.list() }); break;
       case "read_task_graph": {
         const application = await app();
-        emit(id, { type: "task_graph", graph: await readTaskGraph(application.tasks, application.sidechats) }); break;
+        emit(id, { type: "task_graph", graph: await readTaskGraph(application.tasks, application.sidechats, command.graph_version) }); break;
       }
       case "watch_task_graph": {
         const observer = new Observation((event) => writeEvent(id, event));
@@ -1134,6 +1136,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
             application.tasks,
             application.sidechats,
             "Active work updates could not be read; run `tasks graph` to inspect current work.",
+            command.graph_version,
           );
           if (!observer.open()) break;
           await observer.finished;
@@ -1284,6 +1287,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
               application.tasks,
               application.sidechats,
               "Active work updates could not be read; inspect current work.",
+              command.graph_version,
             );
           }
           if (!observer.open()) break;

@@ -94,7 +94,7 @@ async fn json_coordinator_and_runtime_failures_preserve_error_code_on_stdout() {
         let mut reader = agent_cli::runtime::FrameReader::new(tokio::io::BufReader::new(reader));
         let frame = reader.next_frame().await.unwrap().unwrap();
         let command: RuntimeCommand = serde_json::from_slice(&frame).unwrap();
-        assert!(matches!(command, RuntimeCommand::ReadTaskGraph));
+        assert!(matches!(command, RuntimeCommand::ReadTaskGraph { .. }));
         let failure = RuntimeEventKind::Failure {
             code: ErrorCode::StorageUnavailable,
             message: "Synthetic store offline".into(),

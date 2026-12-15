@@ -350,7 +350,7 @@ fn spawn_mock_coordinator(directory: &Path) -> tokio::task::JoinHandle<()> {
                                 .unwrap();
                                 let _ = reader.next_frame().await;
                             }
-                            RuntimeCommand::WatchTaskGraph => {
+                            RuntimeCommand::WatchTaskGraph { .. } => {
                                 let _ = reader.next_frame().await;
                             }
                             RuntimeCommand::Environment { .. } => {

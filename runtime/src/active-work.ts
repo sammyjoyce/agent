@@ -34,7 +34,7 @@ function workerHostName(worker: WorkerState): string | undefined {
 }
 
 function isRunningLiveNode(node: TaskGraphNode): boolean {
-  return node.blocked === null && node.state.status !== "sleeping";
+  return node.blocked === null && (node.state.status === "running" || node.state.status === "pending");
 }
 
 function blockedLabel(blocked: TaskGraphBlocked): string {
@@ -50,11 +50,12 @@ function blockedLabel(blocked: TaskGraphBlocked): string {
 function nodeWaitingDetail(nodes: readonly TaskGraphNode[]): string | undefined {
   const blocked = nodes.find((node) => node.blocked !== null)?.blocked;
   if (blocked !== null && blocked !== undefined) return blockedLabel(blocked);
-  const sleeping = nodes.find((node) => node.state.status === "sleeping");
-  if (sleeping?.state.status === "sleeping") {
-    return `Waiting until ${new Date(sleeping.state.until).toISOString()}`;
-  }
-  return undefined;
+  const wait = nodes.find(node => node.state.status === "waiting_signal" || node.state.status === "sleeping")?.state;
+  if (wait?.status !== "waiting_signal" && wait?.status !== "sleeping") return undefined;
+  const date = wait.until === undefined ? undefined : new Date(wait.until);
+  const deadline = date && Number.isFinite(date.valueOf()) ? date.toISOString() : undefined;
+  if (wait.status === "waiting_signal") return deadline ? "Waiting for an update or " + deadline : "Waiting for an update";
+  return deadline ? "Waiting until " + deadline : "Waiting for the next check";
 }
 
 function earliestStartedAt(nodes: readonly TaskGraphNode[]): number | undefined {
@@ -164,17 +165,20 @@ function taskRow(
 
   const tools = formatConversationTools(taskNodes);
   const runningChild = children.find((child) => child.status === "running");
-  const running = taskNodes.some(isRunningLiveNode) || runningChild !== undefined || parentStarting;
+  const parentRunning = taskNodes.some(isRunningLiveNode) || parentStarting;
 
   let status: ActiveWorkStatus;
   let detail: string | undefined;
-  if (running) {
+  if (task.state.state === "waiting" && task.state.target === "owner" && !parentRunning) {
+    status = "waiting_owner";
+    detail = waitDetail(task.summary, task.state);
+  } else if (parentRunning || runningChild !== undefined) {
     status = "running";
     detail = tools[0]
       ?? (runningChild !== undefined ? `${runningChild.title}${runningChild.detail === undefined ? "" : ` · ${runningChild.detail}`}` : undefined)
       ?? (parentStarting ? "Starting worker" : undefined);
   } else if (task.state.state === "waiting") {
-    status = task.state.target === "owner" ? "waiting_owner" : "waiting_external";
+    status = "waiting_external";
     detail = waitDetail(task.summary, task.state);
   } else {
     status = "waiting_external";

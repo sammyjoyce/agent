@@ -2378,6 +2378,14 @@
         {
           "type": "object",
           "properties": {
+            "graph_version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
             "input_ids": {
               "type": "array",
               "items": {
@@ -2410,6 +2418,14 @@
         {
           "type": "object",
           "properties": {
+            "graph_version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
             "type": {
               "type": "string",
               "const": "task_graph"
@@ -3756,6 +3772,14 @@
         {
           "type": "object",
           "properties": {
+            "graph_version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
             "type": {
               "type": "string",
               "const": "watch_task_graph"
@@ -3918,6 +3942,14 @@
           "description": "Long-lived, read-only observation of the existing root conversation.",
           "type": "object",
           "properties": {
+            "graph_version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
             "input_ids": {
               "type": "array",
               "items": {
@@ -4271,6 +4303,14 @@
           "description": "One snapshot of the coordinator's live native work, joined with task and agent identity.",
           "type": "object",
           "properties": {
+            "graph_version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
             "type": {
               "type": "string",
               "const": "read_task_graph"

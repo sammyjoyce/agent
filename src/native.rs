@@ -34,8 +34,15 @@ pub enum NativeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         task_graph: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        graph_version: Option<u32>,
     },
-    TaskGraph,
+    TaskGraph {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        graph_version: Option<u32>,
+    },
     Submit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -551,6 +558,7 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
         NativeRequest::Observe {
             input_ids,
             task_graph,
+            graph_version,
             ..
         } => {
             ensure!(input_ids.len() <= 32, "Too many pending inputs");
@@ -560,9 +568,12 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
             RuntimeCommand::ObserveMain {
                 input_ids,
                 task_graph,
+                graph_version,
             }
         }
-        NativeRequest::TaskGraph => RuntimeCommand::ReadTaskGraph,
+        NativeRequest::TaskGraph { graph_version } => {
+            RuntimeCommand::ReadTaskGraph { graph_version }
+        }
         NativeRequest::Settings {
             change,
             catalog,
@@ -1734,12 +1745,13 @@ mod tests {
                 input_ids: vec![id.clone()],
                 source_status: None,
                 task_graph: None,
+                graph_version: None,
             },
         };
         let bytes = serde_json::to_vec(&command).unwrap();
         assert!(
             matches!(serde_json::from_slice::<RuntimeCommand>(&bytes).unwrap(),
-            RuntimeCommand::Native { request: NativeRequest::Observe { input_ids, source_status: None, task_graph: None } } if input_ids == [id])
+            RuntimeCommand::Native { request: NativeRequest::Observe { input_ids, source_status: None, task_graph: None, graph_version: None } } if input_ids == [id])
         );
         for input_id in [String::new(), uuid::Uuid::nil().to_string()] {
             assert!(
@@ -1759,6 +1771,7 @@ mod tests {
                 input_ids: (0..33).map(|_| uuid::Uuid::new_v4().to_string()).collect(),
                 source_status: None,
                 task_graph: None,
+                graph_version: None,
             })
             .is_err()
         );

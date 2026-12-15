@@ -139,7 +139,7 @@ async fn repeated_control_c_detaches_while_admission_is_held_and_retains_its_ori
                                 completed.send(input_id).unwrap();
                                 return;
                             }
-                            RuntimeCommand::WatchTaskGraph => {
+                            RuntimeCommand::WatchTaskGraph { .. } => {
                                 let _ = reader.next_frame().await;
                                 return;
                             }
@@ -329,7 +329,7 @@ async fn known_chief_history_renders_while_its_observer_readiness_is_held() {
                                 vec![RuntimeEventKind::History { conversation_id, messages,
                                     next_cursor: None, page_complete: true }]
                             }
-                            RuntimeCommand::WatchTaskGraph => {
+                            RuntimeCommand::WatchTaskGraph { .. } => {
                                 let _ = reader.next_frame().await;
                                 return;
                             }
@@ -738,7 +738,7 @@ async fn recovery_connection(
             }
             receipts
         }
-        RuntimeCommand::WatchTaskGraph => {
+        RuntimeCommand::WatchTaskGraph { .. } => {
             let _ = reader.next_frame().await;
             return;
         }
@@ -1256,7 +1256,7 @@ async fn chief_startup(mode: ChiefStartup) {
                             },
                         ]
                     }
-                    RuntimeCommand::Watch | RuntimeCommand::WatchTaskGraph => {
+                    RuntimeCommand::Watch | RuntimeCommand::WatchTaskGraph { .. } => {
                         let _ = reader.next_frame().await;
                         return;
                     }
@@ -1726,7 +1726,7 @@ async fn exact_resume_renders_history_without_fetching_fuzzy_catalog_pages() {
                             page_complete: true,
                         }]
                     }
-                    RuntimeCommand::WatchTaskGraph => {
+                    RuntimeCommand::WatchTaskGraph { .. } => {
                         let _ = read.next_frame().await;
                         return;
                     }
