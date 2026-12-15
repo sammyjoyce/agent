@@ -3,6 +3,7 @@ extern crate self as agent_cli;
 pub mod attachments;
 pub mod backup;
 pub mod chat_commands;
+pub mod coding_link;
 pub mod config;
 pub mod context;
 pub mod coordinator_id;

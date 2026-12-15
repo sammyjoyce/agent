@@ -1023,6 +1023,13 @@
         }
       ]
     },
+    "CodingInputDisposition": {
+      "type": "string",
+      "enum": [
+        "started",
+        "queued"
+      ]
+    },
     "CodingProfile": {
       "type": "string",
       "enum": [
@@ -1300,7 +1307,12 @@
     "EffectAction": {
       "type": "string",
       "enum": [
-        "counter"
+        "counter",
+        "place_link",
+        "start_pi",
+        "pi_prompt",
+        "pi_steer",
+        "pi_follow_up"
       ]
     },
     "EffectChallenge": {
@@ -1331,6 +1343,142 @@
         "expires_at_ms"
       ]
     },
+    "EffectProof": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "binding_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "block_id": {
+              "type": "string"
+            },
+            "host_id": {
+              "type": "string"
+            },
+            "incarnation": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "instance_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "launch_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "link": {
+              "$ref": "#/$defs/ProcessEvidence"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "server": {
+              "$ref": "#/$defs/ProcessEvidence"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "placed"
+            },
+            "window_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "launch_id",
+            "incarnation",
+            "host_id",
+            "instance_id",
+            "session_id",
+            "window_id",
+            "block_id",
+            "revision",
+            "server",
+            "link",
+            "binding_digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "child": {
+              "$ref": "#/$defs/ProcessEvidence"
+            },
+            "containment_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "incarnation": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "launch_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "session_file_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": {
+              "type": "string",
+              "const": "started"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "launch_id",
+            "incarnation",
+            "session_id",
+            "child",
+            "session_file_digest",
+            "containment_digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "disposition": {
+              "$ref": "#/$defs/CodingInputDisposition"
+            },
+            "incarnation": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": {
+              "type": "string",
+              "const": "input"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "incarnation",
+            "session_id",
+            "disposition"
+          ]
+        }
+      ]
+    },
     "EffectReceipt": {
       "type": "object",
       "properties": {
@@ -1338,6 +1486,16 @@
           "description": "SHA-256 of the canonical lowercase hyphenated nonce, in UTF-8.",
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectProof"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "receipt_id": {
           "type": "string",
@@ -3967,6 +4125,31 @@
       },
       "required": [
         "task_id"
+      ]
+    },
+    "ProcessEvidence": {
+      "type": "object",
+      "properties": {
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_ticks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "boot_id",
+        "pid",
+        "start_ticks"
       ]
     },
     "RateLimitBucket": {

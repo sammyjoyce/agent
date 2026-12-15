@@ -135,7 +135,7 @@ impl Channel {
         if *self.closed.borrow() {
             return None;
         }
-        grant.bound_to(&self.route)
+        grant.inspection_on(&self.route)
     }
 
     /// Only the contiguous first edge is acknowledged. There is no history

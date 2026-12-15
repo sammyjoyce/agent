@@ -1,4 +1,6 @@
 mod durable;
+#[cfg(target_os = "linux")]
+mod promoted;
 
 use std::{
     fs, os::unix::fs::DirBuilderExt, path::Path, process::Command, sync::Arc, time::Duration,

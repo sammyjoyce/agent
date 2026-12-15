@@ -765,6 +765,18 @@ fn main() -> Result<ExitCode> {
 
 async fn async_main(program_resume_token: Option<ProgramResumeToken>) -> Result<ExitCode> {
     let raw_args: Vec<std::ffi::OsString> = env::args_os().collect();
+    #[cfg(target_os = "linux")]
+    if raw_args
+        .get(1)
+        .is_some_and(|name| name == agent_cli::coding_link::placement::LINK_SUBCOMMAND)
+    {
+        return Ok(
+            match agent_cli::coding_link::channel::foreground(&raw_args[2..]).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            },
+        );
+    }
     let arguments = match Arguments::try_parse_from(&raw_args) {
         Ok(arguments) => arguments,
         Err(error) => {

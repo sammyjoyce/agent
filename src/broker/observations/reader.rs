@@ -165,7 +165,7 @@ impl Reader {
         if self.route.connection_id != connection_id {
             return None;
         }
-        grant.bound_to(&self.route)
+        grant.inspection_on(&self.route)
     }
 
     pub fn cancel(&self, subscription: ObservationSubscription) {

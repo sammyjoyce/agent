@@ -8,7 +8,7 @@ import type { TaskStore } from "../tasks.js";
 import { seedMember } from "./admission.js";
 import { actAnswer, nextAnswer, type AnswerAccess } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
-import { actCounter, nextCounterIn, settleCounterIn, type CounterAccess } from "./counter.js";
+import { actOperation, nextOperationIn, settleOperationIn, type OperationAccess } from "./operations.js";
 import { reconcileDecisions } from "./decision-state.js";
 import { codingChanged } from "./facts.js";
 import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, codingSupervisorVersion, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
@@ -116,7 +116,7 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
 /** Install on the existing Harness registry, before notifications or any scheduling entry. */
 export function installCodingSupervisor(registry: Registry, binding?: {
   requireTasks(): TaskStore;
-  counter(): CounterAccess | undefined;
+  operations(): OperationAccess | undefined;
   answers(): AnswerAccess | undefined;
   ready(signal: AbortSignal): Promise<void>;
 }) {
@@ -155,7 +155,7 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
           const key = nextAnswer(assignment, bound().answers(), runtime.now()) ??
-            await nextCounterIn(tx, { tasks, parent, assignment }, bound().counter(), runtime.now());
+            await nextOperationIn(tx, { tasks, parent, assignment }, bound().operations(), runtime.now());
           const observed = await parkingObservationDigest(tx, parent, assignment);
           if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
           return { status: "running", checkpoint: { phase: "park", observed } };
@@ -175,12 +175,13 @@ export function installCodingSupervisor(registry: Registry, binding?: {
         const { checkpoint } = task.state;
         const operation = parseCoding("operation", await codingOperations.get(owner.requireTasks().session, checkpoint.key));
         const settle = operation.slot === "answer" ? await actAnswer(runtime, context, checkpoint, owner.answers(), read) : undefined;
-        const evidence = operation.slot === "answer" ? undefined : await actCounter(runtime, context, checkpoint, owner.counter(), owner.requireTasks, read);
+        const evidence = operation.slot === "answer" ? undefined : await actOperation(runtime, context, checkpoint, owner.operations(), owner.requireTasks, read);
         await runtime.commit(async tx => {
           await settle?.(tx);
           const subject = await read(tx);
-          if (evidence) await settleCounterIn(tx, evidence, subject, runtime.now());
+          const next = evidence && await settleOperationIn(tx, evidence, subject, runtime.now());
           if (!subject) return retired;
+          if (next === "inspect") return { status: "running", checkpoint: { phase: "inspect", seeded: subject.parent.seeded } };
           const observed = await parkingObservationDigest(tx, subject.parent, subject.assignment);
           return { status: "running", checkpoint: { phase: "park", observed } };
         }, context);

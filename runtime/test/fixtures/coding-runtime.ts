@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { openConversationDatabase } from "../../src/conversation-database.js";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
-import { createRegistry, type TaskInspection } from "@earendil-works/pi-durable";
+import { createRegistry, type Storage, type TaskInspection } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { admitCoding } from "../../src/coding/admission.js";
 import { codingAssignments, codingKind, parseCoding, piTaskId } from "../../src/coding/records.js";
@@ -31,13 +31,16 @@ export function fact(assignmentId: string, sequence: number) {
 }
 
 export async function openCoding(directory: string, clock = new FakeClock(), ready?: (signal: AbortSignal) => Promise<void>, registry = createRegistry(),
-  counter?: (tasks: TaskStore) => CounterAccess, wrap?: (storage: SqliteStorage) => SqliteStorage) {
-  const database = await openConversationDatabase(join(directory, "session.sqlite"));
+  counter?: (tasks: TaskStore) => CounterAccess, source?: Storage | ((local: SqliteStorage) => SqliteStorage)) {
   const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 });
   const models = createModels(); models.setProvider(faux.provider);
   const reports: unknown[] = [];
-  const storage = await SqliteStorage.open(database);
-  const { harness: session, tasks, authority } = await CodingAuthority.open(directory, wrap?.(storage) ?? storage, {
+  async function localStorage() {
+    const storage = await SqliteStorage.open(await openConversationDatabase(join(directory, "session.sqlite")));
+    return typeof source === "function" ? source(storage) : storage;
+  }
+  const storage = typeof source === "object" ? source : await localStorage();
+  const { harness: session, tasks, authority } = await CodingAuthority.open(directory, storage, {
     models, registry, identity: { attribution: null }, now: clock.now, setTimer: clock.setTimer,
     onReport: ({ error }) => { reports.push(error); },
   }, new ConversationModels(models), ready ?? (async () => {}), counter);
