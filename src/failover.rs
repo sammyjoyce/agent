@@ -691,11 +691,6 @@ pub enum OperatorRequest {
         #[ts(type = "string")]
         state: PathBuf,
     },
-    /// List the effects the session database records as started and unfinished.
-    Unfinished {
-        #[ts(type = "string")]
-        state: PathBuf,
-    },
 }
 
 /// The operator's one line of output. An authority it could not reach is an
@@ -733,16 +728,66 @@ pub enum OperatorReport {
     },
     Verified {
         applied: LogPosition,
+        pi_seq: PiSequence,
         /// How many replicated files matched their records.
         #[ts(type = "number")]
         files: u64,
     },
-    Unfinished {
-        tools: Vec<UnfinishedToolCall>,
-        deliveries: Vec<UnfinishedDelivery>,
-        /// One sentence for each stored record the operator could not read.
-        unreadable: Vec<String>,
-    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct InspectionReport {
+    pub tools: Vec<UnfinishedToolCall>,
+    pub deliveries: Vec<UnfinishedDelivery>,
+    pub recovery: RecoveryInventory,
+    pub unreadable: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryInventory {
+    pub reader_version: u32,
+    pub versions: Versions,
+    pub applied: Option<LogPosition>,
+    pub pi_seq: PiSequence,
+    #[ts(type = "number[]")]
+    pub uncertain_rex_documents: Vec<u64>,
+    pub coding: CodingRecovery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CodingRecovery {
+    pub assignments: u32,
+    pub claims: u32,
+    pub operations: u32,
+    pub holds: Vec<CodingRecoveryHold>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CodingRecoveryHold {
+    pub subject: Sha256Hex,
+    pub reason: CodingHoldReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingHoldReason {
+    ProtectedClaim,
+    PendingOperation,
+    UncertainOperation,
+    UnverifiedOutcome,
+    MissingLink,
+    MissingSupervisor,
+    OrphanSupervisor,
+    TerminalSupervisor,
+    FaultedSupervisor,
+    IncompleteHistory,
+    UnverifiedInstance,
+    PendingDecision,
+    StopDebt,
 }
 
 /// A tool call whose intent Pi committed and whose result it did not. A

@@ -31,6 +31,7 @@ use crate::{
 const MANIFEST: &str = "manifest.json";
 const ARCHIVE_DATA: &str = "data";
 const RESTORE_HOLD_FILE: &str = "restore-hold.json";
+const CODING_QUARANTINE: &str = "coding-quarantine";
 const FORMAT: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -183,6 +184,10 @@ pub fn restore(archive: &Path, target: &Path, runtime: &Path) -> Result<Restored
             restored_at_ms: now_ms()?,
         })?,
     )?;
+    write_private(
+        &staging.root().join(CODING_QUARANTINE),
+        restored.to_string().as_bytes(),
+    )?;
     staging.publish(&target, existing)?;
     Ok(Restored {
         coordinator_id: restored,
@@ -230,15 +235,23 @@ pub fn restore_held(_owner: &WriterLock, state: &Path) -> bool {
 /// name, is a hold. `release` can remove the hold after this answers, so act
 /// on the answer only to refuse.
 pub fn restore_hold_present(state: &Path) -> bool {
+    hold_present(state, RESTORE_HOLD_FILE)
+}
+
+pub(crate) fn coding_quarantined(state: &Path) -> bool {
+    hold_present(state, CODING_QUARANTINE)
+}
+
+fn hold_present(state: &Path, name: &str) -> bool {
     !matches!(
-        fs::symlink_metadata(state.join(RESTORE_HOLD_FILE)),
+        fs::symlink_metadata(state.join(name)),
         Err(error) if error.kind() == io::ErrorKind::NotFound
     )
 }
 
 pub fn hold_notice(state: &Path) -> String {
     format!(
-        "Background work, task turns, automatic worktree collection and phone notifications are held after a restore until `beep-boop --state-dir {} backup release`.",
+        "Background work, task turns, automatic worktree collection and phone notifications are held after a restore until `beep-boop --state-dir {} backup release`. Managed coding stays quarantined until history and external effects are reconciled.",
         state.display()
     )
 }
@@ -851,6 +864,7 @@ const STATE_ENTRIES: &[(EntryName, Disposition)] = &[
     (EntryName::Exact("scrawl-feedback.lock"), Disposition::Local),
     (EntryName::Exact("coordinator-id.tmp"), Disposition::Local),
     (EntryName::Exact(RESTORE_HOLD_FILE), Disposition::Local),
+    (EntryName::Exact(CODING_QUARANTINE), Disposition::Local),
     (EntryName::Exact(UNRECORDED_START_STAMP), Disposition::Local),
     (EntryName::Exact(DREAMS_DIRECTORY), Disposition::Local),
 ];

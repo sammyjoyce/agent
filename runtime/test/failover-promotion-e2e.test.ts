@@ -9,6 +9,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { OWNER_FENCED_EXIT } from "../src/generated/owner-fenced-exit.js";
+import { versions } from "../src/failover/log-entry.js";
 import { NotificationDeliveries } from "../src/notifications.js";
 import { exists, HOLDERS, ownerRun, replicatedPair, until, World, type EnrolledReceipt, type Host, type PromotedReceipt, type ReleasedReceipt,
   type StatusReceipt } from "./fixtures/failover-hosts.js";
@@ -97,7 +98,9 @@ test("promotion moves ownership to a standby only on stop evidence", { timeout: 
 
     const promoted = await standby.receipt<PromotedReceipt>("promote", "--replace-epoch", String(epoch));
     assert.deepEqual(promoted, { coordinator_id: coordinator, holder: STANDBY, epoch: epoch + 1, sealed_head: head, evidence: { kind: "lock_held" },
-      missing_credentials: ["auth.json", "[apns]"], unfinished_tools: [], unfinished_deliveries: [], unreadable: [] });
+      recovery: { reader_version: 1, versions: await versions(), applied: head, pi_seq: nextPiSequence(owner.state) - 1, uncertain_rex_documents: [],
+        coding: { assignments: 0, claims: 0, operations: 0, holds: [] } },
+      coding_quarantined: true, missing_credentials: ["auth.json", "[apns]"], unfinished_tools: [], unfinished_deliveries: [], unreadable: [] });
     assert.deepEqual(await owner.authorityState(), { kind: "active", epoch: epoch + 1, holder: STANDBY, head });
     assert.equal(await held(standby.state), false, "promotion removes the restore hold");
     assert.deepEqual(tables(standby.state), tables(owner.state));
@@ -115,6 +118,12 @@ test("promotion moves ownership to a standby only on stop evidence", { timeout: 
     const rerun = await standby.receipt<PromotedReceipt>("promote", "--replace-epoch", String(epoch));
     assert.equal(rerun.epoch, epoch + 1, "a rerun by the new owner changes nothing");
     assert.equal(rerun.evidence, null);
+    const next = nextPiSequence(standby.state);
+    nextPiSequence(standby.state, next + 1);
+    const retry = await standby.failover("promote", "--replace-epoch", String(epoch));
+    assert.notEqual(retry.code, 0, "an active holder cannot skip preflight by repeating a promotion");
+    assert.match(retry.stderr, /is at Pi sequence/);
+    nextPiSequence(standby.state, next);
     assert.deepEqual(await owner.authorityState(), { kind: "active", epoch: epoch + 1, holder: STANDBY, head });
   });
 
@@ -126,7 +135,9 @@ test("promotion moves ownership to a standby only on stop evidence", { timeout: 
 
     const promoted = await standby.receipt<PromotedReceipt>("promote", "--replace-epoch", String(epoch), "--old-owner-stopped", STATEMENT);
     assert.deepEqual(promoted, { coordinator_id: coordinator, holder: STANDBY, epoch: epoch + 1, sealed_head: head,
-      evidence: { kind: "operator_attested", statement: STATEMENT }, missing_credentials: ["[apns]"],
+      recovery: { reader_version: 1, versions: await versions(), applied: head, pi_seq: nextPiSequence(owner.state) - 1, uncertain_rex_documents: [],
+        coding: { assignments: 0, claims: 0, operations: 0, holds: [] } },
+      coding_quarantined: true, evidence: { kind: "operator_attested", statement: STATEMENT }, missing_credentials: ["[apns]"],
       unfinished_tools: [{ conversation_id: "1", tool: "hold", call_id: callId, replay_safe: false }],
       unfinished_deliveries: [{ conversation_id: "1", entry_id: "7", installation_id: "invented-installation", apns_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }],
       unreadable: [] });

@@ -294,7 +294,7 @@ test("ordinary conversation abort leaves the supervisor intact; task abort keeps
   await assert.rejects(app.admit(request("competing")), CodingError);
   assert.equal(await app.admit(request()), id);
   assert.equal((await app.live()).length, 0);
-  const restored = await Promise.all([recoverAborted(app.tasks, app.definition, first.id, 1), recoverAborted(app.tasks, app.definition, first.id, 1)]);
+  const restored = await Promise.all([recoverAborted(app.tasks, app.authority, first.id, 1), recoverAborted(app.tasks, app.authority, first.id, 1)]);
   assert.deepEqual(restored.sort(), [false, true]);
   const replacement = await app.parked(first.id, 2);
   assert.notEqual(original.id, replacement.id);
@@ -444,7 +444,7 @@ test("uncertain operation evidence outlives a task abort and a SQLite reopen, an
       const claim = parseCoding("claim", await codingClaims.get(reopened.session, key));
       assert.deepEqual(claim.reservations[0]?.operationKeys, [operation.key]);
     }
-    assert.ok(await recoverAborted(reopened.tasks, reopened.definition, first.id, 1));
+    assert.ok(await recoverAborted(reopened.tasks, reopened.authority, first.id, 1));
     await reopened.parked(first.id, 2);
     assert.deepEqual(await codingOperations.get(reopened.session, operation.key), operation);
     await assert.rejects(reopened.admit(request("other")), CodingError);
@@ -459,7 +459,7 @@ test("a newer signal decoder faults closed, without replacing the supervisor or 
   assert.equal(await app.session.signal(sleeper.id, newer, "1:1", "unsupported", context), "delivered");
   const terminal = await app.session.waitForTask(sleeper.id, context);
   assert.equal(terminal.state.outcome.status, "faulted");
-  assert.equal(await recoverAborted(app.tasks, app.definition, first.id, 1), false);
+  assert.equal(await recoverAborted(app.tasks, app.authority, first.id, 1), false);
   assert.equal((await recordCodingFact(app.session, fact(first.id, 1))).signal, "closed");
   const saved = await app.assignment(first.id);
   assert.equal(saved.route.type, "orphaned");

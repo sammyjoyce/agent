@@ -12,6 +12,7 @@ import { validCoding } from "../protocol.js";
 import type { TaskStore } from "../tasks.js";
 
 export const codingKind = "agent.coding.reconcile";
+export const codingSupervisorVersion = 1;
 export type ReconcileTask = Task<CodingSupervisorInput, CodingCheckpoint, null, object>;
 export const codingAssignments = new PartitionedRecords<CodingAssignment>("agent.coding.assignment", 32, "none");
 export const codingClaims = new PartitionedRecords<CodingClaim>("agent.coding.claim", 32, "none");

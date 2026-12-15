@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, defineDocFamily, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { defineDoc, defineDocFamily, type Harness, type JsonObject, type StoredDocument, type Tx } from "@earendil-works/pi-durable";
 import { setImmediate } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import type { Draft } from "@earendil-works/chord/delta";
@@ -45,6 +45,45 @@ export class PartitionedRecords<T extends JsonObject> {
     }
     if (slot.value === null) throw new Error("Partitioned record was not admitted");
     return { value: slot.value, inserted };
+  }
+  /** Offline inventory. Visit even records missing from the directory; never iterate to a stored count. */
+  async inspect(read: (definition: { kind: string; version: number; family?: true }) => AsyncIterable<StoredDocument>,
+    visit: (key: string, value: JsonObject) => void): Promise<boolean> {
+    let count = 0, consistent = true;
+    for await (const { value } of read(this.directory.definition)) {
+      const { count: size, migrated, complete } = value;
+      if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || typeof migrated !== "number" ||
+          !Number.isSafeInteger(migrated) || migrated < 0 || typeof complete !== "boolean") throw new Error("Malformed record directory");
+      count = size;
+      consistent = complete && migrated <= size && (!this.directory.definition.initial().complete || migrated === 0);
+    }
+    const listed = new Map<number, string>(), indexed = new Set<string>();
+    for (const family of [this.pages, this.membership]) {
+      for await (const { record: { key }, value: { keys } } of read(family.definition)) {
+        if (key === undefined || !Array.isArray(keys)) throw new Error("Malformed record index");
+        const page = Number(key);
+        if (family === this.pages && (!Number.isSafeInteger(page * PAGE_SIZE) || page < 0 || String(page) !== key || keys.length > PAGE_SIZE)) consistent = false;
+        if (family === this.membership && !/^[a-f0-9]{2}$/u.test(key)) consistent = false;
+        for (const [offset, item] of keys.entries()) {
+          if (typeof item !== "string") throw new Error("Malformed record index key");
+          if (family === this.pages) listed.set(page * PAGE_SIZE + offset, item);
+          else {
+            if (key !== this.bucket(item) || indexed.has(item)) consistent = false;
+            indexed.add(item);
+          }
+        }
+      }
+    }
+    let size = 0;
+    for await (const { record: { key }, value: { value, ordinal } } of read(this.records.definition)) {
+      if (value === null && ordinal === -1) continue;
+      if (key === undefined || typeof ordinal !== "number" || !Number.isSafeInteger(ordinal) ||
+          !value || typeof value !== "object" || Array.isArray(value)) throw new Error("Malformed record slot");
+      if (ordinal < 0 || ordinal >= count || listed.get(ordinal) !== key || !indexed.delete(key)) consistent = false;
+      size++;
+      visit(key, value);
+    }
+    return consistent && size === count && listed.size === count && !indexed.size;
   }
   /** Transactional inventory for atomic ownership-generation transitions. */
   async *valuesIn(tx: Tx): AsyncIterable<Draft<T>> {
