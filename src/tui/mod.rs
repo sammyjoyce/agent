@@ -2794,6 +2794,7 @@ impl State {
                 actor,
                 next_check,
                 target,
+                ..
             } => {
                 let mut mapped = match target {
                     Some(crate::protocol::TaskWaitTarget::Owner) => Some((
@@ -6847,6 +6848,7 @@ mod tests {
                             actor: "user".into(),
                             next_check: None,
                             target: Some(crate::protocol::TaskWaitTarget::Owner),
+                            since: None,
                         },
                         worker: WorkerState::Unassigned,
                         sources: vec![],
@@ -6983,6 +6985,7 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
+                owner_wait: None,
             }],
         }
     }
@@ -7071,6 +7074,7 @@ mod tests {
                         started_at: None,
                         tools: Some(vec!["exec: rg --files".into()]),
                         children: None,
+                        owner_wait: None,
                     },
                     crate::protocol::ActiveWorkItem {
                         id: "task:2".into(),
@@ -7085,6 +7089,7 @@ mod tests {
                         started_at: None,
                         tools: None,
                         children: None,
+                        owner_wait: None,
                     },
                 ],
             },
@@ -7141,6 +7146,7 @@ mod tests {
                     started_at: None,
                     tools: Some(vec!["exec: rg".into()]),
                     children: None,
+                    owner_wait: None,
                 }],
             },
         });
@@ -7204,6 +7210,7 @@ mod tests {
                     started_at: None,
                     tools: Some(vec!["exec: rg".into()]),
                     children: None,
+                    owner_wait: None,
                 }],
             },
         });

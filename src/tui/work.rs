@@ -530,6 +530,7 @@ mod tests {
                         detail: Some("read: src/protocol.rs".into()),
                         tools: vec!["read: src/protocol.rs".into()],
                     }]),
+                    owner_wait: None,
                 },
                 ActiveWorkItem {
                     id: "task:owner".into(),
@@ -544,6 +545,7 @@ mod tests {
                     started_at: Some(now_ms - 15_000),
                     tools: None,
                     children: None,
+                    owner_wait: None,
                 },
                 ActiveWorkItem {
                     id: "task:ext".into(),
@@ -558,6 +560,7 @@ mod tests {
                     started_at: Some(now_ms - 7_200_000),
                     tools: None,
                     children: None,
+                    owner_wait: None,
                 },
             ],
         });
@@ -640,6 +643,7 @@ mod tests {
                     started_at: None,
                     tools: None,
                     children: None,
+                    owner_wait: None,
                 },
                 ActiveWorkItem {
                     id: "task:run".into(),
@@ -654,6 +658,7 @@ mod tests {
                     started_at: None,
                     tools: None,
                     children: None,
+                    owner_wait: None,
                 },
                 ActiveWorkItem {
                     id: "sidechat:42".into(),
@@ -668,6 +673,7 @@ mod tests {
                     started_at: None,
                     tools: None,
                     children: None,
+                    owner_wait: None,
                 },
             ],
         });
@@ -720,6 +726,7 @@ mod tests {
                     detail: Some("exec: cargo test".into()),
                     tools: vec!["exec: cargo test".into()],
                 }]),
+                owner_wait: None,
             }],
         });
         assert_eq!(panel.counts().running, 1);
@@ -747,6 +754,7 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
+                owner_wait: None,
             }],
         });
         assert!(panel.counts().is_empty());
@@ -774,6 +782,7 @@ mod tests {
                 started_at: None,
                 tools: None,
                 children: None,
+                owner_wait: None,
             }],
         }
     }

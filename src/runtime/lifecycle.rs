@@ -103,6 +103,7 @@ impl RequestLifecycle {
             | RuntimeCommand::ReadConversation { .. }
             | RuntimeCommand::OpenConversation { .. }
             | RuntimeCommand::RevokeAllocation { .. }
+            | RuntimeCommand::DismissOwnerWaits { .. }
             | RuntimeCommand::TransferTask { .. }
             | RuntimeCommand::Goal { .. } => Self::Once,
         })

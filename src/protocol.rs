@@ -779,6 +779,20 @@ pub enum RuntimeCommand {
         #[ts(optional)]
         agent_id: Option<String>,
     },
+    /// Close owner waits without an answer. Each named task resolves with the dismissal on
+    /// record. A task that no longer waits as named is reported and left unchanged.
+    DismissOwnerWaits {
+        waits: Vec<OwnerWaitRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        origin: Option<InputOrigin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sender_conversation_id: Option<String>,
+    },
     /// Transfer an offline host's bound or pending task to another online host.
     TransferTask {
         task_id: TaskId,
@@ -989,6 +1003,29 @@ pub enum TaskWaitTarget {
     External,
 }
 
+/// Who closed an owner wait without an answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TaskDismissalActor {
+    /// The owner, from the client surface that said which it was.
+    Owner {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        origin: Option<InputOrigin>,
+    },
+    /// An agent, named by the conversation it acted from.
+    Agent { conversation_id: String },
+}
+
+/// The record of an owner wait closed without an answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+pub struct TaskDismissal {
+    pub actor: TaskDismissalActor,
+    pub reason: Option<String>,
+    #[ts(type = "number")]
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TaskState {
@@ -999,10 +1036,48 @@ pub enum TaskState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         target: Option<TaskWaitTarget>,
+        /// When the task began waiting on this target, in UTC milliseconds. A wait saved before
+        /// the runtime recorded it has none, and readers use the task's `updated_at`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        since: Option<u64>,
     },
     Resolved {
         evidence: String,
+        /// Set when the task closed because its owner wait was dismissed, not because its
+        /// outcome was reached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        dismissal: Option<TaskDismissal>,
     },
+}
+
+/// One owner wait as its viewer saw it. `since` names the wait, so a dismissal cannot close a
+/// newer request than the one on screen. Without it, the task's current owner wait is meant.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+pub struct OwnerWaitRef {
+    pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub since: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerWaitDismissalOutcome {
+    Dismissed,
+    /// The task no longer waits on the owner, so nothing changed.
+    NotWaiting,
+    /// The task waits on a newer request than the one named.
+    Changed,
+    /// The task or one of its agents has live work.
+    Busy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+pub struct OwnerWaitDismissalResult {
+    pub task_id: TaskId,
+    pub outcome: OwnerWaitDismissalOutcome,
 }
 
 pub mod coding_storage;
@@ -1087,6 +1162,16 @@ pub struct ActiveWorkChild {
     pub tools: Vec<String>,
 }
 
+/// The owner wait behind a `waiting_owner` row. A row that carries one can be closed with
+/// `dismiss_owner_waits`; a coordinator without that command never sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+pub struct ActiveWorkOwnerWait {
+    #[ts(type = "number")]
+    pub since: u64,
+    /// The owner has left the request unanswered past the coordinator's stale threshold.
+    pub stale: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ActiveWorkItem {
     pub id: String,
@@ -1115,6 +1200,9 @@ pub struct ActiveWorkItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub children: Option<Vec<ActiveWorkChild>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_wait: Option<ActiveWorkOwnerWait>,
 }
 
 /// The coordinator's live Pi tasks at one moment, with the Beep Boop actor of each conversation.
@@ -1346,6 +1434,9 @@ pub enum TaskOutcomeState {
     },
     Resolved {
         evidence: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        dismissal: Option<TaskDismissal>,
     },
     Failed {
         reason: String,
@@ -1986,6 +2077,10 @@ pub enum RuntimeEventKind {
     },
     TaskGraph {
         graph: TaskGraphSnapshot,
+    },
+    /// One result for each wait a `dismiss_owner_waits` named, in request order.
+    OwnerWaitsDismissed {
+        results: Vec<OwnerWaitDismissalResult>,
     },
     AuthorizationUrl {
         url: String,

@@ -126,6 +126,16 @@
         "is_job": {
           "type": "boolean"
         },
+        "owner_wait": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActiveWorkOwnerWait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sidechat_slug": {
           "type": [
             "string",
@@ -172,6 +182,25 @@
         "title",
         "status",
         "is_job"
+      ]
+    },
+    "ActiveWorkOwnerWait": {
+      "description": "The owner wait behind a `waiting_owner` row. A row that carries one can be closed with\n`dismiss_owner_waits`; a coordinator without that command never sends it.",
+      "type": "object",
+      "properties": {
+        "since": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stale": {
+          "description": "The owner has left the request unanswered past the coordinator's stale threshold.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "since",
+        "stale"
       ]
     },
     "ActiveWorkStatus": {
@@ -4900,6 +4929,46 @@
         "other"
       ]
     },
+    "OwnerWaitDismissalOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "dismissed"
+          ]
+        },
+        {
+          "description": "The task no longer waits on the owner, so nothing changed.",
+          "type": "string",
+          "const": "not_waiting"
+        },
+        {
+          "description": "The task waits on a newer request than the one named.",
+          "type": "string",
+          "const": "changed"
+        },
+        {
+          "description": "The task or one of its agents has live work.",
+          "type": "string",
+          "const": "busy"
+        }
+      ]
+    },
+    "OwnerWaitDismissalResult": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/OwnerWaitDismissalOutcome"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "outcome"
+      ]
+    },
     "RateLimitBucket": {
       "type": "object",
       "properties": {
@@ -5858,6 +5927,26 @@
           "required": [
             "type",
             "graph"
+          ]
+        },
+        {
+          "description": "One result for each wait a `dismiss_owner_waits` named, in request order.",
+          "type": "object",
+          "properties": {
+            "results": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/OwnerWaitDismissalResult"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "owner_waits_dismissed"
+            }
+          },
+          "required": [
+            "type",
+            "results"
           ]
         },
         {
@@ -7240,6 +7329,75 @@
         }
       ]
     },
+    "TaskDismissal": {
+      "description": "The record of an owner wait closed without an answer.",
+      "type": "object",
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/TaskDismissalActor"
+        },
+        "at": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "actor",
+        "at"
+      ]
+    },
+    "TaskDismissalActor": {
+      "description": "Who closed an owner wait without an answer.",
+      "oneOf": [
+        {
+          "description": "The owner, from the client surface that said which it was.",
+          "type": "object",
+          "properties": {
+            "origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InputOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "owner"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "An agent, named by the conversation it acted from.",
+          "type": "object",
+          "properties": {
+            "conversation_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "agent"
+            }
+          },
+          "required": [
+            "type",
+            "conversation_id"
+          ]
+        }
+      ]
+    },
     "TaskGraphActor": {
       "description": "Who a conversation belongs to in Beep Boop.",
       "oneOf": [
@@ -7952,6 +8110,15 @@
                 "null"
               ]
             },
+            "since": {
+              "description": "When the task began waiting on this target, in UTC milliseconds. A wait saved before\nthe runtime recorded it has none, and readers use the task's `updated_at`.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
             "state": {
               "type": "string",
               "const": "waiting"
@@ -7975,6 +8142,17 @@
         {
           "type": "object",
           "properties": {
+            "dismissal": {
+              "description": "Set when the task closed because its owner wait was dismissed, not because its\noutcome was reached.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskDismissal"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "evidence": {
               "type": "string"
             },

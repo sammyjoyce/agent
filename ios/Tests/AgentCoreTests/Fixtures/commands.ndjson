@@ -31,6 +31,12 @@
 {"type":"native","request":{"type":"jobs","job_id":"example"}}
 {"type":"native","request":{"type":"jobs","job_id":null}}
 {"type":"native","request":{"type":"retry_job","job_id":"example"}}
+{"type":"native","request":{"type":"dismiss_owner_waits","origin":"cli","waits":[{"task_id":"11111111-1111-4111-8111-111111111111","since":1}]}}
+{"type":"native","request":{"type":"dismiss_owner_waits","origin":"ios","waits":[{"task_id":"11111111-1111-4111-8111-111111111111","since":1}]}}
+{"type":"native","request":{"type":"dismiss_owner_waits","origin":"siri","waits":[{"task_id":"11111111-1111-4111-8111-111111111111","since":1}]}}
+{"type":"native","request":{"type":"dismiss_owner_waits","origin":"carplay","waits":[{"task_id":"11111111-1111-4111-8111-111111111111","since":1}]}}
+{"type":"native","request":{"type":"dismiss_owner_waits","waits":[{"task_id":"11111111-1111-4111-8111-111111111111","since":1}]}}
+{"type":"native","request":{"type":"dismiss_owner_waits","origin":"cli","waits":[{"task_id":"11111111-1111-4111-8111-111111111111"}]}}
 {"type":"native","request":{"type":"conversations","query":"example","cursor":"example"}}
 {"type":"native","request":{"type":"conversations","query":"example","cursor":null}}
 {"type":"native","request":{"type":"inspect","conversation_id":"example"}}

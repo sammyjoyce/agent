@@ -69,6 +69,14 @@ pub enum NativeRequest {
     RetryJob {
         job_id: crate::jobs::JobId,
     },
+    /// Close owner waits from the Active work list without an answer. Each wait names the
+    /// `since` its row showed.
+    DismissOwnerWaits {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        origin: Option<crate::protocol::InputOrigin>,
+        waits: Vec<crate::protocol::OwnerWaitRef>,
+    },
     Conversations {
         query: String,
         cursor: Option<String>,
@@ -374,6 +382,9 @@ pub enum NativeEvent {
     TaskGraph {
         graph: crate::protocol::TaskGraphSnapshot,
     },
+    OwnerWaitsDismissed {
+        results: Vec<crate::protocol::OwnerWaitDismissalResult>,
+    },
     History {
         messages: Vec<HistoryMessage>,
         next_cursor: Option<String>,
@@ -552,6 +563,10 @@ pub fn commands() -> Vec<SlashCommand> {
         .collect()
 }
 
+/// The most owner waits one native request may close. The Active work graph is bounded, so a
+/// list longer than this is not one a client read from it.
+const MAX_DISMISSED_OWNER_WAITS: usize = 64;
+
 pub fn prepare(request: NativeRequest) -> Result<Operation> {
     let command = match request {
         NativeRequest::Attachment { request } => RuntimeCommand::Attachment { request },
@@ -721,6 +736,22 @@ pub fn prepare(request: NativeRequest) -> Result<Operation> {
             None => RuntimeCommand::ListJobs,
         },
         NativeRequest::RetryJob { job_id } => RuntimeCommand::RetryJob { job_id },
+        NativeRequest::DismissOwnerWaits { origin, waits } => {
+            ensure!(
+                (1..=MAX_DISMISSED_OWNER_WAITS).contains(&waits.len()),
+                "Choose between 1 and {MAX_DISMISSED_OWNER_WAITS} requests to dismiss"
+            );
+            ensure!(
+                waits.iter().all(|wait| wait.since.is_some()),
+                "Name the request each row showed"
+            );
+            RuntimeCommand::DismissOwnerWaits {
+                waits,
+                reason: None,
+                origin,
+                sender_conversation_id: None,
+            }
+        }
         NativeRequest::Conversations { query, cursor } => {
             ensure!(query.len() <= 512, "Choose a bounded conversation search");
             RuntimeCommand::ListConversations {
@@ -1157,6 +1188,9 @@ pub fn project(event: &RuntimeEventKind) -> Option<NativeEvent> {
         },
         RuntimeEventKind::TaskGraph { graph } => NativeEvent::TaskGraph {
             graph: graph.clone(),
+        },
+        RuntimeEventKind::OwnerWaitsDismissed { results } => NativeEvent::OwnerWaitsDismissed {
+            results: results.clone(),
         },
         RuntimeEventKind::Goal { status } => NativeEvent::Notice {
             settings: None,
