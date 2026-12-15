@@ -235,6 +235,27 @@
         {
           "type": "object",
           "properties": {
+            "key": {
+              "type": "string"
+            },
+            "observed": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "const": "act"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "phase",
+            "key",
+            "observed"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "observed": {
               "type": "string"
             },
@@ -296,6 +317,34 @@
         "reservations"
       ]
     },
+    "CodingCounterBinding": {
+      "description": "The original receipt subject, including the issuing route. Never store a redeemable nonce.",
+      "type": "object",
+      "properties": {
+        "activation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "receiverBoot": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "target": {
+          "$ref": "#/$defs/EffectTarget"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "activation",
+        "receiverBoot",
+        "expiresAt"
+      ]
+    },
     "CodingCursor": {
       "type": "object",
       "properties": {
@@ -322,6 +371,16 @@
         },
         "challengeDigest": {
           "type": "string"
+        },
+        "counter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingCounterBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "createdAt": {
           "$ref": "#/$defs/UtcMillis"
@@ -412,6 +471,23 @@
         "revision",
         "predicate",
         "subject"
+      ]
+    },
+    "CodingEndpoint": {
+      "type": "object",
+      "properties": {
+        "instance_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "socket_sha256": {
+          "description": "Digest of the explicit node-local socket. The coordinator cannot supply a path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "socket_sha256",
+        "instance_id"
       ]
     },
     "CodingFact": {
@@ -770,6 +846,13 @@
         "incarnation"
       ]
     },
+    "CodingProfile": {
+      "type": "string",
+      "enum": [
+        "portable",
+        "apple"
+      ]
+    },
     "CodingProtection": {
       "type": "object",
       "properties": {
@@ -886,6 +969,50 @@
       "enum": [
         "writer",
         "review"
+      ]
+    },
+    "CodingRoute": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "coordinator_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "endpoint": {
+          "$ref": "#/$defs/CodingEndpoint"
+        },
+        "host_id": {
+          "type": "string"
+        },
+        "owner_epoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "profile": {
+          "$ref": "#/$defs/CodingProfile"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "version",
+        "host_id",
+        "profile",
+        "endpoint",
+        "connection_id",
+        "coordinator_id"
       ]
     },
     "CodingScope": {
@@ -1192,6 +1319,81 @@
             "previousTaskId"
           ]
         }
+      ]
+    },
+    "EffectAction": {
+      "type": "string",
+      "enum": [
+        "counter"
+      ]
+    },
+    "EffectTarget": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/EffectAction"
+        },
+        "assignment_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "expected_revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "grant_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ordinal": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "payload_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "preconditions_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "route": {
+          "$ref": "#/$defs/CodingRoute"
+        },
+        "target_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "writer_generation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "assignment_id",
+        "writer_generation",
+        "attempt_id",
+        "key",
+        "ordinal",
+        "grant_digest",
+        "payload_digest",
+        "preconditions_digest",
+        "target_digest",
+        "expected_revision",
+        "action"
       ]
     },
     "UtcMillis": {

@@ -5,6 +5,7 @@ import { Harness, type HarnessOptions, type Registry, type Storage } from "@eare
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import type { ConversationModels } from "../models.js";
 import { TaskStore } from "../tasks.js";
+import type { CounterAccess } from "./counter.js";
 import { CodingError, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
 import { installCodingSupervisor } from "./supervisor.js";
@@ -43,11 +44,13 @@ export class CodingAuthority {
 
   /** Open only the storage that passed inspection. Pi rewrites interrupted tasks during open, not resume. */
   static async open(directory: string, storage: Storage, options: HarnessOptions & { registry: Registry }, inference: ConversationModels,
-    ready: (signal: AbortSignal) => Promise<void>) {
+    ready: (signal: AbortSignal) => Promise<void>, counter?: (tasks: TaskStore) => CounterAccess) {
     let authority: CodingAuthority | undefined;
+    let channel: CounterAccess | undefined;
     try {
       const installed = installCodingSupervisor(options.registry, {
         ready,
+        counter: () => channel,
         requireTasks() {
           if (!authority) throw new CodingError("Coding session has not opened");
           authority.requireSupervisor(authority.tasks);
@@ -63,6 +66,7 @@ export class CodingAuthority {
       const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
       const tasks = new TaskStore(harness, inference);
       authority = new CodingAuthority(tasks, access);
+      if (access.kind === "compatible") channel = counter?.(tasks);
       return { harness, tasks, authority };
     } catch (error) {
       await storage.close(BACKGROUND_CONTEXT);

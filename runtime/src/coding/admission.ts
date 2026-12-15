@@ -43,7 +43,7 @@ export function claimKey(scope: CodingScope): string {
   return scope.type + ":" + codingDigest(key);
 }
 
-function conflicts(saved: CodingReservation, scope: CodingScope, holder: CodingHolder): boolean {
+export function conflicts(saved: CodingReservation, scope: CodingScope, holder: CodingHolder): boolean {
   const existing = saved.scope;
   if (existing.type !== "repository" || scope.type !== "repository") return true;
   if (saved.holder.type === "assignment" && holder.type === "assignment" &&

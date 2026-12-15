@@ -7,6 +7,7 @@ import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.j
 import type { TaskStore } from "../tasks.js";
 import { seedMember } from "./admission.js";
 import type { CodingAuthority } from "./authority.js";
+import { actCounter, nextCounterIn, settleCounterIn, type CounterAccess } from "./counter.js";
 import { codingChanged } from "./facts.js";
 import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, codingSupervisorVersion, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
 
@@ -48,7 +49,7 @@ async function parkingObservationDigest(tx: Tx, parent: CodingParent, assignment
   const claims = [];
   for (const key of assignment.claimKeys) {
     const { claim } = await reservationIn(tx, assignment, key);
-    claims.push([key, claim.revision]);
+    claims.push(codingDigest(claim));
   }
   const edges = [];
   for (const edge of member.spec.prerequisites) {
@@ -59,8 +60,7 @@ async function parkingObservationDigest(tx: Tx, parent: CodingParent, assignment
     const saved = await assignmentIn(tx, producer.id);
     edges.push([producer.id, saved.revision, saved.factRev, saved.proofRefs, saved.desired]);
   }
-  return codingDigest([parent.revision, parent.activation, parent.grantRef, parent.budgetRef, parent.stopped, parent.seeded,
-    assignment.revision, assignment.writerGeneration, assignment.desired, assignment.factRev, claims, edges, operations]);
+  return codingDigest([parent, assignment, claims, edges, operations]);
 }
 
 async function replace(tx: Tx, task: ReconcileTask, conversationId: ConversationId, assignment: CodingAssignment): Promise<void> {
@@ -110,6 +110,7 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
 /** Install on the existing Harness registry, before notifications or any scheduling entry. */
 export function installCodingSupervisor(registry: Registry, binding?: {
   requireTasks(): TaskStore;
+  counter(): CounterAccess | undefined;
   ready(signal: AbortSignal): Promise<void>;
 }) {
   function bound() {
@@ -146,7 +147,29 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             parent.seeded++;
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
+          const key = await nextCounterIn(tx, { tasks, parent, assignment }, bound().counter(), runtime.now());
           const observed = await parkingObservationDigest(tx, parent, assignment);
+          if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
+          return { status: "running", checkpoint: { phase: "park", observed } };
+        }, context);
+      },
+      act: async (task, runtime, context) => {
+        const owner = bound();
+        await owner.ready(runtime.signal);
+        runtime.signal.throwIfAborted();
+        const read = async (tx: Tx) => {
+          const tasks = owner.requireTasks();
+          const assignment = await currentIn(tx, task);
+          if (!assignment) return;
+          const parent = await parentIn(tx, tasks, assignment, task.conversationId);
+          return { tasks, parent, assignment, observed: await parkingObservationDigest(tx, parent, assignment) };
+        };
+        const evidence = await actCounter(runtime, context, task.state.checkpoint, owner.counter(), owner.requireTasks, read);
+        await runtime.commit(async tx => {
+          const subject = await read(tx);
+          if (evidence) await settleCounterIn(tx, evidence, subject, runtime.now());
+          if (!subject) return retired;
+          const observed = await parkingObservationDigest(tx, subject.parent, subject.assignment);
           return { status: "running", checkpoint: { phase: "park", observed } };
         }, context);
       },
