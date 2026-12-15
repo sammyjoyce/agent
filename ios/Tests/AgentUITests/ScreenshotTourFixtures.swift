@@ -276,19 +276,19 @@ extension ScreenshotTourTests {
 
   static let dreamSummaries = [
     DreamsRunSummary(
-      coverageComplete: false, outcomeLabel: "Proposed", proposalStatus: .pending,
+      coverageComplete: false, outcomeLabel: "proposed", proposalStatus: .pending,
       run: "2026-12-13T02-00-00Z", windowEndMs: now - 86_400_000,
       windowStartMs: now - 2 * 86_400_000),
     DreamsRunSummary(
-      coverageComplete: true, outcomeLabel: "Proposed (applied)", proposalStatus: .applied,
+      coverageComplete: true, outcomeLabel: "proposed", proposalStatus: .applied,
       run: "2026-12-12T02-00-00Z", windowEndMs: now - 2 * 86_400_000,
       windowStartMs: now - 3 * 86_400_000),
     DreamsRunSummary(
-      coverageComplete: true, outcomeLabel: "Proposed", proposalStatus: .stale,
+      coverageComplete: true, outcomeLabel: "proposed", proposalStatus: .stale,
       run: "2026-12-11T02-00-00Z", windowEndMs: now - 3 * 86_400_000,
       windowStartMs: now - 4 * 86_400_000),
     DreamsRunSummary(
-      coverageComplete: true, outcomeLabel: "No changes", run: "2026-12-10T02-00-00Z",
+      coverageComplete: true, outcomeLabel: "abstained: quiet", run: "2026-12-10T02-00-00Z",
       windowEndMs: now - 4 * 86_400_000, windowStartMs: now - 5 * 86_400_000),
   ]
 
@@ -311,14 +311,18 @@ extension ScreenshotTourTests {
     ],
     coverageComplete: false, files: ["notes/reminders.md", "jobs/weekly-report.toml"],
     gaps: ["family-calendar: export returned 403"],
-    outcomeLabel: "Proposed",
+    outcomeLabel: "proposed",
     outcomeSha256: String(repeating: "c", count: 64),
     patch: """
-      @@ -3,7 +3,6 @@
+      --- a/notes/reminders.md
+      +++ b/notes/reminders.md
+      @@ -3,3 +3,2 @@
        ## Weekly
       -- Monday 08:00: check the garden valve
        - Friday 17:00: send the weekly status report
-      @@ -12,3 +11,4 @@
+      --- a/jobs/weekly-report.toml
+      +++ b/jobs/weekly-report.toml
+      @@ -12 +11,2 @@
        retries = 2
       +skip_sources = ["family-calendar"]
       """,
@@ -326,7 +330,8 @@ extension ScreenshotTourTests {
     rationaleOrNote:
       "Drop the garden reminder you asked to stop, and let the weekly report skip the calendar "
       + "while its export is failing.",
-    receiptsCount: 4, run: "2026-12-13T02-00-00Z", statusDetail: "ready for operator review",
+    receiptsCount: 4, run: "2026-12-13T02-00-00Z",
+    statusDetail: "Ready for confirmation and apply.",
     summariesCapturedAtMs: now - 80_000_000, summariesCount: 6,
     windowEndMs: now - 86_400_000, windowStartMs: now - 2 * 86_400_000)
 

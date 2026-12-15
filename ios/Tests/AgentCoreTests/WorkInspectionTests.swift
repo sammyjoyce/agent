@@ -702,11 +702,10 @@ private func inspectionJob(
           model.snapshots[directory.profile]?.dreamsSupported == true
         }
         try await Self.captureWork(
-          NavigationStack { DreamsView(model: model, lane: directory.profile) },
-          name: "dreams-list")
+          NavigationStack { DreamsView(model: model) }, name: "dreams-list")
         try await Self.captureWork(
           NavigationStack {
-            DreamsDetailView(model: model, lane: directory.profile, runID: detail.run)
+            DreamReviewView(model: model, ref: DreamRef(lane: directory.profile, run: detail.run))
           },
           name: "dreams-detail")
       }

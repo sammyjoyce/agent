@@ -25,6 +25,13 @@ private enum OpenedDestination: Hashable {
   case job(ScopedEntityID, request: UUID)
   case sidechats(ProfileID?)
   case sidechat(SidechatDestination)
+  case dreams
+  case dream(DreamRef)
+}
+
+private struct DreamsWatch: Equatable {
+  let sessions: [DreamSession]
+  let active: Bool
 }
 
 private struct SidechatSeedTarget: Identifiable, Equatable {
@@ -177,6 +184,12 @@ public struct MainChatView: View {
                       dictation: dictation)
                   }
                 }
+              case .dreams:
+                DreamsView(model: model)
+              case .dream(let ref):
+                LaneScreen(model: model, lane: ref.lane) {
+                  DreamReviewView(model: model, ref: ref)
+                }
               }
             }
         }
@@ -188,10 +201,14 @@ public struct MainChatView: View {
   @ViewBuilder
   private var chatBody: some View {
     let workSummary = model.activeWorkSummary
+    let waitingDreams = watchesDreams ? model.dreamsToReview : []
     VStack(spacing: 0) {
       StatusCard {
         if !workSummary.isEmpty && !inspecting && model.activeSidechat == nil {
           ActiveWorkStrip(summary: workSummary) { presentedSheet = .activeWork }
+        }
+        if !waitingDreams.isEmpty {
+          DreamsStrip(count: waitingDreams.count) { openDreams(waitingDreams) }
         }
         if model.namesLanes {
           let visibleProfiles = model.profiles.filter { laneState($0) != nil }
@@ -261,6 +278,7 @@ public struct MainChatView: View {
           .accessibilityIdentifier("notificationNotice")
         }
       }
+      .animation(reduceMotion ? nil : ChatMotion.context, value: waitingDreams.count)
       transcript.id(model.scope)
       if let error = model.draftError {
         VStack(alignment: .leading) {
@@ -304,10 +322,7 @@ public struct MainChatView: View {
         #if os(iOS)
           ToolbarItem(placement: .topBarLeading) {
             Button("Side chats", systemImage: "bubble.left.and.bubble.right") {
-              dictation?.stop(for: model)
-              composerFocused = false
-              UIApplication.shared.sendAction(
-                #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+              leaveComposer()
               opened.append(.sidechats(model.defaultSidechatLane()))
             }
             .tint(.primary)
@@ -316,7 +331,7 @@ public struct MainChatView: View {
         #else
           ToolbarItem(placement: .navigation) {
             Button("Side chats", systemImage: "bubble.left.and.bubble.right") {
-              dictation?.stop(for: model)
+              leaveComposer()
               opened.append(.sidechats(model.defaultSidechatLane()))
             }
             .accessibilityIdentifier("sidechatsButton")
@@ -453,6 +468,10 @@ public struct MainChatView: View {
       // With nothing saved, start on the Add form.
       if coordinators.profiles.isEmpty { presentedSheet = .settings }
     }
+    .task(id: DreamsWatch(sessions: model.dreamSessions, active: scenePhase == .active)) {
+      guard watchesDreams, scenePhase == .active else { return }
+      await model.refreshDreams()
+    }
     .onChange(of: scenePhase) { _, phase in
       notifications?.mainVisible = mainVisible
       Task {
@@ -524,6 +543,22 @@ public struct MainChatView: View {
     presentedSheet != nil || !opened.isEmpty
   }
   private var inspecting: Bool { model.inspectedConversation != nil }
+  private var watchesDreams: Bool { !inspecting && model.activeSidechat == nil }
+
+  private func leaveComposer() {
+    dictation?.stop(for: model)
+    composerFocused = false
+    #if os(iOS)
+      UIApplication.shared.sendAction(
+        #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    #endif
+  }
+
+  private func openDreams(_ waiting: [DreamRef]) {
+    leaveComposer()
+    opened.append(.dreams)
+    if waiting.count == 1, let only = waiting.first { opened.append(.dream(only)) }
+  }
   /// A saved profile that is not paired yet. It shows its held messages and takes no sends.
   private var unpaired: CoordinatorProfile? { coordinators?.profiles.first { $0.pin == nil } }
   /// The error under the feed. With one coordinator saved, an unpaired one's pairing error stands
@@ -1302,6 +1337,7 @@ public struct MainChatView: View {
             LabeledContent("Model", value: model.model)
           }
           NavigationLink("Sources") { SourceDetailsView(model: model) }
+          DreamsLink(model: model)
           if !model.multiple, let lane = model.profiles.first?.id {
             CoordinatorControls(
               model: model, lane: lane, notifications: notifications, dictation: dictation)
