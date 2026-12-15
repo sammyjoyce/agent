@@ -4960,12 +4960,12 @@ async fn owner_waits(client: ClientContext<'_>, stale_only: bool) -> Result<Vec<
         },
     )
     .await?
-        .into_iter()
-        .find_map(|event| match event {
-            RuntimeEventKind::TaskGraph { graph } => Some(graph),
-            _ => None,
-        })
-        .context("Coordinator returned no Active work")?;
+    .into_iter()
+    .find_map(|event| match event {
+        RuntimeEventKind::TaskGraph { graph } => Some(graph),
+        _ => None,
+    })
+    .context("Coordinator returned no Active work")?;
     Ok(agent_cli::task_graph_view::owner_waits(
         graph.work, stale_only,
     ))

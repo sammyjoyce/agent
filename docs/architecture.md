@@ -522,8 +522,8 @@ agent prints under its task, and that edge comes from the task record, because
 Pi does not own delegate or agent conversations. An actor appears only while
 it has live work, or while it is the task of a working agent, so `tasks list`
 and `tasks read` remain the record of what exists. A snapshot holds at most
-500 tasks, shallow work first, and reports how many it left out. A snapshot
-larger than 1 MiB fails that request. `--json` prints the typed event. The phone watches
+500 tasks, shallow work first, and reports how many it left out. Within the 1 MiB limit, owner requests take
+priority over other work. `--json` prints the typed event. The phone watches
 Active work, a projection of the graph and saved tasks.
 
 A task in `waiting` with `target: "owner"` needs a reply or decision. The
