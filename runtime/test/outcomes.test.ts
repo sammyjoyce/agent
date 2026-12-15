@@ -69,6 +69,10 @@ test("reattaching a dismissed worker does not publish its old answer for triage 
     const command = await app.prepare("Review a lease");
     app.faux.setResponses([fauxAssistantMessage("Waiting to hear about the lease.")]);
     await app.run(command);
+    const child = await childCommand(app, command);
+    app.faux.setResponses([fauxAssistantMessage("The term changed."), fauxAssistantMessage("Please approve the new term.")]);
+    await app.run(child);
+    await app.run(command);
     await app.tasks.update(command.task_id, (task) => {
       task.summary = "Is the corrected lease approved?";
       task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
@@ -81,6 +85,15 @@ test("reattaching a dismissed worker does not publish its old answer for triage 
     await app.run(command);
     assert.equal((await app.tasks.get(command.task_id)).summary, "Is the corrected lease approved?");
     assert.deepEqual(await outcomes(), settled);
+    for (const input of [command, child]) {
+      await assert.rejects(app.tasks.run(input, () => () => {}, [], undefined, async () => {
+        throw new Error("Fixture model unavailable");
+      }), /Fixture model unavailable/);
+      const task = await app.tasks.get(command.task_id);
+      assert.equal(task.state.state, "resolved");
+      assert.deepEqual(task.pending, []);
+      assert.deepEqual(await outcomes(), settled, "A failed reattachment is not a new task outcome");
+    }
     assert.equal(await app.sources.hasWork(), false);
   } finally {
     await app.session.close(BACKGROUND_CONTEXT);
@@ -617,8 +630,8 @@ test("reopening after a native child final uses its durable receipt and rejects 
   });
 });
 
-async function childCommand(app: Awaited<ReturnType<typeof open>>) {
-  const command = await app.prepare();
+async function childCommand(app: Awaited<ReturnType<typeof open>>, parent?: Awaited<ReturnType<typeof app.prepare>>) {
+  const command = parent ?? await app.prepare();
   const child = await app.tasks.createAgent(command.task_id, { id: "bounded-review", title: "Review", outcome: "Review the original evidence",
     input: "Complete the bounded review", inputId: "child-assignment" });
   const childBinding = { ...binding, block_id: "block:66666666-6666-4666-8666-666666666666" };

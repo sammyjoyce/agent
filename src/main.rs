@@ -4966,9 +4966,7 @@ async fn owner_waits(client: ClientContext<'_>, stale_only: bool) -> Result<Vec<
         _ => None,
     })
     .context("Coordinator returned no Active work")?;
-    Ok(agent_cli::task_graph_view::owner_waits(
-        graph.work, stale_only,
-    ))
+    agent_cli::task_graph_view::owner_waits(graph, stale_only)
 }
 
 async fn environment(client: ClientContext<'_>) -> Result<CoordinatorSettings> {

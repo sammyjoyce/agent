@@ -615,7 +615,12 @@ export class SourceJournal {
     options?: { escalateToMain?: boolean }) {
     const records = await this.events({ keys, limit: 100 });
     if (new Set(keys).size !== records.length) throw new TaskError("Notification refers to unknown source events");
-    return this.tasks.withTaskNotice(taskId, task => this.publishNotice(conversationId, callId, records, task, text, emit, options));
+    const linked: string[] = [];
+    for (const record of records) {
+      if (record.decision?.type === "task") linked.push(record.decision.task_id);
+      if (record.outcome !== undefined) linked.push(record.outcome.task_id);
+    }
+    return this.tasks.withTaskNotice(taskId, linked, task => this.publishNotice(conversationId, callId, records, task, text, emit, options));
   }
   private async publishNotice(conversationId: string, callId: string, records: readonly StoredEvent[], task: TaskRecord | undefined,
     text: string, emit?: (task: string | null, text: string) => void,

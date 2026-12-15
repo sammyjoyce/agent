@@ -270,9 +270,20 @@ export async function watchTaskGraph(
   version?: number,
 ): Promise<() => Promise<void>> {
   let expiry: NodeJS.Timeout | undefined;
-  let refresh: () => void;
+  let refresh: (() => void) | undefined;
   return watchDerived({
-    read: () => readTaskGraph(tasks, sidechats, version),
+    async read() {
+      const graph = await readTaskGraph(tasks, sidechats, version);
+      clearTimeout(expiry);
+      let next = Infinity;
+      for (const { owner_wait } of graph.work) {
+        if (owner_wait !== undefined && !owner_wait.stale) next = Math.min(next, owner_wait.since + OWNER_WAIT_STALE_AFTER_MS);
+      }
+      if (refresh !== undefined && Number.isFinite(next)) {
+        expiry = setTimeout(refresh, Math.min(OWNER_WAIT_STALE_AFTER_MS, Math.max(1, next - Date.now())));
+      }
+      return graph;
+    },
     identity: shownToWatchers,
     subscribe: async (schedule) => {
       refresh = schedule;
@@ -299,20 +310,13 @@ export async function watchTaskGraph(
         end() {},
       });
       return () => {
+        refresh = undefined;
         clearTimeout(expiry);
         commits.detach();
         graphObs.detach();
       };
     },
-    emit(graph) {
-      clearTimeout(expiry);
-      let next = Infinity;
-      for (const { owner_wait } of graph.work) {
-        if (owner_wait !== undefined && !owner_wait.stale) next = Math.min(next, owner_wait.since + OWNER_WAIT_STALE_AFTER_MS);
-      }
-      if (Number.isFinite(next)) expiry = setTimeout(refresh, Math.min(OWNER_WAIT_STALE_AFTER_MS, Math.max(1, next - Date.now())));
-      emit(graph);
-    },
+    emit,
     failed,
   });
 }

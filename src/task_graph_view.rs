@@ -186,15 +186,31 @@ pub fn format(graph: &TaskGraphSnapshot) -> String {
 
 /// The Active work rows that wait on the owner, in the coordinator's order. With `stale_only`,
 /// only the requests left unanswered past the coordinator's stale threshold.
-pub fn owner_waits(work: Vec<ActiveWorkItem>, stale_only: bool) -> Vec<ActiveWorkItem> {
-    work.into_iter()
+pub fn owner_waits(
+    graph: TaskGraphSnapshot,
+    stale_only: bool,
+) -> anyhow::Result<Vec<ActiveWorkItem>> {
+    anyhow::ensure!(
+        graph.omitted_work.unwrap_or(0) == 0,
+        "Active work is incomplete. Use tasks list and dismiss individual task IDs."
+    );
+    anyhow::ensure!(
+        !graph.work.iter().any(|item| {
+            item.status == crate::protocol::ActiveWorkStatus::WaitingOwner
+                && (item.task_id.is_none() || item.owner_wait.is_none())
+        }),
+        "The coordinator did not identify every owner request. Update it before listing or clearing requests."
+    );
+    Ok(graph
+        .work
+        .into_iter()
         .filter(|item| {
             item.task_id.is_some()
                 && item
                     .owner_wait
                     .is_some_and(|wait| wait.stale || !stale_only)
         })
-        .collect()
+        .collect())
 }
 
 fn wait_age(milliseconds: u64) -> String {
@@ -400,7 +416,11 @@ Task 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  Board review
             ]"#,
         )
         .unwrap();
-        let waits = super::owner_waits(work.clone(), false);
+        let mut snapshot = graph(
+            r#"{"type":"task_graph","graph":{"omitted":0,"nodes":[],"conversations":[]}}"#,
+        );
+        snapshot.work = work;
+        let waits = super::owner_waits(snapshot.clone(), false).unwrap();
         assert_eq!(
             super::format_owner_waits(&waits, now),
             "\
@@ -408,7 +428,7 @@ Task 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  Board review
 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f    3h         Plant order
 2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091   11d  stale  Lease renewal"
         );
-        let stale = super::owner_waits(work, true);
+        let stale = super::owner_waits(snapshot.clone(), true).unwrap();
         assert_eq!(
             stale
                 .iter()
@@ -417,6 +437,13 @@ Task 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  Board review
             ["Lease renewal"]
         );
         assert_eq!(super::format_owner_waits(&[], now), "Nothing waits on you.");
+        snapshot.omitted_work = Some(1);
+        for stale_only in [false, true] {
+            assert!(super::owner_waits(snapshot.clone(), stale_only).is_err());
+        }
+        snapshot.omitted_work = None;
+        snapshot.work[1].owner_wait = None;
+        assert!(super::owner_waits(snapshot, true).is_err());
 
         let task_id = |item: usize| waits[item].task_id.clone().unwrap();
         let results = [

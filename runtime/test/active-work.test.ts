@@ -180,7 +180,8 @@ test("a quiet Needs you observer moves the request to older requests at seven da
   const app = await open(dir);
   try {
     const task = await app.tasks.create({ title: "Lease renewal", outcome: "Review the lease" });
-    await app.tasks.update(task.id, (record) => { record.state = waitingOnOwner(NOW - 7 * DAY + 1000); });
+    // A standby clock one second behind the writer refreshes once before the deadline.
+    await app.tasks.update(task.id, (record) => { record.state = waitingOnOwner(NOW + 1000); });
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
     const seen: boolean[] = [];
     let notify: () => void;
@@ -192,6 +193,9 @@ test("a quiet Needs you observer moves the request to older requests at seven da
       if (wait?.stale) notify();
     }, (error) => fail(error));
     try {
+      assert.deepEqual(seen, [false]);
+      t.mock.timers.tick(7 * DAY);
+      await readTaskGraph(app.tasks);
       assert.deepEqual(seen, [false]);
       t.mock.timers.tick(1000);
       await stale;

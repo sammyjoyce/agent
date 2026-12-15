@@ -522,9 +522,10 @@ agent prints under its task, and that edge comes from the task record, because
 Pi does not own delegate or agent conversations. An actor appears only while
 it has live work, or while it is the task of a working agent, so `tasks list`
 and `tasks read` remain the record of what exists. A snapshot holds at most
-500 tasks, shallow work first, and reports how many it left out. Within the 1 MiB limit, owner requests take
-priority over other work. `--json` prints the typed event. The phone watches
-Active work, a projection of the graph and saved tasks.
+500 tasks, shallow work first, and reports how many it left out. Within the
+1 MiB limit, owner requests take priority over other work. `--json` prints the
+typed event. The phone watches Active work, a projection of the graph and saved
+tasks.
 
 A task in `waiting` with `target: "owner"` needs a reply or decision. The
 coordinator records when the wait began in `since`. It uses `updated_at` for
@@ -539,8 +540,9 @@ omit `owner_wait` still support **Respond** but do not offer **Dismiss**.
 `beep-boop tasks waits` lists requests. `beep-boop tasks dismiss TASK_ID` closes
 the current request without a reply. Add `--reason "Lease replaced"` to record
 why. Use `tasks waits --stale` to preview the older requests before running
-`tasks dismiss --stale`. Main and side chats can use `list_owner_waits` and
-`dismiss_owner_waits`. The tool requires a reason and each wait's `since`.
+`tasks dismiss --stale`. Both commands refuse an incomplete work list. Main and
+side chats can use `list_owner_waits` and `dismiss_owner_waits`. The dismissal
+tool requires a reason and each wait's `since`.
 
 A dismissal returns `dismissed`, `not_waiting`, `changed` for a different wait,
 or `busy` for live work. The coordinator keeps the summary and records

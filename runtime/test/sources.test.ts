@@ -570,6 +570,7 @@ test("triage cannot publish an owner question dismissed between record_task and 
           [{ task_id: task.id, outcome: "dismissed" }]);
         return fauxAssistantMessage(fauxToolCall("notify", { keys, task_id: task.id, text: question }), { stopReason: "toolUse" });
       },
+      fauxAssistantMessage(fauxToolCall("notify", { keys, text: question }), { stopReason: "toolUse" }),
       fauxAssistantMessage("No further action."),
     ]);
     await app.triage();

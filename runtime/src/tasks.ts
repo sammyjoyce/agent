@@ -914,14 +914,20 @@ export class TaskStore {
       for (const id of ids) if (this.ownerWaitTurns.get(id) === done) this.ownerWaitTurns.delete(id);
     }
   }
-  async withTaskNotice<T>(taskId: string | null, publish: (task: TaskRecord | undefined) => Promise<T>): Promise<T> {
-    if (taskId === null) return publish(undefined);
-    return this.ownerWaitTurn([taskId], async () => {
-      const task = await this.get(taskId);
-      if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
-        throw new TaskError("This request was dismissed. No notification was sent. Do not repeat the question.");
+  async withTaskNotice<T>(taskId: string | null, linked: readonly string[], publish: (task: TaskRecord | undefined) => Promise<T>): Promise<T> {
+    const ids = new Set(linked);
+    if (taskId !== null) ids.add(taskId);
+    if (ids.size === 0) return publish(undefined);
+    return this.ownerWaitTurn([...ids], async () => {
+      let target: TaskRecord | undefined;
+      for (const id of ids) {
+        const task = await this.get(id);
+        if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+          throw new TaskError("This request was dismissed. No notification was sent. Do not repeat the question.");
+        }
+        if (taskId === id) target = task;
       }
-      return publish(task);
+      return publish(target);
     });
   }
   async flushOwnerWait(taskId: string): Promise<void> {
@@ -2844,6 +2850,11 @@ export class TaskStore {
     } catch (error) {
       if (active.fenced && active.mode === "job") throw error;
       if (active.fenced) return { conversation_id: active.answer.conversation_id, text: "" };
+      let task = await this.get(input.task_id);
+      if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+        childResultPending = false;
+        throw error;
+      }
       const preparing = active.mode === "job" && active.phase === "starting" && !active.turn.controller.signal.aborted;
       if (preparing) childResultPending = false;
       // Native failures retain queued inbox inputs. Withdraw them explicitly
@@ -2852,9 +2863,8 @@ export class TaskStore {
       if (!preparing) await active.conversation?.abort(BACKGROUND_CONTEXT);
       if (input.agent_id !== undefined && !preparing) {
         childResultPending = true;
-        await this.reportAgent(input.task_id, input.agent_id, answer, "Agent execution did not complete; its conversation is retained");
+        task = await this.reportAgent(input.task_id, input.agent_id, answer, "Agent execution did not complete; its conversation is retained");
       }
-      const task = await this.get(input.task_id);
       if (input.agent_id === undefined && this.hasSidechatDelivery(task)) {
         await this.flushOwnerWait(task.id).catch(() => {});
       }
