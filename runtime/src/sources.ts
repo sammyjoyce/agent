@@ -129,7 +129,10 @@ export class SourceJournal {
     const index = inserted ? -1 : pending.items.findIndex(item => item.key === record.key);
     if (record.decision?.type === "coding") {
       const position = pending.coding?.indexOf(record.key) ?? -1;
-      if (record.decision.status === "pending" && position < 0) (pending.coding ??= []).push(record.key);
+      if (record.decision.status === "pending" && position < 0) {
+        pending.coding ??= [];
+        pending.coding.push(record.key);
+      }
       if (record.decision.status !== "pending" && position >= 0) pending.coding?.splice(position, 1);
     }
     if (record.decision !== null) { if (index >= 0) pending.items.splice(index, 1); }

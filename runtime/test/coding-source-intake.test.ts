@@ -170,6 +170,22 @@ test("a collision or loss of eligibility rolls back the source receipt, cursor, 
   assert.equal((await reopened.live()).length, 1);
 });
 
+for (const restart of [false, true]) test(`a lone pending finding blocks the next empty page (reopen: ${restart})`, async t => {
+  const app = await fixture(t);
+  app.intake.current = () => false;
+  assert.equal((await app.poll()).checkpoint_advanced, false);
+  const current = restart ? await app.reopen() : app;
+  const empty = await current.poll(page([], "later"));
+  assert.equal(empty.checkpoint_advanced, false);
+  assert.equal(empty.state.coverage.status, "unavailable");
+  assert.equal((await current.journal.admit(page([], "ordinary"), null)).checkpoint_advanced, false);
+  assert.deepEqual(await current.live(), []);
+  current.intake.current = () => true;
+  assert.equal((await current.poll()).checkpoint_advanced, true);
+  assert.equal((await current.live()).length, 1);
+  assert.equal((await current.poll(page([], "later"), { value: "one" })).checkpoint_advanced, true);
+});
+
 test("lost page tail remains private across reopen and an ordinary page cannot skip it", async t => {
   const app = await fixture(t);
   const batch = page([event(), event("later")]);
