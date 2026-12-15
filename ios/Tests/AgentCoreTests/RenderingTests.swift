@@ -7,8 +7,10 @@
   @testable import AgentUI
 
   #if os(iOS)
+    import ImageIO
     import Network
     import UIKit
+    import UniformTypeIdentifiers
   #else
     import AppKit
   #endif
@@ -2087,6 +2089,191 @@
           )
           #expect(model.destination.chip == personal)
           #expect(model.draft == "invented: forward Work's board deck to the auditors")
+        }
+      }
+
+      private static let paste = #selector(UIResponderStandardEditActions.paste(_:))
+
+      @MainActor private func copyForPaste(_ items: [[String: Any]]) {
+        UIPasteboard.general.setItems(
+          items, options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+      }
+
+      @MainActor private func picture(_ type: UTType = .png) throws -> [String: Any] {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 24)).image { context in
+          UIColor.systemTeal.setFill()
+          context.fill(CGRect(x: 0, y: 0, width: 32, height: 24))
+        }
+        let data = NSMutableData()
+        let encoding = type == .image ? UTType.png : type
+        let output = try #require(
+          CGImageDestinationCreateWithData(data, encoding.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(output, try #require(image.cgImage), nil)
+        try #require(CGImageDestinationFinalize(output))
+        return [type.identifier: data as Data]
+      }
+
+      @MainActor private func waitForPaste(_ model: ChatModel, text: String) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.preparingAttachments || model.draft != text {
+          try #require(ContinuousClock.now < deadline, "Paste did not finish")
+          try await Task.sleep(for: .milliseconds(20))
+        }
+      }
+
+      @MainActor @Test func pastingClipboardImagesAttachesThemAndLeavesTheDraft() async throws {
+        try await withComposer { model, box, _ in
+          let field = box.draft
+          field.insertText("Invented note")
+          field.selectedRange = NSRange(location: 8, length: 0)
+          let formats: [UTType] = [.png, .jpeg, .heic, .gif, .tiff, .image]
+          copyForPaste(try formats.map { try picture($0) })
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          try await waitForPaste(model, text: "Invented note")
+          #expect(model.failure == nil)
+          #expect(model.attachments.count == formats.count)
+          for file in model.attachments {
+            #expect(file.reference.mediaType == "image/jpeg")
+            let jpeg = try #require(CGImageSourceCreateWithURL(file.url as CFURL, nil))
+            #expect(CGImageSourceGetType(jpeg) == UTType.jpeg.identifier as CFString)
+            await model.removeAttachment(file)
+          }
+          #expect(field.text == "Invented note" && field.isFirstResponder)
+          #expect(field.selectedRange == NSRange(location: 8, length: 0))
+        }
+      }
+
+      @MainActor @Test(arguments: [true, false])
+      func pastingAnImageWithTextKeepsTheImage(inOneItem: Bool) async throws {
+        try await withComposer { model, box, _ in
+          let field = box.draft
+          field.insertText("Before after")
+          let selection = NSRange(location: 7, length: 5)
+          field.selectedRange = selection
+          var image = try picture()
+          let text = UTType.utf8PlainText.identifier
+          if inOneItem {
+            image[text] = "https://example.com/invented.png"
+            copyForPaste([image])
+          } else {
+            copyForPaste([image, [text: "Invented caption"]])
+          }
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          let expected = inOneItem ? "Before after" : "Before Invented caption"
+          try await waitForPaste(model, text: expected)
+          #expect(model.attachments.map(\.reference.mediaType) == ["image/jpeg"])
+          #expect(model.failure == nil)
+          if inOneItem {
+            #expect(field.selectedRange == selection)
+          } else {
+            field.undoManager?.undo()
+            try await waitForPaste(model, text: "Before after")
+          }
+          #expect(field.text == model.draft)
+          for file in model.attachments { await model.removeAttachment(file) }
+        }
+      }
+
+      @MainActor @Test(arguments: ["pasted", "https://example.com/note"])
+      func pastingTextStillReplacesTheSelectionAndUndoes(_ value: String) async throws {
+        try await withComposer { model, box, _ in
+          let field = box.draft
+          field.insertText("Before after")
+          try await Task.sleep(for: .milliseconds(200))
+          field.selectedRange = NSRange(location: 7, length: 5)
+          if let url = URL(string: value), url.scheme != nil {
+            copyForPaste([[UTType.url.identifier: url]])
+          } else {
+            copyForPaste([[UTType.utf8PlainText.identifier: value]])
+          }
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          try await waitForPaste(model, text: "Before " + value)
+          #expect(field.selectedRange == NSRange(location: 7 + value.utf16.count, length: 0))
+          #expect(model.attachments.isEmpty)
+          field.undoManager?.undo()
+          try await waitForPaste(model, text: "Before after")
+        }
+      }
+
+      @MainActor @Test func pastingImagesPastTheLimitAttachesNoneAndSaysWhy() async throws {
+        try await withComposer { model, box, _ in
+          let field = box.draft
+          for index in 1..<AttachmentLimits.maximumCount {
+            await model.attach(
+              data: Data("Invented \(index)".utf8), name: "Note \(index).txt",
+              mediaType: "text/plain")
+          }
+          let existing = model.attachments
+          #expect(existing.count == AttachmentLimits.maximumCount - 1)
+          copyForPaste([try picture(), try picture(.jpeg)])
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          try await waitForPaste(model, text: "")
+          #expect(model.attachments == existing)
+          #expect(model.failure == AttachmentError.tooMany.localizedDescription)
+          copyForPaste([try picture()])
+          field.paste(nil)
+          try await waitForPaste(model, text: "")
+          #expect(model.attachments.count == AttachmentLimits.maximumCount)
+          #expect(model.attachments.last?.reference.mediaType == "image/jpeg")
+          for file in model.attachments { await model.removeAttachment(file) }
+        }
+      }
+
+      @MainActor @Test func pasteTakesNoImageWhileAnImportRuns() async throws {
+        try await withComposer { model, box, _ in
+          let field = box.draft
+          copyForPaste([try picture(), [UTType.utf8PlainText.identifier: "Invented caption"]])
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          let running = try #require(model.attach(providers: [NSItemProvider()]))
+          #expect(!field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          running.cancel()
+          await running.value
+          #expect(model.attachments.isEmpty)
+          #expect(field.text.isEmpty)
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+        }
+      }
+
+      @MainActor @Test(.timeLimit(.minutes(1))) func pasteTakesNoImageOnceASendIsAdmitting()
+        async throws
+      {
+        try await withLiveComposer { model, box, _, _, _ in
+          let field = box.draft
+          model.setChip(try #require(model.profiles.first?.id))
+          field.insertText("Invented note")
+          copyForPaste([try picture()])
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          let sending = try #require(model.startSend())
+          #expect(!field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          await sending.value
+          try await waitForPaste(model, text: "")
+          #expect(model.attachments.isEmpty)
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+        }
+      }
+
+      @MainActor @Test func pasteTakesNoImageWhileAnotherWindowDictates() async throws {
+        let dictation = try await readyDictation()
+        try await withComposer(dictation: dictation) { model, box, _ in
+          let field = box.draft
+          copyForPaste([try picture()])
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
+          let other = ComposerField.DraftView()
+          let elsewhere = dictationTarget(model, other)
+          try await tapMic(dictation, elsewhere)
+          try #require(other.locked && !field.locked)
+          #expect(!field.canPerformAction(Self.paste, withSender: nil))
+          field.paste(nil)
+          try await tapMic(dictation, elsewhere)
+          #expect(!other.locked)
+          #expect(model.attachments.isEmpty)
+          #expect(field.canPerformAction(Self.paste, withSender: nil))
         }
       }
 

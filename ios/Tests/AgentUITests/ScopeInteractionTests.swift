@@ -300,7 +300,11 @@ final class ScopeInteractionTests: XCTestCase {
       UIColor.systemTeal.setFill()
       context.fill(CGRect(x: 0, y: 0, width: 32, height: 24))
     }
-    app.buttons["Paste images"].tap()
+    composer.press(forDuration: 1)
+    let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Paste'"))
+      .firstMatch
+    XCTAssertTrue(paste.waitForExistence(timeout: 3), app.debugDescription)
+    paste.tap()
     let attachment = app.buttons["Remove Image.jpg"]
     XCTAssertTrue(attachment.waitForExistence(timeout: 5))
     let recipients = app.staticTexts["recipientLine"]

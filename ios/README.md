@@ -417,9 +417,12 @@ the phone by cable. To allow that, list the app's bundle ID under `usbApps` in
   what it heard. Audio stays in memory and is never saved or sent; only text you
   send leaves the phone. **Connection → Dictation** shows the model's size and
   removes it.
-- **Paste images** imports clipboard images as removable **Unsent attachments**.
-  Import preserves the note and existing files, and sending remains explicit.
-  A failed or cancelled import removes only its newly staged files.
+- In the iOS message field, choose **Paste** or press ⌘V to add images to
+  **Unsent attachments**. If a copied image also includes its web address,
+  only the image is attached. Separate text items paste at the cursor.
+  If the clipboard contains images, wait until sending, importing, or dictation
+  finishes before you paste. A failed image import keeps your note and existing
+  files. Nothing is sent until you tap **Send**.
 - The shared protocol retains typed CLI/iOS input origins and scheduled-notice
   lineage. Missing legacy origin stays unknown. Live and restored rows use the
   same durable identities and causal ordering.

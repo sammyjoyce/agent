@@ -2,6 +2,7 @@
   import AgentCore
   import SwiftUI
   import UIKit
+  import UniformTypeIdentifiers
 
   /// The composer's draft, with the recipient chip on its first line like a word typed there.
   /// Wrapped lines start at the field's leading edge, under the chip. SwiftUI's text field can
@@ -53,6 +54,8 @@
     let restoredFrom: ProfileID?
     let provisional: String
     let reservation: DictationReservation?
+    let canPasteImages: () -> Bool
+    let pasteImages: ([NSItemProvider]) -> Void
     /// Reports the field's text, and that text without what an input method is still composing.
     let edit: (_ text: String, _ committed: String) -> Void
     let removeChip: () -> Void
@@ -117,6 +120,8 @@
       view.placeholder.isHidden = !view.text.isEmpty
       // SwiftUI's `disabled` reaches a UIKit view only through the environment.
       view.isEditable = context.environment.isEnabled
+      view.canPasteImages = canPasteImages
+      view.pasteImages = pasteImages
       box.chip = chip
     }
 
@@ -375,13 +380,41 @@
         invalidateIntrinsicContentSize()
       }
 
+      var canPasteImages: () -> Bool = { false }
+      var pasteImages: ([NSItemProvider]) -> Void = { _ in }
+
       override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        let edits: [Selector] = [
-          #selector(paste(_:)), #selector(cut(_:)), #selector(delete(_:)),
-        ]
-        return locked && edits.contains(action)
-          ? false : super.canPerformAction(action, withSender: sender)
+        if action == #selector(paste(_:)) {
+          guard isEditable, !locked else { return false }
+          // UIKit asks while building the menu. Only check metadata until the user chooses Paste.
+          if UIPasteboard.general.hasImages { return canPasteImages() }
+        }
+        if locked && (action == #selector(cut(_:)) || action == #selector(delete(_:))) {
+          return false
+        }
+        return super.canPerformAction(action, withSender: sender)
       }
+
+      override func paste(_ sender: Any?) {
+        guard isEditable, !locked else { return }
+        let pasteboard = UIPasteboard.general
+        guard pasteboard.hasImages else { return super.paste(sender) }
+        guard canPasteImages() else { return }
+
+        // A web image can also offer its URL. Paste each item once, preferring its image.
+        var images: [NSItemProvider] = []
+        var other: [NSItemProvider] = []
+        for provider in pasteboard.itemProviders {
+          if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            images.append(provider)
+          } else {
+            other.append(provider)
+          }
+        }
+        if !images.isEmpty { pasteImages(images) }
+        if !other.isEmpty { super.paste(itemProviders: other) }
+      }
+
       var chipRoom = ChipRoom.none {
         didSet {
           guard chipRoom != oldValue else { return }

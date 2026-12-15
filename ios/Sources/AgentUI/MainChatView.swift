@@ -1108,15 +1108,17 @@ public struct MainChatView: View {
           }
           .tint(.primary).accessibilityLabel("Add attachments or commands")
           .accessibilityIdentifier("composerMenu").disabled(!model.draftReady)
-          PasteButton(supportedContentTypes: [.image]) { providers in
-            model.attach(providers: providers)
-          }
-          .labelStyle(.iconOnly).buttonBorderShape(.circle)
-          .frame(minWidth: 44, minHeight: 44)
-          .accessibilityLabel("Paste images")
-          .disabled(
-            !model.draftReady || model.preparingAttachments || model.admitting || dictating
-              || model.attachments.count >= AttachmentLimits.maximumCount)
+          #if os(macOS)
+            PasteButton(supportedContentTypes: [.image]) { providers in
+              model.attach(providers: providers)
+            }
+            .labelStyle(.iconOnly).buttonBorderShape(.circle)
+            .frame(minWidth: 44, minHeight: 44)
+            .accessibilityLabel("Paste images")
+            .disabled(
+              !model.draftReady || model.preparingAttachments || model.admitting || dictating
+                || model.attachments.count >= AttachmentLimits.maximumCount)
+          #endif
           Group {
             #if os(iOS)
               draftField
@@ -1240,6 +1242,8 @@ public struct MainChatView: View {
         }, editor: composerEditor, promotion: model.promotion, restoredFrom: model.restoredFrom,
         provisional: isDictatingHere ? (dictation?.take?.provisional ?? "") : "",
         reservation: isDictatingHere ? dictation?.take?.reservation : nil,
+        canPasteImages: { model.canPasteImages },
+        pasteImages: { model.attach(providers: $0) },
         edit: { model.edit($0, committed: $1) }, removeChip: { model.removeChip() })
     }
   #else

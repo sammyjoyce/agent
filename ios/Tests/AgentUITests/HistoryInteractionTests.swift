@@ -76,7 +76,7 @@ final class ComposerInteractionTests: XCTestCase {
     try await eventually { composer.value as? String == "Hi" }
     // This fixture has no dictation controller. Real held-mic coverage is selected separately
     // by the native runner from DictationInteractionTests' existing progressive-speech cases.
-    let controls = [menu, app.buttons["Paste images"], send].filter { $0.exists }
+    let controls = [menu, send]
     // The Simulator shows and hides its software keyboard as hardware key events arrive, which
     // moves the whole composer on screen, and the composer's own frame gains the home indicator
     // inset while the keyboard is down. Measure each control from the recipient line under the
@@ -608,7 +608,7 @@ final class ComposerInteractionTests: XCTestCase {
     let before = try voiceOver.moveBackward().utterance
     XCTAssertTrue(before.hasPrefix("To Work Button"), before)
     let first = try voiceOver.moveBackward().utterance
-    XCTAssertTrue(first.hasPrefix("Paste images"), first)
+    XCTAssertTrue(first.hasPrefix("Add attachments or commands"), first)
   }
 
   // The feed follows Work's replies as they arrive, from one to more than fill the screen. At
@@ -1982,7 +1982,7 @@ final class HistoryInteractionTests: XCTestCase {
     try await assertVisibleEditorText("Message Beep Boop", excluding: pasted, in: app)
   }
 
-  func testPasteImagesKeepsTheNoteAndCreatesOnlyRemovableUnsentAttachments() async throws {
+  func testNativePasteKeepsTheNoteAndCreatesOnlyRemovableUnsentAttachments() async throws {
     let app = try await launchMessages([
       .init(continuation: false, entryId: "1", finalChunk: true, role: .final, text: "Ready")
     ])
@@ -1996,20 +1996,51 @@ final class HistoryInteractionTests: XCTestCase {
       UIColor.systemTeal.setFill()
       context.fill(CGRect(x: 0, y: 0, width: 32, height: 24))
     }
-    let paste = app.buttons["Paste images"]
-    XCTAssertTrue(paste.waitForExistence(timeout: 3))
-    XCTAssertTrue(paste.isEnabled)
+    XCTAssertFalse(app.buttons["Paste images"].exists)
+    composer.press(forDuration: 1)
+    let paste = action("Paste", app: app)
+    XCTAssertTrue(
+      paste.waitForExistence(timeout: 3),
+      "The edit menu must offer Paste for a clipboard that holds only an image")
+    // The test runner, not the app, wrote the clipboard.
+    assertNoPastePermissionPrompt(app)
     paste.tap()
-    let remove = app.buttons["Remove Image.jpg"]
+    let removes = app.buttons.matching(NSPredicate(format: "label == 'Remove Image.jpg'"))
+    let remove = removes.firstMatch
     XCTAssertTrue(remove.waitForExistence(timeout: 5))
+    assertNoPastePermissionPrompt(app)
     XCTAssertTrue(app.staticTexts["Unsent attachments"].exists)
     XCTAssertEqual(composer.value as? String, note)
     XCTAssertTrue(app.buttons["Send message"].isEnabled)
     XCTAssertFalse(app.staticTexts["Sending"].exists)
     XCTAssertFalse(app.staticTexts["Sent"].exists)
+    composer.typeKey("v", modifierFlags: .command)
+    try await eventually(description: "a second attachment from ⌘V") { removes.count == 2 }
+    assertNoPastePermissionPrompt(app)
+    XCTAssertEqual(composer.value as? String, note)
+    // The first hardware shortcut in a fresh Simulator can raise a passing "Keyboard Detected"
+    // alert, which would take the taps below.
+    let keyboardAlert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+    if keyboardAlert.waitForExistence(timeout: 2) {
+      XCTAssertTrue(keyboardAlert.waitForNonExistence(timeout: 10))
+    }
+    remove.tap()
+    try await eventually(description: "one attachment removed") { removes.count == 1 }
     remove.tap()
     XCTAssertTrue(remove.waitForNonExistence(timeout: 3))
     XCTAssertEqual(composer.value as? String, note)
+  }
+
+  /// iOS asks before an app reads what another app copied, unless the user chose Paste.
+  private func assertNoPastePermissionPrompt(
+    _ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line
+  ) {
+    let allow = NSPredicate(format: "label CONTAINS[c] 'Allow Paste'")
+    for process in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+      XCTAssertFalse(
+        process.buttons.matching(allow).firstMatch.exists,
+        "Unexpected paste permission prompt", file: file, line: line)
+    }
   }
 
   func testShellActivityKeepsOneCardLiteralOutputAndAFinalResult() async throws {
