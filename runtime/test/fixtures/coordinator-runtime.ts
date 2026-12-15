@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import http2 from "node:http2";
 import { syncBuiltinESMExports } from "node:module";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { FailoverSession } from "../../src/generated/FailoverSession.js";
+import { takeModelStep } from "./coordinator-queue.js";
 
 /** A `text` step with `after` answers once the file `after` exists. */
 export type ModelStep = { text: string; after?: string } | { tool: string; args: JsonObject; commentary?: string } |
@@ -55,12 +56,7 @@ globalThis.fetch = async (input, options) => {
   const text = typeof user.content === "string" ? user.content : Array.isArray(user.content)
     ? user.content.flatMap((part: unknown) => object(part) && typeof part.text === "string" ? [part.text] : []).join("\n") : "";
   const path = process.env.AGENT_TEST_MODEL_QUEUE; assert.ok(path);
-  const queue: unknown = JSON.parse(readFileSync(path, "utf8")); assert.ok(object(queue));
-  const key = Object.keys(queue).find((key) => text.includes(key)); assert.ok(key, `Unexpected synthetic input: ${text}`);
-  const steps = queue[key]; assert.ok(Array.isArray(steps) && steps.length > 0);
-  const step: unknown = steps.shift(); assert.ok(object(step));
-  writeFileSync(path, JSON.stringify(queue));
-  appendFileSync(path + ".requests", JSON.stringify({ key, body }) + "\n");
+  const step = takeModelStep(path, text, body);
   if (typeof step.hold_and_write_pid === "string") {
     writeFileSync(step.hold_and_write_pid, String(process.pid));
     const signal = options?.signal;
