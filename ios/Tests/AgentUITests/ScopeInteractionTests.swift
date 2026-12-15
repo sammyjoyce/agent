@@ -309,10 +309,8 @@ final class ScopeInteractionTests: XCTestCase {
     let strip = app.buttons["activeWorkStrip"]
     let sheet = app.navigationBars["Active work"]
     let banner = app.otherElements["workResponseBanner"]
-    let respond = app.buttons.matching(
-      NSPredicate(format: "label == 'Respond in chat' AND identifier ENDSWITH '-task:parcel-17'")
-    )
-    .firstMatch
+    let workCell = app.cells.containing(.staticText, identifier: "Parcel review").firstMatch
+    let respond = workCell.buttons["Respond in chat"]
     func selectParcel() {
       XCTAssertTrue(strip.waitForExistence(timeout: 5))
       strip.tap()
