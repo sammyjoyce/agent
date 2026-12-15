@@ -409,6 +409,16 @@ test("an offline backup restores into a new directory that the production coordi
     }
     assert.ok(await exists(join(restored, "restore-hold.json")), "a restored store starts held");
     assert.deepEqual(await fingerprint(moved), originalFiles, "restore never touches the old store");
+    const legacy = join(directory, "legacy-restore");
+    await cp(restored, legacy, { recursive: true });
+    await rm(join(legacy, "coding-quarantine"));
+    const beforeRelease = await cli(["--state-dir", legacy, "--json", "backup", "inspect-state"]);
+    assert.equal(beforeRelease.code, 0, beforeRelease.stderr);
+    assert.equal(JSON.parse(beforeRelease.stdout).coding_quarantined, true, "a legacy restore hold also blocks coding");
+    const releaseLegacy = await cli(["--state-dir", legacy, "backup", "release"]);
+    assert.equal(releaseLegacy.code, 0, releaseLegacy.stderr);
+    assert.equal(await readFile(join(legacy, "coding-quarantine"), "utf8"), coordinatorId);
+    assert.equal(await exists(join(legacy, "restore-hold.json")), false);
     const onDisk = await fingerprint(restored);
     const inspected = await cli(["--state-dir", restored, "--json", "backup", "inspect-state"]);
     assert.equal(inspected.code, 0, inspected.stderr);

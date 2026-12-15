@@ -58,6 +58,25 @@ for (const failure of ["missing", "replacement", "newer stored version"] as cons
   });
 }
 
+test("Pi accounts for an interrupted compatible supervisor under quarantine without advancing its checkpoint", async t => {
+  const root = await directory(t), running = await interrupted(root);
+  await writeFile(join(root, "coding-quarantine"), "fixture");
+  const app = await openCoding(root);
+  await app.close();
+  const recovered = await stored(root, storage => storage.task(running.id, context));
+  assert.ok(recovered?.state.status === "pending");
+  assert.deepEqual(recovered.state.checkpoint, running.state.checkpoint);
+  assert.equal(recovered.restarts, (running.restarts ?? 0) + 1);
+});
+
+test("a restore hold from an older binary blocks coding even without a quarantine marker", async t => {
+  const root = await directory(t);
+  await writeFile(join(root, "restore-hold.json"), "{}");
+  const app = await openCoding(root);
+  try { await assert.rejects(app.admit(request()), /held for restored archive/); }
+  finally { await app.close(); }
+});
+
 test("a released restore with no coding records denies direct admission across the namespace, not native tasks", async t => {
   const root = await directory(t), restored = join(root, "restore-hold.json");
   const prior = await directory(t);

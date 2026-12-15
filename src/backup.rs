@@ -208,6 +208,13 @@ pub fn release(state: &Path) -> Result<Released> {
 
 pub(crate) fn release_locked(_lock: &WriterLock, state: &Path) -> Result<Released> {
     let state_dir = std::path::absolute(state)?;
+    if restore_hold_present(state) {
+        if !hold_present(state, CODING_QUARANTINE) {
+            let id = CoordinatorId::read(state)?.context("Restored store has no coordinator-id")?;
+            write_private(&state.join(CODING_QUARANTINE), id.to_string().as_bytes())?;
+        }
+        sync_directory(state)?;
+    }
     match fs::remove_file(state.join(RESTORE_HOLD_FILE)) {
         Ok(()) => {
             sync_directory(state)?;
@@ -239,7 +246,7 @@ pub fn restore_hold_present(state: &Path) -> bool {
 }
 
 pub(crate) fn coding_quarantined(state: &Path) -> bool {
-    hold_present(state, CODING_QUARANTINE)
+    restore_hold_present(state) || hold_present(state, CODING_QUARANTINE)
 }
 
 fn hold_present(state: &Path, name: &str) -> bool {

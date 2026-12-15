@@ -22,8 +22,13 @@ function namespaceHold({ reason }: CodingRecoveryHold): boolean {
 }
 
 async function quarantined(directory: string): Promise<boolean> {
-  try { await lstat(join(directory, "coding-quarantine")); return true; }
-  catch (error) { return !(error instanceof Error && "code" in error && error.code === "ENOENT"); }
+  for (const name of ["restore-hold.json", "coding-quarantine"]) {
+    try { await lstat(join(directory, name)); return true; }
+    catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) return true;
+    }
+  }
+  return false;
 }
 
 /** Reader compatibility permits local supervision, never an external effect or a grant. */
