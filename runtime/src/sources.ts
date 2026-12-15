@@ -196,6 +196,7 @@ export class SourceJournal {
     if (key === undefined) return false;
     const record = await this.records.valueIn(tx, key);
     if (record === undefined) throw new TaskError("Source event index is incomplete");
+    if (record.outcome?.state.state !== "progress" && record.outcome?.state.state !== "failed") return false;
     return record.decision?.type !== "dismissed" || record.decision.reason !== PARENT_DELIVERY_REASON;
   }
   async deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void> {
