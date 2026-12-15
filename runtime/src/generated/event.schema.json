@@ -7153,7 +7153,8 @@
       "type": "string",
       "enum": [
         "fail_fast",
-        "all_settled"
+        "all_settled",
+        "any"
       ]
     },
     "TaskGraphKind": {
@@ -7323,6 +7324,15 @@
             "$ref": "#/$defs/TaskGraphConversation"
           }
         },
+        "graph_version": {
+          "description": "Highest supported opt-in graph version. Absent on older coordinators.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "nodes": {
           "description": "Live native tasks, an owner always before the tasks it owns.",
           "type": "array",
@@ -7333,6 +7343,14 @@
         "omitted": {
           "description": "Live native tasks left out because the snapshot is bounded.",
           "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "omitted_work": {
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
           "minimum": 0
         },
@@ -7435,6 +7453,30 @@
             "status",
             "phase",
             "until"
+          ]
+        },
+        {
+          "description": "A signal can wake this task before the optional deadline. Keys are private.",
+          "type": "object",
+          "properties": {
+            "phase": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "waiting_signal"
+            },
+            "until": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "required": [
+            "status",
+            "phase"
           ]
         },
         {

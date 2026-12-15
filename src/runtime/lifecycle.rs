@@ -36,7 +36,7 @@ impl RequestLifecycle {
             RuntimeCommand::ObserveMain { .. } => Self::View(View::MainObserver),
             RuntimeCommand::ObserveSidechat { .. } => Self::View(View::Sidechat),
             RuntimeCommand::AttachConversation { .. } => Self::View(View::Conversation),
-            RuntimeCommand::WatchTaskGraph => Self::View(View::TaskGraph),
+            RuntimeCommand::WatchTaskGraph { .. } => Self::View(View::TaskGraph),
             RuntimeCommand::RunBackground { .. } => Self::Background,
             RuntimeCommand::ImportChatGpt { .. } => Self::ClientHistory,
             RuntimeCommand::ConfigureCoordinator { .. }
@@ -77,7 +77,7 @@ impl RequestLifecycle {
             | RuntimeCommand::Logout
             | RuntimeCommand::SearchTasks { .. }
             | RuntimeCommand::ListTasks
-            | RuntimeCommand::ReadTaskGraph
+            | RuntimeCommand::ReadTaskGraph { .. }
             | RuntimeCommand::ListConversations { .. }
             | RuntimeCommand::ListSidechats { .. }
             | RuntimeCommand::CreateSidechat { .. }

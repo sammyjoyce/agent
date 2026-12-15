@@ -6965,6 +6965,8 @@ mod tests {
 
     fn one_running_task() -> crate::protocol::TaskGraphSnapshot {
         crate::protocol::TaskGraphSnapshot {
+            graph_version: None,
+            omitted_work: None,
             nodes: vec![],
             conversations: vec![],
             omitted: 0,
@@ -7050,6 +7052,8 @@ mod tests {
         });
         view.event(RuntimeEventKind::TaskGraph {
             graph: crate::protocol::TaskGraphSnapshot {
+                graph_version: None,
+                omitted_work: None,
                 nodes: vec![],
                 conversations: vec![],
                 omitted: 2,
@@ -7119,6 +7123,8 @@ mod tests {
         });
         view.event(RuntimeEventKind::TaskGraph {
             graph: crate::protocol::TaskGraphSnapshot {
+                graph_version: None,
+                omitted_work: None,
                 nodes: vec![],
                 conversations: vec![],
                 omitted: 0,
@@ -7180,6 +7186,8 @@ mod tests {
         });
         view.event(RuntimeEventKind::TaskGraph {
             graph: crate::protocol::TaskGraphSnapshot {
+                graph_version: None,
+                omitted_work: None,
                 nodes: vec![],
                 conversations: vec![],
                 omitted: 0,

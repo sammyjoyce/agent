@@ -448,7 +448,11 @@ pub enum RuntimeCommand {
         node: AgentNode,
     },
     Watch,
-    WatchTaskGraph,
+    WatchTaskGraph {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        graph_version: Option<u32>,
+    },
     DetachTaskGraph,
     SourceStates,
     IngestSource {
@@ -477,6 +481,9 @@ pub enum RuntimeCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         task_graph: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        graph_version: Option<u32>,
     },
     /// Owner-independent admission using Pi's durable request identity.
     MainInput {
@@ -552,7 +559,11 @@ pub enum RuntimeCommand {
     },
     ListTasks,
     /// One snapshot of the coordinator's live native work, joined with task and agent identity.
-    ReadTaskGraph,
+    ReadTaskGraph {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        graph_version: Option<u32>,
+    },
     ListConversations {
         query: String,
         cursor: Option<String>,
@@ -1097,6 +1108,13 @@ pub struct ActiveWorkItem {
 /// work beside it.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TaskGraphSnapshot {
+    /// Highest supported opt-in graph version. Absent on older coordinators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub graph_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub omitted_work: Option<u32>,
     /// Live native tasks, an owner always before the tasks it owns.
     pub nodes: Vec<TaskGraphNode>,
     /// One row for each conversation a node runs in or owns, and for the task of each listed agent.
@@ -1167,6 +1185,13 @@ pub enum TaskGraphState {
         phase: String,
         until: f64,
     },
+    /// A signal can wake this task before the optional deadline. Keys are private.
+    WaitingSignal {
+        phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        until: Option<f64>,
+    },
     /// The outcome is decided and held until the work this task owns has ended.
     Completing {
         outcome: TaskGraphOutcome,
@@ -1178,6 +1203,7 @@ pub enum TaskGraphState {
 pub enum TaskGraphJoinPolicy {
     FailFast,
     AllSettled,
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]

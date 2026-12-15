@@ -29,12 +29,22 @@ fn state(state: &TaskGraphState) -> String {
             match policy {
                 TaskGraphJoinPolicy::AllSettled => "all settled",
                 TaskGraphJoinPolicy::FailFast => "fail fast",
+                TaskGraphJoinPolicy::Any => "any",
             }
         ),
         TaskGraphState::Sleeping { until, .. } => {
             match chrono::DateTime::from_timestamp_millis(*until as i64) {
                 Some(wake) => format!("sleeping until {}", wake.format("%Y-%m-%d %H:%M:%S UTC")),
                 None => "sleeping".into(),
+            }
+        }
+        TaskGraphState::WaitingSignal { until, .. } => {
+            match until.and_then(|t| chrono::DateTime::from_timestamp_millis(t as i64)) {
+                Some(wake) => format!(
+                    "waiting for an update or {}",
+                    wake.format("%Y-%m-%d %H:%M:%S UTC")
+                ),
+                None => "waiting for an update".into(),
             }
         }
         TaskGraphState::Completing { outcome } => format!(
@@ -149,7 +159,7 @@ fn prints_under_its_task(graph: &TaskGraphSnapshot, conversation: &TaskGraphConv
 }
 
 pub fn format(graph: &TaskGraphSnapshot) -> String {
-    if graph.nodes.is_empty() && graph.omitted == 0 {
+    if graph.nodes.is_empty() && graph.omitted == 0 && graph.omitted_work.unwrap_or(0) == 0 {
         return "No live work.".into();
     }
     let mut actors = Vec::new();
@@ -164,6 +174,9 @@ pub fn format(graph: &TaskGraphSnapshot) -> String {
     }
     if graph.omitted > 0 {
         actors.push(format!("{} more live tasks not shown.", graph.omitted));
+    }
+    if let Some(count) = graph.omitted_work.filter(|n| *n > 0) {
+        actors.push(format!("{count} work rows not shown."));
     }
     actors.join("\n\n")
 }
@@ -249,6 +262,22 @@ Task 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  Board review
 
 12 more live tasks not shown."
         );
+    }
+
+    #[test]
+    fn negotiated_waits_keep_deadlines_and_join_policy() {
+        let graph = graph(
+            r#"{"type":"task_graph","graph":{"graph_version":1,"omitted":0,"omitted_work":4,"nodes":[
+            {"id":1,"kind":{"type":"other","name":"fixture.wait"},"conversation_id":"1","owner":null,"background":true,"abort_requested":false,
+             "state":{"status":"waiting_signal","phase":"inspect","until":600000},"blocked":null,"conversations":[]},
+            {"id":2,"kind":{"type":"other","name":"fixture.join"},"conversation_id":"1","owner":null,"background":false,"abort_requested":false,
+             "state":{"status":"waiting","phase":"join","on":[1],"policy":"any"},"blocked":null,"conversations":[]}
+            ],"conversations":[{"conversation_id":"1","actor":{"type":"main"}}]}}"#,
+        );
+        let display = super::format(&graph);
+        assert!(display.contains("waiting for an update or 1970-01-01 00:10:00 UTC"));
+        assert!(display.contains("waiting on #1 (any)"));
+        assert!(display.contains("4 work rows not shown."));
     }
 
     #[test]

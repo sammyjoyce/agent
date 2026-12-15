@@ -274,7 +274,7 @@ pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
         | RuntimeCommand::Interrupt
         | RuntimeCommand::HostReply { .. }
         | RuntimeCommand::Watch
-        | RuntimeCommand::WatchTaskGraph
+        | RuntimeCommand::WatchTaskGraph { .. }
         | RuntimeCommand::DetachTaskGraph
         | RuntimeCommand::ConnectWorker { .. }
         | RuntimeCommand::Native { .. }
@@ -301,7 +301,7 @@ pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
         | RuntimeCommand::Logout
         | RuntimeCommand::SearchTasks { .. }
         | RuntimeCommand::ListTasks
-        | RuntimeCommand::ReadTaskGraph
+        | RuntimeCommand::ReadTaskGraph { .. }
         | RuntimeCommand::ListConversations { .. }
         | RuntimeCommand::ListSidechats { .. }
         | RuntimeCommand::CreateSidechat { .. }

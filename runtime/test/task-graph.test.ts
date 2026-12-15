@@ -7,7 +7,8 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineTask, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { Type } from "typebox";
+import { defineSignal, defineTask, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { DEFAULT_MODEL } from "../src/models.js";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { fixtureModel } from "./model.js";
@@ -148,6 +149,78 @@ test("the task graph request joins live generations and tool calls with main, ta
   } finally { lines.close(); child.stdin.end(); child.kill("SIGKILL"); await closed; await rm(directory, { recursive: true, force: true }); }
 });
 
+test("a signal sleeper and an any join stay readable by old and opted-in graph clients", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-graph-signals-"));
+  const app = await open(directory);
+  const hint = defineSignal({ name: "fixture.changed", version: 1, schema: Type.String() });
+  const wake = Date.UTC(2100, 0, 1);
+  const sleeper = defineTask<boolean, { phase: "inspect" }, null>({
+    name: "fixture.observer", version: 1, initial: () => ({ phase: "inspect" }), abort: async () => {},
+    phases: { inspect: async (task, runtime, context) => {
+      await runtime.commit(() => ({ status: "sleeping", checkpoint: task.state.checkpoint,
+        signals: [hint.key("private-arm")], ...(task.input ? { until: wake } : {}) }), context);
+    } },
+  });
+  const joinAny = defineTask<null, { phase: "join" }, null>({
+    name: "fixture.join", version: 1, initial: () => ({ phase: "join" }), abort: async () => {},
+    phases: { join: async (task, runtime, context) => {
+      await runtime.commit(async (tx) => {
+        const child = await tx.createTask(sleeper, true, {
+          ownership: { kind: "task", taskId: task.id }, conversationId: ROOT_CONVERSATION_ID,
+        });
+        return { status: "waiting", policy: "any", on: [child], checkpoint: task.state.checkpoint };
+      }, context);
+    } },
+  });
+  app.registry.install({ name: "fixture", tasks: [sleeper, joinAny] });
+  try {
+    await app.session.root(BACKGROUND_CONTEXT);
+    const owner = { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID } as const;
+    await app.session.commit(async (tx) => {
+      await tx.createTask(sleeper, false, owner);
+      await tx.createTask(joinAny, null, owner);
+    }, BACKGROUND_CONTEXT);
+    app.session.resume();
+    const rich = await within((async () => {
+      for (;;) {
+        const graph = await readTaskGraph(app.tasks, undefined, 1);
+        if (graph.nodes.filter(node => node.state.status === "waiting_signal").length === 2) return graph;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    })(), "The sleepers should park on real Pi signals");
+    assert.equal(rich.graph_version, 1);
+    assert.equal(rich.omitted, 0);
+    assert.deepEqual(rich.nodes.map(n => n.state), [
+      { status: "waiting_signal", phase: "inspect" },
+      { status: "waiting", phase: "join", policy: "any", on: [rich.nodes[2]?.id] },
+      { status: "waiting_signal", phase: "inspect", until: wake },
+    ]);
+    for (const version of [undefined, 0, 2]) {
+      const legacy = await readTaskGraph(app.tasks, undefined, version);
+      assert.equal(legacy.graph_version, 1);
+      assert.deepEqual(legacy.nodes, []);
+      assert.deepEqual(legacy.conversations, []);
+      assert.equal(legacy.omitted, 3);
+      assert.equal(legacy.work[0]?.status, "waiting_external");
+      assert.ok(validEvent({ version: 1, id: 1, event: { type: "task_graph", graph: legacy } }));
+    }
+    assert.ok(validEvent({ version: 1, id: 1, event: { type: "task_graph", graph: rich } }));
+    assert.doesNotMatch(JSON.stringify(rich), /private-arm|fixture.changed/);
+    const frames: TaskGraphSnapshot[] = [];
+    const failed = (error: unknown) => { throw error; };
+    const legacyWatch = await watchTaskGraph(app.tasks, frame => frames.push(frame), failed);
+    const richWatch = await watchTaskGraph(app.tasks, frame => frames.push(frame), failed, undefined, 1);
+    try {
+      assert.deepEqual(frames.map(frame => [frame.nodes.length, frame.omitted]), [[0, 3], [3, 0]]);
+    } finally {
+      await Promise.all([legacyWatch(), richWatch()]);
+    }
+  } finally {
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("the task graph shows sleeping, blocked and background work, keeps an idle task as its agent's parent, and bounds its count and bytes", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-task-graph-")); const app = await open(directory);
   const wake = Date.UTC(2100, 0, 1);
@@ -220,12 +293,17 @@ test("the task graph shows sleeping, blocked and background work, keeps an idle 
     const verbose = await app.tasks.create({ title: "Long title ".repeat(TASK_GRAPH_BYTE_LIMIT / 10), outcome: "Carry an oversized label" });
     const verboseConversation = await app.tasks.conversation(verbose.conversation_id);
     await app.session.commit((tx) => tx.createTask(retired, null, { ownership: { kind: "conversation" }, conversationId: verboseConversation.id }), BACKGROUND_CONTEXT);
-    await assert.rejects(readTaskGraph(app.tasks), /task graph is too large to send/,
-      "An oversized snapshot must fail its own request, not overflow the runtime frame");
+    const trimmed = await readTaskGraph(app.tasks, undefined, 1);
+    assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) <= TASK_GRAPH_BYTE_LIMIT);
+    assert.equal(trimmed.nodes.length, TASK_GRAPH_NODE_LIMIT - 1);
+    assert.equal(trimmed.omitted, 6, "Five beyond the count cap and one oversized row");
+    assert.equal(trimmed.omitted_work, 1);
+    assert.ok(!trimmed.conversations.some(row => row.conversation_id === verbose.conversation_id));
+    assert.ok(trimmed.nodes.every(node => node.owner === null || trimmed.nodes.some(owner => owner.id === node.owner)));
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("bridge rejects an oversized task-graph request without breaking subsequent commands", { timeout: 30_000 }, async (t) => {
+test("bridge accounts for an oversized task without breaking subsequent commands", { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "agent-task-graph-bridge-"));
   const oversized = await open(directory);
   const abort = async () => {};
@@ -263,11 +341,12 @@ test("bridge rejects an oversized task-graph request without breaking subsequent
   try {
     send(1, { type: "read_task_graph" });
     const oversizedReply = await collect(1);
-    assert.deepEqual(oversizedReply.map((event) => event.type), ["failure", "done"]);
-    const failure = oversizedReply[0];
-    assert.ok(failure?.type === "failure");
-    assert.equal(failure.code, "invalid_request");
-    assert.match(failure.message, /task graph is too large to send/u);
+    assert.deepEqual(oversizedReply.map((event) => event.type), ["task_graph", "done"]);
+    const snapshot = oversizedReply[0];
+    assert.ok(snapshot?.type === "task_graph");
+    assert.equal(snapshot.graph.omitted, 1);
+    assert.equal(snapshot.graph.omitted_work, 1);
+    assert.deepEqual(snapshot.graph.nodes, []);
 
     send(2, { type: "list_tasks" });
     const followUp = await collect(2);

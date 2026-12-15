@@ -1018,21 +1018,23 @@ impl Coordinator {
     }
 
     async fn triaging(&self) -> bool {
-        self.request(RuntimeCommand::ReadTaskGraph)
-            .await
-            .into_iter()
-            .any(|event| match event {
-                RuntimeEventKind::TaskGraph { graph } => graph.nodes.iter().any(|node| {
-                    matches!(
-                        node.kind,
-                        TaskGraphKind::Generation | TaskGraphKind::Tool { .. }
-                    ) && graph.conversations.iter().any(|conversation| {
-                        conversation.conversation_id == node.conversation_id
-                            && matches!(conversation.actor, TaskGraphActor::Other)
-                    })
-                }),
-                _ => false,
-            })
+        self.request(RuntimeCommand::ReadTaskGraph {
+            graph_version: None,
+        })
+        .await
+        .into_iter()
+        .any(|event| match event {
+            RuntimeEventKind::TaskGraph { graph } => graph.nodes.iter().any(|node| {
+                matches!(
+                    node.kind,
+                    TaskGraphKind::Generation | TaskGraphKind::Tool { .. }
+                ) && graph.conversations.iter().any(|conversation| {
+                    conversation.conversation_id == node.conversation_id
+                        && matches!(conversation.actor, TaskGraphActor::Other)
+                })
+            }),
+            _ => false,
+        })
     }
 
     async fn mail_state(&self) -> Option<SourceState> {

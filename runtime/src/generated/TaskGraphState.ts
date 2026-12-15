@@ -2,4 +2,4 @@
 import type { TaskGraphJoinPolicy } from "./TaskGraphJoinPolicy.js";
 import type { TaskGraphOutcome } from "./TaskGraphOutcome.js";
 
-export type TaskGraphState = { "status": "pending", phase: string, } | { "status": "running", phase: string, } | { "status": "waiting", phase: string, on: number[], policy: TaskGraphJoinPolicy, } | { "status": "sleeping", phase: string, until: number, } | { "status": "completing", outcome: TaskGraphOutcome, };
+export type TaskGraphState = { "status": "pending", phase: string, } | { "status": "running", phase: string, } | { "status": "waiting", phase: string, on: number[], policy: TaskGraphJoinPolicy, } | { "status": "sleeping", phase: string, until: number, } | { "status": "waiting_signal", phase: string, until?: number, } | { "status": "completing", outcome: TaskGraphOutcome, };

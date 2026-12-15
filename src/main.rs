@@ -1363,7 +1363,9 @@ async fn run(
         },
         Action::Tasks { command } => match command {
             TasksAction::List => RuntimeCommand::ListTasks,
-            TasksAction::Graph => RuntimeCommand::ReadTaskGraph,
+            TasksAction::Graph => RuntimeCommand::ReadTaskGraph {
+                graph_version: None,
+            },
             TasksAction::Search { query } => RuntimeCommand::SearchTasks { query },
             TasksAction::Read { task_id } => RuntimeCommand::ReadTask { task_id },
             TasksAction::Send {
@@ -2275,7 +2277,14 @@ async fn read_task_graph_watch(
     mut graph: impl FnMut(agent_cli::protocol::TaskGraphSnapshot) -> Result<()>,
 ) -> Result<(WorkStream, Option<String>)> {
     let lost = |reason: String| Ok((WorkStream::Lost, Some(reason)));
-    if let Err(error) = write_command(&mut *wire.writer, &RuntimeCommand::WatchTaskGraph).await {
+    if let Err(error) = write_command(
+        &mut *wire.writer,
+        &RuntimeCommand::WatchTaskGraph {
+            graph_version: None,
+        },
+    )
+    .await
+    {
         return lost(format!("Live active work updates unavailable: {error}"));
     }
     let mut reader = FrameReader::new(BufReader::new(wire.reader));
@@ -6834,6 +6843,8 @@ mod tests {
         }
         let snapshot = |omitted| RuntimeEventKind::TaskGraph {
             graph: TaskGraphSnapshot {
+                graph_version: None,
+                omitted_work: None,
                 nodes: vec![],
                 conversations: vec![],
                 omitted,
@@ -7113,11 +7124,16 @@ mod tests {
             })
         ));
         assert_eq!(
-            serde_json::to_string(&RuntimeCommand::ReadTaskGraph).unwrap(),
+            serde_json::to_string(&RuntimeCommand::ReadTaskGraph {
+                graph_version: None
+            })
+            .unwrap(),
             r#"{"type":"read_task_graph"}"#
         );
         assert_eq!(
-            RequestLifecycle::for_command(&RuntimeCommand::ReadTaskGraph),
+            RequestLifecycle::for_command(&RuntimeCommand::ReadTaskGraph {
+                graph_version: None
+            }),
             Some(RequestLifecycle::Once)
         );
     }

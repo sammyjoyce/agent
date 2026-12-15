@@ -112,7 +112,12 @@ impl WorkPanel {
             running: 0,
             waiting_owner: 0,
             waiting_external: 0,
-            omitted: usize::try_from(snapshot.omitted).unwrap_or(usize::MAX),
+            omitted: usize::try_from(
+                snapshot
+                    .omitted
+                    .saturating_add(snapshot.omitted_work.unwrap_or(0)),
+            )
+            .unwrap_or(usize::MAX),
         };
         for item in self.visible_items(snapshot) {
             match item.status {
@@ -298,7 +303,7 @@ impl WorkPanel {
             )];
         };
         let work: Vec<&ActiveWorkItem> = self.visible_items(snapshot).collect();
-        if work.is_empty() && snapshot.omitted == 0 {
+        if work.is_empty() && snapshot.omitted == 0 && snapshot.omitted_work.unwrap_or(0) == 0 {
             return vec![Line::styled("No running or waiting work.", dim)];
         }
 
@@ -340,11 +345,14 @@ impl WorkPanel {
             }
             lines.push(Line::styled(
                 format!(
-                    "+{} additional nested tasks omitted by snapshot bound (run `beep-boop tasks list` to inspect all)",
+                    "+{} live tasks not shown. Run `beep-boop tasks list` to inspect tasks.",
                     snapshot.omitted
                 ),
                 dim,
             ));
+        }
+        if let Some(count) = snapshot.omitted_work.filter(|n| *n > 0) {
+            lines.push(Line::styled(format!("+{count} work rows not shown."), dim));
         }
         lines
     }
@@ -495,6 +503,8 @@ mod tests {
         assert!(panel.footer_spans().is_empty());
 
         panel.set_graph(TaskGraphSnapshot {
+            graph_version: None,
+            omitted_work: None,
             nodes: vec![],
             conversations: vec![],
             omitted: 3,
@@ -600,10 +610,7 @@ mod tests {
             rendered.contains("[Side chat: morning-brief]"),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("+3 additional nested tasks omitted"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("+3 live tasks not shown"), "{rendered}");
 
         assert!(panel.input(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
         assert!(!panel.is_open());
@@ -614,6 +621,8 @@ mod tests {
         let mut panel = WorkPanel::default();
         panel.set_current_conversation("1".into());
         panel.set_graph(TaskGraphSnapshot {
+            graph_version: None,
+            omitted_work: None,
             nodes: vec![],
             conversations: vec![],
             omitted: 0,
@@ -685,6 +694,8 @@ mod tests {
         // stays visible while viewing the parent conversation.
         panel.set_current_conversation("10".into());
         panel.set_graph(TaskGraphSnapshot {
+            graph_version: None,
+            omitted_work: None,
             nodes: vec![],
             conversations: vec![],
             omitted: 0,
@@ -718,6 +729,8 @@ mod tests {
         // When only the currently viewed chat is active, the footer stays empty.
         panel.set_current_conversation("1".into());
         panel.set_graph(TaskGraphSnapshot {
+            graph_version: None,
+            omitted_work: None,
             nodes: vec![],
             conversations: vec![],
             omitted: 0,
@@ -743,6 +756,8 @@ mod tests {
 
     fn one_running_task() -> TaskGraphSnapshot {
         TaskGraphSnapshot {
+            graph_version: None,
+            omitted_work: None,
             nodes: vec![],
             conversations: vec![],
             omitted: 0,

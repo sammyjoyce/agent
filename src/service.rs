@@ -1151,6 +1151,7 @@ mod tests {
                     input_ids: vec![],
                     source_status,
                     task_graph: None,
+                    graph_version: None,
                 },
             };
             write_frame(&mut socket, &command).await.unwrap();
@@ -1184,6 +1185,7 @@ mod tests {
             &RuntimeCommand::ObserveMain {
                 input_ids: vec![],
                 task_graph: None,
+                graph_version: None,
             },
         )
         .await
@@ -1481,6 +1483,7 @@ mod tests {
                 input_ids: vec![],
                 source_status: None,
                 task_graph: None,
+                graph_version: None,
             })
         };
         let plain = exchange(service.client().await, &[observe()], false).await;
@@ -2518,6 +2521,7 @@ mod tests {
                     input_ids: vec![],
                     source_status: None,
                     task_graph: None,
+                    graph_version: None,
                 },
             },
         )
@@ -2824,7 +2828,11 @@ mod tests {
         let state = dir.path().join("state");
         let service = BoundaryService::start(state, None).await;
 
-        let events = service.request_events(NativeRequest::TaskGraph).await;
+        let events = service
+            .request_events(NativeRequest::TaskGraph {
+                graph_version: None,
+            })
+            .await;
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], NativeEvent::TaskGraph { .. }));
         assert!(matches!(events[1], NativeEvent::Done));

@@ -1915,18 +1915,31 @@ public struct NativeRequestAttachment: Codable, Sendable, Equatable {
 }
 
 public struct NativeRequestObserve: Codable, Sendable, Equatable {
+    public var `graphVersion`: Int?
     public var `inputIds`: [String]
     public var `sourceStatus`: Bool?
     public var `taskGraph`: Bool?
-    public init(`inputIds`: [String], `sourceStatus`: Bool? = nil, `taskGraph`: Bool? = nil) {
+    public init(`graphVersion`: Int? = nil, `inputIds`: [String], `sourceStatus`: Bool? = nil, `taskGraph`: Bool? = nil) {
+        self.`graphVersion` = `graphVersion`
         self.`inputIds` = `inputIds`
         self.`sourceStatus` = `sourceStatus`
         self.`taskGraph` = `taskGraph`
     }
     enum CodingKeys: String, CodingKey {
+        case `graphVersion` = "graph_version"
         case `inputIds` = "input_ids"
         case `sourceStatus` = "source_status"
         case `taskGraph` = "task_graph"
+    }
+}
+
+public struct NativeRequestTaskGraph: Codable, Sendable, Equatable {
+    public var `graphVersion`: Int?
+    public init(`graphVersion`: Int? = nil) {
+        self.`graphVersion` = `graphVersion`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `graphVersion` = "graph_version"
     }
 }
 
@@ -2208,7 +2221,7 @@ public struct NativeRequestDreamsApply: Codable, Sendable, Equatable {
 public enum NativeRequest: Codable, Sendable, Equatable {
     case `attachment`(NativeRequestAttachment)
     case `observe`(NativeRequestObserve)
-    case `taskGraph`
+    case `taskGraph`(NativeRequestTaskGraph)
     case `submit`(NativeRequestSubmit)
     case `history`(NativeRequestHistory)
     case `jobs`(NativeRequestJobs)
@@ -2236,7 +2249,7 @@ public enum NativeRequest: Codable, Sendable, Equatable {
         switch tag {
         case "attachment": self = .`attachment`(try NativeRequestAttachment(from: decoder))
         case "observe": self = .`observe`(try NativeRequestObserve(from: decoder))
-        case "task_graph": self = .`taskGraph`
+        case "task_graph": self = .`taskGraph`(try NativeRequestTaskGraph(from: decoder))
         case "submit": self = .`submit`(try NativeRequestSubmit(from: decoder))
         case "history": self = .`history`(try NativeRequestHistory(from: decoder))
         case "jobs": self = .`jobs`(try NativeRequestJobs(from: decoder))
@@ -2270,8 +2283,9 @@ public enum NativeRequest: Codable, Sendable, Equatable {
         case .`observe`(let value):
             try tag.encode("observe", forKey: .type)
             try value.encode(to: encoder)
-        case .`taskGraph`:
+        case .`taskGraph`(let value):
             try tag.encode("task_graph", forKey: .type)
+            try value.encode(to: encoder)
         case .`submit`(let value):
             try tag.encode("submit", forKey: .type)
             try value.encode(to: encoder)
@@ -3036,6 +3050,7 @@ public struct TaskGraphConversation: Codable, Sendable, Equatable {
 public enum TaskGraphJoinPolicy: String, Codable, Sendable, Equatable {
     case `failFast` = "fail_fast"
     case `allSettled` = "all_settled"
+    case `any` = "any"
 }
 
 public struct TaskGraphKindTool: Codable, Sendable, Equatable {
@@ -3150,19 +3165,25 @@ public struct TaskGraphSidechat: Codable, Sendable, Equatable {
 
 public struct TaskGraphSnapshot: Codable, Sendable, Equatable {
     public var `conversations`: [TaskGraphConversation]
+    public var `graphVersion`: Int?
     public var `nodes`: [TaskGraphNode]
     public var `omitted`: Int
+    public var `omittedWork`: Int?
     public var `work`: [ActiveWorkItem]
-    public init(`conversations`: [TaskGraphConversation], `nodes`: [TaskGraphNode], `omitted`: Int, `work`: [ActiveWorkItem]) {
+    public init(`conversations`: [TaskGraphConversation], `graphVersion`: Int? = nil, `nodes`: [TaskGraphNode], `omitted`: Int, `omittedWork`: Int? = nil, `work`: [ActiveWorkItem]) {
         self.`conversations` = `conversations`
+        self.`graphVersion` = `graphVersion`
         self.`nodes` = `nodes`
         self.`omitted` = `omitted`
+        self.`omittedWork` = `omittedWork`
         self.`work` = `work`
     }
     enum CodingKeys: String, CodingKey {
         case `conversations` = "conversations"
+        case `graphVersion` = "graph_version"
         case `nodes` = "nodes"
         case `omitted` = "omitted"
+        case `omittedWork` = "omitted_work"
         case `work` = "work"
     }
 }
@@ -3216,6 +3237,19 @@ public struct TaskGraphStateSleeping: Codable, Sendable, Equatable {
     }
 }
 
+public struct TaskGraphStateWaitingSignal: Codable, Sendable, Equatable {
+    public var `phase`: String
+    public var `until`: Double?
+    public init(`phase`: String, `until`: Double? = nil) {
+        self.`phase` = `phase`
+        self.`until` = `until`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `phase` = "phase"
+        case `until` = "until"
+    }
+}
+
 public struct TaskGraphStateCompleting: Codable, Sendable, Equatable {
     public var `outcome`: TaskGraphOutcome
     public init(`outcome`: TaskGraphOutcome) {
@@ -3231,6 +3265,7 @@ public enum TaskGraphState: Codable, Sendable, Equatable {
     case `running`(TaskGraphStateRunning)
     case `waiting`(TaskGraphStateWaiting)
     case `sleeping`(TaskGraphStateSleeping)
+    case `waitingSignal`(TaskGraphStateWaitingSignal)
     case `completing`(TaskGraphStateCompleting)
     enum CodingKeys: String, CodingKey { case status }
     public init(from decoder: any Decoder) throws {
@@ -3240,6 +3275,7 @@ public enum TaskGraphState: Codable, Sendable, Equatable {
         case "running": self = .`running`(try TaskGraphStateRunning(from: decoder))
         case "waiting": self = .`waiting`(try TaskGraphStateWaiting(from: decoder))
         case "sleeping": self = .`sleeping`(try TaskGraphStateSleeping(from: decoder))
+        case "waiting_signal": self = .`waitingSignal`(try TaskGraphStateWaitingSignal(from: decoder))
         case "completing": self = .`completing`(try TaskGraphStateCompleting(from: decoder))
         default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unsupported protocol event: \(tag)"))
         }
@@ -3258,6 +3294,9 @@ public enum TaskGraphState: Codable, Sendable, Equatable {
             try value.encode(to: encoder)
         case .`sleeping`(let value):
             try tag.encode("sleeping", forKey: .status)
+            try value.encode(to: encoder)
+        case .`waitingSignal`(let value):
+            try tag.encode("waiting_signal", forKey: .status)
             try value.encode(to: encoder)
         case .`completing`(let value):
             try tag.encode("completing", forKey: .status)
