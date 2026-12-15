@@ -578,6 +578,8 @@ mod tests {
         assert!(store.applied(&night).unwrap().is_none());
 
         assert!(agent_cli::backup::release(&state).unwrap().was_held);
+        assert!(state.join("coding-quarantine").is_file());
+        assert!(!state.join("coordinator-id").exists());
         apply().await.unwrap();
         assert_eq!(git(&repository, &["rev-parse", "HEAD~1"]), head);
         assert_eq!(git(&repository, &["status", "--porcelain"]), "");

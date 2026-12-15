@@ -210,8 +210,11 @@ pub(crate) fn release_locked(_lock: &WriterLock, state: &Path) -> Result<Release
     let state_dir = std::path::absolute(state)?;
     if restore_hold_present(state) {
         if !hold_present(state, CODING_QUARANTINE) {
-            let id = CoordinatorId::read(state)?.context("Restored store has no coordinator-id")?;
-            write_private(&state.join(CODING_QUARANTINE), id.to_string().as_bytes())?;
+            let marker = match CoordinatorId::read(state)? {
+                Some(id) => id.to_string(),
+                None => "unidentified-restore".to_owned(),
+            };
+            write_private(&state.join(CODING_QUARANTINE), marker.as_bytes())?;
         }
         sync_directory(state)?;
     }
