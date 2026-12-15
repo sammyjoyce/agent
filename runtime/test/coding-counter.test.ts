@@ -10,6 +10,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { protectOutside } from "../src/coding/admission.js";
 import { recordCodingFact } from "../src/coding/facts.js";
 import { assignmentIn, codingClaims, codingDigest, CodingError, parseCoding, retainOperationIn } from "../src/coding/records.js";
+import { beginCodingDrain } from "../src/coding/scopes.js";
 import { recoverAborted } from "../src/coding/supervisor.js";
 import type { CodingScope } from "../src/generated/CodingScope.js";
 import type { EffectReceipt } from "../src/generated/EffectReceipt.js";
@@ -107,6 +108,27 @@ for (const epoch of [1, null]) {
     } finally { await reopened.close(); }
   });
 }
+
+test("a drained scope cannot regain permission when a grant appears on reopen", async t => {
+  const directory = await sandbox(t);
+  const route = counterRoute(null);
+  const { input, assignmentId } = counterPlan(route);
+  const original = await openCoding(directory);
+  try {
+    await original.admit(input);
+    await original.parked(assignmentId);
+    const member = input.assignments[0]; assert.ok(member);
+    await beginCodingDrain(original.tasks, original.authority, member.scopes);
+  } finally { await original.close(); }
+  const next = await counterFixture(directory, { route });
+  try {
+    next.clock.advance(600_001);
+    next.session.resume();
+    await next.parked(assignmentId, 1, 2);
+    assert.deepEqual(next.log().events, []);
+    assert.deepEqual((await next.assignment(assignmentId)).operationKeys, []);
+  } finally { await next.close(); }
+});
 
 test("the ordinary supervisor cannot turn a matching request into authority", async t => {
   const directory = await sandbox(t);
@@ -227,7 +249,7 @@ for (const invalidation of ["stop", "activation", "revision", "drain", "budget",
   });
 }
 
-for (const reason of ["expired", "changed-route", "revoked", "stopped", "gate-refused"]) {
+for (const reason of ["expired", "changed-route", "revoked", "stopped", "draining", "gate-refused"]) {
   test(`an Apply ${reason} while awaiting confirmation cannot pass the handoff`, async t => {
     const directory = await sandbox(t);
     const waiting = deferred<void>(), release = deferred<void>();
@@ -240,6 +262,10 @@ for (const reason of ["expired", "changed-route", "revoked", "stopped", "gate-re
     if (reason === "changed-route") app.route.connection_id = randomUUID();
     if (reason === "revoked") app.revoke();
     if (reason === "expired") app.clock.advance(10_000);
+    if (reason === "draining") {
+      const member = app.input.assignments[0]; assert.ok(member);
+      await beginCodingDrain(app.tasks, app.authority, member.scopes);
+    }
     if (reason === "stopped") await app.session.commit(async tx => {
       const saved = await app.tasks.codingIn(tx, app.parentId); assert.ok(saved);
       saved.parent.stopped = true;

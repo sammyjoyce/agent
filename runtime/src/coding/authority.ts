@@ -34,7 +34,9 @@ async function quarantined(directory: string): Promise<boolean> {
 
 /** Reader compatibility permits local supervision, never an external effect or a grant. */
 export class CodingAuthority {
-  private constructor(private readonly tasks: TaskStore, private readonly access: Access) {}
+  private constructor(private readonly tasks: TaskStore, private readonly access: Access, readonly now: () => number) {}
+
+  get held() { return this.access.kind === "held"; }
 
   requireSupervisor(tasks: TaskStore): ReconcileTask {
     if (this.tasks !== tasks) throw new CodingError("Coding authority belongs to another session");
@@ -65,7 +67,7 @@ export class CodingAuthority {
       if (access.kind === "held") installed.unregisterSupervisor();
       const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
       const tasks = new TaskStore(harness, inference);
-      authority = new CodingAuthority(tasks, access);
+      authority = new CodingAuthority(tasks, access, options.now ?? Date.now);
       if (access.kind === "compatible") channel = counter?.(tasks);
       return { harness, tasks, authority };
     } catch (error) {

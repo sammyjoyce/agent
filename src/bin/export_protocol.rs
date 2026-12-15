@@ -76,6 +76,11 @@ fn main() -> Result<()> {
         output.join("event.schema.json"),
         serde_json::to_string_pretty(&schema_for!(RuntimeEvent))?,
     )?;
+    let commands = swift::native_schema::<agent_cli::native::NativeCommand>(
+        "/$defs/NativeRequest/oneOf",
+        "coding",
+    )?;
+    let events = swift::native_schema::<agent_cli::native::NativeEvent>("/oneOf", "coding_result")?;
     let native =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ios/Sources/AgentCore/Generated.swift");
     fs::create_dir_all(
@@ -86,8 +91,8 @@ fn main() -> Result<()> {
     fs::write(
         native,
         swift::generate(&[
-            serde_json::to_value(schema_for!(agent_cli::native::NativeCommand))?,
-            serde_json::to_value(schema_for!(agent_cli::native::NativeEvent))?,
+            commands.clone(),
+            events.clone(),
             serde_json::to_value(schema_for!(agent_cli::notifications::NotificationTarget))?,
             serde_json::to_value(schema_for!(agent_cli::protocol::TaskRecord))?,
         ])? + &format!(
@@ -208,8 +213,7 @@ fn main() -> Result<()> {
         fixtures.join("source-providers.json"),
         serde_json::to_string_pretty(&agent_cli::sources::SourceConfig::providers()?)? + "\n",
     )?;
-    let schema = serde_json::to_value(schema_for!(agent_cli::native::NativeEvent))?;
-    let events = swift::samples(&schema, &schema)?
+    let events = swift::samples(&events, &events)?
         .into_iter()
         .map(|value| {
             let event: agent_cli::native::NativeEvent = serde_json::from_value(value)?;
@@ -217,8 +221,7 @@ fn main() -> Result<()> {
         })
         .collect::<std::result::Result<Vec<_>, serde_json::Error>>()?;
     fs::write(fixtures.join("events.ndjson"), events.join("\n") + "\n")?;
-    let schema = serde_json::to_value(schema_for!(agent_cli::native::NativeCommand))?;
-    let commands = swift::samples(&schema, &schema)?
+    let commands = swift::samples(&commands, &commands)?
         .into_iter()
         .map(|value| {
             let command: agent_cli::native::NativeCommand = serde_json::from_value(value)?;

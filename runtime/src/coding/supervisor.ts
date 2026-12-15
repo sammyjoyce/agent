@@ -8,6 +8,7 @@ import type { TaskStore } from "../tasks.js";
 import { seedMember } from "./admission.js";
 import type { CodingAuthority } from "./authority.js";
 import { actCounter, nextCounterIn, settleCounterIn, type CounterAccess } from "./counter.js";
+import { reconcileDecisions } from "./decision-state.js";
 import { codingChanged } from "./facts.js";
 import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, codingSupervisorVersion, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
 
@@ -93,6 +94,7 @@ export async function recoverAborted(tasks: TaskStore, authority: CodingAuthorit
 function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingParent, now: number): Next {
   const route = assignment.route;
   if (route.type !== "current") return retired;
+  reconcileDecisions(parent, assignment, now);
   const last = assignment.lastCompleteInspection;
   const full = last === undefined || now < last || now >= last + backstop ? now : last;
   assignment.lastCompleteInspection = full;
@@ -101,6 +103,9 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
   if (deadline !== undefined && deadline > now) until = Math.min(until, deadline);
   for (const fact of assignment.facts) {
     if (fact.deadline !== undefined && fact.deadline > now) until = Math.min(until, fact.deadline);
+  }
+  for (const decision of assignment.decisions ?? []) {
+    if (!decision.closed && !decision.answer && decision.offer.expiresAt > now) until = Math.min(until, decision.offer.expiresAt);
   }
   assignment.processedRev = assignment.factRev;
   route.arm = assignment.supervisorGeneration + ":" + ++route.ordinal;
@@ -201,11 +206,13 @@ export function installCodingSupervisor(registry: Registry, binding?: {
     },
     abort: async (task, runtime, context) => {
       await runtime.commit(async tx => {
-        bound().requireTasks();
+        const tasks = bound().requireTasks();
         const assignment = await currentIn(tx, task);
         if (assignment) {
+          const parent = await parentIn(tx, tasks, assignment, task.conversationId);
           assignment.route = { type: "aborted", previousTaskId: task.id };
           assignment.desired = "drain";
+          reconcileDecisions(parent, assignment, runtime.now());
         }
         return { status: "terminal", outcome: { status: "aborted" } };
       }, context);

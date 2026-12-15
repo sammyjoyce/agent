@@ -1,0 +1,115 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { AssistantEntry } from "@earendil-works/pi-durable";
+import type { CodingAssignment } from "../generated/CodingAssignment.js";
+import type { CodingParent } from "../generated/CodingParent.js";
+import type { CodingCondition } from "../generated/CodingCondition.js";
+import type { CodingHandoff } from "../generated/CodingHandoff.js";
+import type { CodingHandoffState } from "../generated/CodingHandoffState.js";
+import type { CodingNextStep } from "../generated/CodingNextStep.js";
+import type { CodingVerifiedResult } from "../generated/CodingVerifiedResult.js";
+import type { TaskInput } from "../generated/TaskInput.js";
+import type { TaskStore } from "../tasks.js";
+import type { CodingAuthority } from "./authority.js";
+import { assignmentIn, codingDigest, CodingError, parseCoding } from "./records.js";
+
+type Change = { condition: CodingCondition; state: Exclude<CodingHandoffState, { type: "admitted" }> };
+const instructions = {
+  draftReply: "Draft a reply in the original conversation. Do not send it.",
+  summarize: "Summarize the verified result in the original conversation.",
+} satisfies Record<CodingNextStep, string>;
+
+function handoffInputId(condition: CodingCondition, result: CodingVerifiedResult): string {
+  return "coding:" + codingDigest(["agent.coding.delivery", 1, condition, result.resultId]);
+}
+
+export function linkedHandoff(parent: CodingParent, producer: CodingAssignment, { condition, state }: CodingHandoff): boolean {
+  if (parent.mode !== "mixed" || parent.objectiveId !== condition.parentId || producer.id !== condition.producerId ||
+      producer.parentId !== parent.objectiveId || condition.revision > parent.revision || condition.activation > parent.activation ||
+      condition.writerGeneration > producer.writerGeneration) return false;
+  if (state.type === "armed") return true;
+  return producer.proofRefs.includes(state.result.resultId) && parent.acceptedEvidence.includes(state.result.resultId) &&
+    (state.type !== "admitted" || state.inputId === handoffInputId(condition, state.result));
+}
+
+function advance(handoff: CodingHandoff, change: Change["state"]): TaskInput | undefined {
+  const { state, condition } = handoff;
+  function admit(next: CodingNextStep, result: CodingVerifiedResult): TaskInput {
+    const inputId = handoffInputId(condition, result);
+    handoff.state = { type: "admitted", next, result, inputId };
+    return { id: inputId, mode: "follow_up", content: "Verified artifact sha256:" + result.artifactDigest + ". " + instructions[next] };
+  }
+  if (change.type === "armed") {
+    if (state.type === "verified") return admit(change.next, state.result);
+    if (state.next !== change.next) throw new CodingError("Conflicting next step for coding result");
+  } else {
+    if (state.type === "armed") return admit(state.next, change.result);
+    if (codingDigest(state.result) !== codingDigest(change.result)) throw new CodingError("Conflicting verified coding result");
+  }
+  return undefined;
+}
+
+export async function recordHandoff(tasks: TaskStore, authority: CodingAuthority, event: Change): Promise<void> {
+  authority.requireSupervisor(tasks);
+  const change = parseCoding("handoff", structuredClone(event));
+  const { condition, state } = change;
+  if (state.type === "admitted") throw new CodingError("Only the native outbox can admit a coding result");
+  const { parentId, producerId } = condition;
+  const queued = await tasks.admitWith(parentId, async tx => {
+    authority.requireSupervisor(tasks);
+    const saved = await tasks.codingIn(tx, parentId);
+    const recipient = await tasks.findIn(tx, parentId);
+    if (!saved || !recipient || recipient.state.state === "resolved" || recipient.delivery_conversation_id !== condition.destination) {
+      throw new CodingError("Coding delivery has no current recipient");
+    }
+    const { parent, conversationId } = saved;
+    const producer = await assignmentIn(tx, producerId);
+    const member = parent.assignments.find(item => item.id === producerId);
+    if (!member || parent.mode !== "mixed" || parent.stopped || parent.seeded !== parent.assignments.length ||
+        parent.activation !== condition.activation || parent.revision !== condition.revision || parent.grantRef !== condition.grantRef ||
+        parent.cause.principal !== condition.principal || parent.destination !== condition.destination || parent.isolation !== condition.isolation ||
+        producer.parentId !== parentId || producer.revision !== condition.revision || producer.writerGeneration !== condition.writerGeneration || producer.desired !== "inspect" ||
+        producer.route.type !== "current" || producer.incomplete || member.spec.predicate !== condition.predicate || member.spec.subject !== condition.subject) {
+      throw new CodingError("Stale or unauthorized coding handoff");
+    }
+    const key = codingDigest(condition);
+    const prior = parent.handoffs?.find(item => codingDigest(item.condition) === key);
+    if (prior && !linkedHandoff(parent, producer, prior)) throw new CodingError("Missing coding handoff evidence");
+    if (state.type === "verified" && (!prior || prior.state.type === "armed")) {
+      if (parent.acceptedEvidence.includes(state.result.resultId)) throw new CodingError("Coding result already belongs to another condition");
+      parent.acceptedEvidence.push(state.result.resultId);
+      producer.proofRefs.push(state.result.resultId);
+      parseCoding("assignment", producer);
+    }
+    const input = prior === undefined ? undefined : advance(prior, state);
+    if (!prior) {
+      if (parent.handoffs) parent.handoffs.push(change);
+      else parent.handoffs = [change];
+    }
+    parseCoding("parent", parent);
+    if (!input) return { value: false };
+    if (recipient.pending.some(item => item.id === input.id) || await tx.submissionByRequest(conversationId, input.id)) {
+      throw new CodingError("Coding continuation collides with existing input");
+    }
+    return { value: true, input };
+  });
+  if (queued) await tasks.ensureActor({ task_id: parentId });
+}
+
+export async function handoffStatus(tasks: TaskStore, condition: CodingCondition) {
+  return tasks.session.commit(async tx => {
+    const saved = await tasks.codingIn(tx, condition.parentId);
+    const handoff = saved?.parent.handoffs?.find(item => codingDigest(item.condition) === codingDigest(condition));
+    if (!saved || !handoff) throw new CodingError("Unknown coding handoff");
+    const { state } = handoff;
+    if (state.type !== "admitted") return state.type;
+    const record = await tx.submissionByRequest(saved.conversationId, state.inputId);
+    if (!record) {
+      const task = await tasks.findIn(tx, condition.parentId);
+      return task?.pending.some(item => item.id === state.inputId) ? "pending" : "unknown";
+    }
+    if (record.type !== "input") throw new CodingError("Coding continuation is not a native input");
+    if (record.status !== "done") return record.status;
+    const answer = await tx.entry(AssistantEntry, record.answer);
+    return answer?.model?.some(message => message.role === "assistant") ? "answered" : "unknown";
+  }, BACKGROUND_CONTEXT);
+}

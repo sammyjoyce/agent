@@ -3,6 +3,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Type } from "typebox";
 import { defineDoc, defineDocFamily, defineExtension, defineTool, LiveDoc, ROOT_CONVERSATION_ID, type Conversation,
   type ConversationId, type Extension, type Harness, type TaskId, type TaskInspection, type Tx, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { admitChangeIn, afterChangeCommit } from "./coding/admission.js";
+import { CodingError } from "./coding/records.js";
+import { resolveSource, verifyWebhook, type CodingSourceIntake, type CodingSourceReceipt, type SignedWebhook,
+  type SourceFinding, type VerifiedWebhook, type WebhookPolicy } from "./coding/source-intake.js";
 import type { SourceBatch } from "./generated/SourceBatch.js";
 import type { SourceCheckpoint } from "./generated/SourceCheckpoint.js";
 import type { SourceCoverage } from "./generated/SourceCoverage.js";
@@ -22,7 +26,9 @@ import { PartitionedRecords } from "./partitioned-records.js";
 import { watchDerived } from "./watch-derived.js";
 
 type Decision = { type: "task"; task_id: string } | { type: "dismissed"; reason: string };
-type StoredEvent = { key: string; event: SourceEvent; decision: Decision | null; outcome?: TaskOutcome; occurred_at?: number };
+type StoredEvent = { key: string; event: SourceEvent; decision: Decision | CodingSourceReceipt | null; outcome?: TaskOutcome; occurred_at?: number };
+type PendingFinding = { recordKey: string; finding: SourceFinding };
+type SourcePage = { new_events: number; coverage: SourceCoverage; work: PendingFinding[] };
 type DueTask = { id: string; next_check: string };
 type TriageWork = { id: string; events: string[]; due: DueTask[]; attempt: number; content: string | null; model?: ModelSelection };
 type Journal = { sources: SourceState[]; events: StoredEvent[]; conversation_id: string | null; active: TriageWork | null;
@@ -41,7 +47,7 @@ type Control = Omit<Journal, "events"> & { initialized: boolean };
 const Control = defineDoc<Control>({ kind: "agent.source.control", scope: "session", version: 1,
   initial: () => ({ initialized: false, sources: [outcomeState()], conversation_id: null, active: null }), checkpointWhen: () => true });
 type PendingEvent = { key: string; occurred_at?: number; task_id?: string };
-const Pending = defineDocFamily<{ items: PendingEvent[] }, null>({ kind: "agent.source.pending", scope: "session", family: true, version: 1,
+const Pending = defineDocFamily<{ items: PendingEvent[]; coding?: string[] }, null>({ kind: "agent.source.pending", scope: "session", family: true, version: 1,
   initial: () => ({ items: [] }), checkpointWhen: () => false });
 const Related = defineDocFamily<{ keys: string[]; pendingParentResult?: boolean }, null>({ kind: "agent.source.related", scope: "session", family: true, version: 1,
   initial: () => ({ keys: [] }), checkpointWhen: () => false });
@@ -118,9 +124,14 @@ export class SourceJournal {
   private async indexIn(tx: Tx, record: StoredEvent, inserted = false): Promise<void> {
     const related = await tx.doc(Related, relatedKey(record), null);
     if (inserted || !related.keys.includes(record.key)) related.keys.push(record.key);
-    if (inserted && record.decision !== null) return;
+    if (inserted && record.decision !== null && record.decision.type !== "coding") return;
     const pending = await tx.doc(Pending, streamKey(record.event.source), null);
     const index = inserted ? -1 : pending.items.findIndex(item => item.key === record.key);
+    if (record.decision?.type === "coding") {
+      const position = pending.coding?.indexOf(record.key) ?? -1;
+      if (record.decision.status === "pending" && position < 0) (pending.coding ??= []).push(record.key);
+      if (record.decision.status !== "pending" && position >= 0) pending.coding?.splice(position, 1);
+    }
     if (record.decision !== null) { if (index >= 0) pending.items.splice(index, 1); }
     else if (index < 0) {
       const occurred_at = record.occurred_at ?? record.event.occurred_at;
@@ -142,6 +153,7 @@ export class SourceJournal {
   }
   /** Called inside the task mutation's transaction, never from a polling CLI. */
   async recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void> {
+    if (await this.tasks.isCodingOnlyIn(tx, outcome.task_id)) return;
     const journal = await tx.doc(Control);
     journal.initialized = true;
     const event: SourceEvent = { id: outcome.task_id + ":" + outcome.conversation_id,
@@ -260,7 +272,7 @@ export class SourceJournal {
     });
   }
   async events(options: { keys?: readonly string[]; provider?: string; account?: string; thread_id?: string;
-    query?: string; limit?: number; pending?: boolean } = {}): Promise<StoredEvent[]> {
+    query?: string; limit?: number; pending?: boolean } = {}, include?: "coding"): Promise<StoredEvent[]> {
     await this.prepare();
     const query = options.query?.toLocaleLowerCase();
     const selected: StoredEvent[] = [], limit = Math.min(100, Math.max(1, options.limit ?? 20));
@@ -286,103 +298,215 @@ export class SourceJournal {
       (options.provider === undefined || record.event.source.provider === options.provider) &&
       (options.account === undefined || record.event.source.account === options.account) &&
       (options.thread_id === undefined || record.event.source.thread_id === options.thread_id) &&
-      (options.pending !== true || record.decision === null) &&
+      (include === "coding" || record.decision?.type !== "coding") && (options.pending !== true || record.decision === null) &&
       (query === undefined || (record.event.title + " " + record.event.text).toLocaleLowerCase().includes(query))) {
       selected.push(record); if (selected.length === limit) break;
     }
     return selected;
   }
-  async admit(batch: SourceBatch, expected: SourceCheckpoint | null): Promise<{
-    new_events: number; checkpoint_advanced: boolean; state: SourceState;
-  }> {
-    await this.prepare();
+  async admit(batch: SourceBatch, expected: SourceCheckpoint | null) {
+    return this.admitPoll(batch, expected, undefined);
+  }
+  /** Internal filtered poll only. Never pass a caller-supplied page to a trusted resolver. */
+  async admitPoll(batch: SourceBatch, expected: SourceCheckpoint | null, intake: CodingSourceIntake | undefined) {
+    if (intake) { batch = structuredClone(batch); expected = structuredClone(expected); }
+    const result = await this.admitPage(batch, expected, intake);
+    const state = (await this.states()).find((state) => sameSource(state.source, batch.source));
+    if (state === undefined) throw new TaskError("Source admission lost its canonical state");
+    return { ...result, state };
+  }
+  async admitWebhook(intake: CodingSourceIntake, policy: WebhookPolicy, signed: SignedWebhook): Promise<void> {
+    const delivery = verifyWebhook(intake.source, policy, signed);
+    const { event } = delivery;
+    await this.admitPage({ source: { ...intake.source }, events: [event], coverage: { status: "complete" }, checkpoint: null },
+      null, intake, delivery);
+  }
+  private async admitPage(batch: SourceBatch, expected: SourceCheckpoint | null, intake?: CodingSourceIntake, delivery?: VerifiedWebhook) {
     if (batch.source.provider === OUTCOMES.provider) throw new TaskError("Task outcomes are admitted by the owned task lifecycle");
     for (const event of batch.events) {
       if (!sameSource(event.source, batch.source) || event.id.length === 0 || event.version.length === 0) {
         throw new TaskError("Source event identity does not match its account stream");
       }
+      if (!delivery && event.source.provider === "github" && event.id.startsWith("webhook:")) {
+        throw new TaskError("Webhook deliveries require a verified envelope");
+      }
       if (event.occurred_at !== undefined && (!Number.isSafeInteger(event.occurred_at) || event.occurred_at < 0)) {
         throw new TaskError("Source event time must be a nonnegative Unix millisecond timestamp");
       }
     }
-    const result = await this.session.commit(async (tx) => {
-      const journal = await tx.doc(Control);
-      journal.initialized = true;
-      let new_events = 0;
-      // Validate the whole page before changing originals or their decisions.
-      // A broken provider version must not put every source into global backoff.
-      const originals = new Map<string, SourceEvent>();
-      const records = new Map<string, StoredEvent>();
+    await this.prepare();
+    const plans = new Map<string, SourceFinding | undefined>();
+    if (intake) {
+      this.requireAccount(batch.source, intake);
+      if (delivery) {
+        const saved = await this.records.get(this.session, delivery.key);
+        if (saved) {
+          if (saved.decision?.type !== "coding" || !sameEvent(saved.event, delivery.event)) throw new CodingError("Conflicting webhook delivery");
+          if (saved.decision.status !== "pending") return { new_events: 0, checkpoint_advanced: false };
+        }
+      }
       for (const event of batch.events) {
-        for (const key of [eventKey(event), ...(event.legacy_version === undefined ? [] : [eventKey({ ...event, version: event.legacy_version })])]) {
-          const saved = await this.records.valueIn(tx, key);
-          if (saved !== undefined) records.set(key, saved);
-        }
+        const key = delivery?.key ?? eventKey(event);
+        if (!plans.has(key)) plans.set(key, await resolveSource(intake, event, delivery));
       }
-      const changed: string[] = [];
-      const conflict = batch.events.some((event) => {
-        const key = eventKey(event);
-        let original = originals.get(key);
-        if (original === undefined) {
-          const legacyVersion = event.legacy_version;
-          const legacyKey = legacyVersion === undefined ? undefined : eventKey({ ...event, version: legacyVersion });
-          const saved = records.get(key), legacyRecord = legacyKey === undefined ? undefined : records.get(legacyKey);
-          original = saved?.event;
-          const legacy = legacyRecord?.event;
-          // Upgrade a producer's version scheme without reopening an unchanged
-          // handled original. Exact current versions always take precedence.
-          const unchanged = saved === undefined && legacyVersion !== undefined && legacy !== undefined &&
-            sameEvent(legacy, { ...event, version: legacyVersion });
-          if (unchanged && legacyRecord !== undefined) records.set(key, legacyRecord);
+      await this.tasks.prepare();
+    }
+    return this.commitOneFindingAtATime(batch, expected, plans, intake, delivery);
+  }
+  private async commitOneFindingAtATime(batch: SourceBatch, expected: SourceCheckpoint | null,
+    plans: Map<string, SourceFinding | undefined>, intake?: CodingSourceIntake, delivery?: VerifiedWebhook) {
+    let pending: SourcePage | undefined;
+    for (let index = 0; ; index++) {
+      const step = await this.session.commit(async tx => {
+        if (intake) this.requireAccount(batch.source, intake);
+        const journal = await tx.doc(Control);
+        journal.initialized = true;
+        const previous = journal.sources.find(state => sameSource(state.source, batch.source));
+        const stale = !delivery && checkpoint(previous?.checkpoint) !== checkpoint(expected);
+        const page = pending ?? await this.pageIn(tx, journal, batch, plans, delivery);
+        const { new_events, work } = page;
+        let { coverage } = page;
+        if (stale) {
+          if (!previous) journal.sources.push({ source: batch.source, checkpoint: null,
+            coverage: { status: "unavailable", message: "The source cursor baseline changed; a current read is required" }, checked_at: Date.now() });
+          return { new_events, checkpoint_advanced: false };
         }
-        originals.set(key, event);
-        if (original === undefined || sameEvent(original, event)) return false;
-        if (original.source.thread_id !== event.source.thread_id) changed.push("thread_id");
-        if (original.title !== event.title) changed.push("title");
-        if (original.text !== event.text) changed.push("text");
-        return true;
-      });
-      for (const event of conflict ? [] : batch.events) {
-        const key = eventKey(event);
-        const saved = records.get(key);
-        if (saved !== undefined) {
-          // Enrich scheduling metadata without rewriting an admitted original.
-          if (saved.event.occurred_at === undefined && saved.occurred_at === undefined && event.occurred_at !== undefined) {
-            saved.occurred_at = event.occurred_at;
-            const pending = await tx.doc(Pending, streamKey(saved.event.source), null);
-            const position = pending.items.find(item => item.key === saved.key);
-            if (position !== undefined) position.occurred_at = event.occurred_at;
+        const next = work[index];
+        let stage;
+        if (intake && next && (coverage.status === "complete" || coverage.status === "more")) {
+          const { event, resolved } = next.finding;
+          if (intake.current(event, resolved) !== true) {
+            if (delivery) throw new CodingError("Webhook authorization is no longer current");
+            coverage = { status: "unavailable", message: "A source finding needs a current authorized observation" };
+          } else {
+            stage = await this.linkIn(tx, intake, next);
+            if (index + 1 < work.length) return { new_events, checkpoint_advanced: false, stage, pending: page };
           }
-        } else {
-          const record = await this.records.insertIn(tx, key, { key, event, decision: null });
-          await this.indexIn(tx, record.value, record.inserted); records.set(key, record.value); new_events += 1;
         }
+        if (delivery) return { new_events, checkpoint_advanced: false, stage };
+        if (batch.source.provider === "github" && (coverage.status === "complete" || coverage.status === "more") &&
+            (await tx.doc(Pending, streamKey(batch.source), null)).coding?.length) {
+          coverage = { status: "unavailable", message: "A source finding is awaiting authorized admission" };
+        }
+        const checkpoint_advanced = this.checkpointIn(journal, previous, batch, coverage);
+        return { new_events, checkpoint_advanced, stage };
+      }, BACKGROUND_CONTEXT);
+      if (step.stage) afterChangeCommit(this.tasks, step.stage);
+      if (!step.pending) return { new_events: step.new_events, checkpoint_advanced: step.checkpoint_advanced };
+      pending = step.pending;
+    }
+  }
+  private requireAccount(source: SourceKey, intake: CodingSourceIntake) {
+    if (this.session !== this.tasks.session || source.provider !== "github" || !source.account.trim() || !sameSource(source, intake.source)) {
+      throw new CodingError("Unexpected coding source account");
+    }
+    intake.authority.requireSupervisor(this.tasks);
+  }
+  private async linkIn(tx: Tx, intake: CodingSourceIntake, { recordKey, finding }: PendingFinding) {
+    const record = await this.records.valueIn(tx, recordKey);
+    const { key, binding, event, resolved } = finding;
+    if (record?.decision?.type !== "coding" || record.decision.key !== key || record.decision.binding !== binding) {
+      throw new CodingError("Source finding changed before admission");
+    }
+    if (record.decision.status !== "pending") return;
+    const stage = await admitChangeIn(tx, this.tasks, intake.authority, resolved.request, resolved.change);
+    if (intake.current(event, resolved) !== true) throw new CodingError("Source authorization changed during admission");
+    const match = stage.result.type === "replayed" ? stage.result.original : stage.result;
+    record.decision.status = match.type === "created" || match.type === "joined" ? "linked" : match.type;
+    await this.indexIn(tx, record);
+    return stage;
+  }
+  private async pageIn(tx: Tx, journal: Control, batch: SourceBatch, plans: Map<string, SourceFinding | undefined>,
+    delivery?: VerifiedWebhook): Promise<SourcePage> {
+    let new_events = 0;
+    // Validate the whole page before changing originals or their decisions.
+    // A broken provider version must not put every source into global backoff.
+    const originals = new Map<string, SourceEvent>();
+    const records = new Map<string, StoredEvent>();
+    for (const event of batch.events) {
+      for (const key of [delivery?.key ?? eventKey(event), ...(event.legacy_version === undefined ? [] : [eventKey({ ...event, version: event.legacy_version })])]) {
+        const saved = await this.records.valueIn(tx, key);
+        if (saved !== undefined) records.set(key, saved);
       }
-      const previous = journal.sources.find((state) => sameSource(state.source, batch.source));
-      const previousValue = checkpoint(previous?.checkpoint);
-      if (previousValue !== checkpoint(expected)) {
-        if (previous === undefined) journal.sources.push({ source: batch.source, checkpoint: null,
-          coverage: { status: "unavailable", message: "The source cursor baseline changed; a current read is required" }, checked_at: Date.now() });
-        return { new_events, checkpoint_advanced: false };
+    }
+    const changed: string[] = [];
+    const conflict = batch.events.some((event) => {
+      const key = delivery?.key ?? eventKey(event);
+      let original = originals.get(key);
+      if (original === undefined) {
+        const legacyVersion = event.legacy_version;
+        const legacyKey = legacyVersion === undefined ? undefined : eventKey({ ...event, version: legacyVersion });
+        const saved = records.get(key), legacyRecord = legacyKey === undefined ? undefined : records.get(legacyKey);
+        original = saved?.event;
+        const legacy = legacyRecord?.event;
+        // Upgrade a producer's version scheme without reopening an unchanged
+        // handled original. Exact current versions always take precedence.
+        const unchanged = saved === undefined && legacyVersion !== undefined && legacy !== undefined &&
+          sameEvent(legacy, { ...event, version: legacyVersion });
+        if (unchanged && legacyRecord !== undefined) records.set(key, legacyRecord);
       }
-      const coverage: SourceCoverage = conflict
-        ? { status: "unavailable", message: `Source content changed without a new version (${changed.join(", ")}); checkpoint retained.` }
-        : batch.coverage;
-      const complete = coverage.status === "complete" || coverage.status === "more";
-      const next = complete ? batch.checkpoint ?? previous?.checkpoint ?? null : previous?.checkpoint ?? null;
-      const checkedAt = Date.now();
-      const lastCompletedAt = coverage.status === "complete" ? checkedAt : previous?.last_completed_at;
-      const progress = complete ? batch.progress : previous?.progress;
-      const state: SourceState = { source: batch.source, checkpoint: next, coverage, checked_at: checkedAt,
-        ...(lastCompletedAt === undefined ? {} : { last_completed_at: lastCompletedAt }),
-        ...(progress === undefined ? {} : { progress }) };
-      if (previous === undefined) journal.sources.push(state);
-      else Object.assign(previous, state);
-      return { new_events, checkpoint_advanced: checkpoint(next) !== previousValue };
-    }, BACKGROUND_CONTEXT);
-    const state = (await this.states()).find((state) => sameSource(state.source, batch.source));
-    if (state === undefined) throw new TaskError("Source admission lost its canonical state");
-    return { ...result, state };
+      originals.set(key, event);
+      if (original === undefined || sameEvent(original, event)) return false;
+      if (original.source.thread_id !== event.source.thread_id) changed.push("thread_id");
+      if (original.title !== event.title) changed.push("title");
+      if (original.text !== event.text) changed.push("text");
+      return true;
+    });
+    if (conflict && delivery) throw new CodingError("Conflicting webhook delivery");
+    const work = new Map<string, PendingFinding>();
+    for (const event of conflict ? [] : batch.events) {
+      const key = delivery?.key ?? eventKey(event);
+      const saved = records.get(key), finding = plans.get(key);
+      let record: StoredEvent;
+      if (saved) {
+        record = saved;
+        // Enrich scheduling metadata without rewriting an admitted original.
+        if (saved.event.occurred_at === undefined && saved.occurred_at === undefined && event.occurred_at !== undefined) {
+          saved.occurred_at = event.occurred_at;
+          const pending = await tx.doc(Pending, streamKey(saved.event.source), null);
+          const position = pending.items.find(item => item.key === saved.key);
+          if (position !== undefined) position.occurred_at = event.occurred_at;
+        }
+      } else {
+        const slot = await this.records.insertIn(tx, key, { key, event, decision: null });
+        if (!slot.inserted) throw new TaskError("Source event index is incomplete");
+        record = slot.value;
+        records.set(key, record);
+        new_events++;
+      }
+      if (finding) {
+        const { key, binding } = finding;
+        if (record.decision?.type === "coding") {
+          if (record.decision.key !== key || record.decision.binding !== binding) throw new CodingError("Conflicting source finding");
+          if (record.decision.status !== "pending" || work.has(record.key)) continue;
+        } else {
+          if (record.decision !== null || journal.active?.events.includes(record.key)) {
+            throw new CodingError("Source finding already belongs to native triage");
+          }
+          record.decision = { type: "coding", key, binding, status: "pending" };
+        }
+        work.set(record.key, { recordKey: record.key, finding });
+      }
+      if (!saved || finding) await this.indexIn(tx, record, !saved);
+    }
+    const coverage: SourceCoverage = conflict
+      ? { status: "unavailable", message: `Source content changed without a new version (${changed.join(", ")}); checkpoint retained.` }
+      : batch.coverage;
+    return { coverage, new_events, work: [...work.values()] };
+  }
+  private checkpointIn(journal: Control, previous: SourceState | undefined, batch: SourceBatch, coverage: SourceCoverage) {
+    const complete = coverage.status === "complete" || coverage.status === "more";
+    const previousValue = checkpoint(previous?.checkpoint);
+    const next = complete ? batch.checkpoint ?? previous?.checkpoint ?? null : previous?.checkpoint ?? null;
+    const checkedAt = Date.now();
+    const lastCompletedAt = coverage.status === "complete" ? checkedAt : previous?.last_completed_at;
+    const progress = complete ? batch.progress : previous?.progress;
+    const state: SourceState = { source: batch.source, checkpoint: next, coverage, checked_at: checkedAt,
+      ...(lastCompletedAt === undefined ? {} : { last_completed_at: lastCompletedAt }),
+      ...(progress === undefined ? {} : { progress }) };
+    if (previous === undefined) journal.sources.push(state);
+    else Object.assign(previous, state);
+    return checkpoint(next) !== previousValue;
   }
   async retire(sources: readonly SourceKey[]): Promise<void> {
     if (sources.length === 0) return;
@@ -401,7 +525,7 @@ export class SourceJournal {
       const records: StoredEvent[] = [];
       for (const key of keys) {
         const record = await this.records.valueIn(tx, key);
-        if (record === undefined) throw new TaskError("Unknown source event");
+        if (record === undefined || record.decision?.type === "coding") throw new TaskError("Unknown source event");
         records.push(record);
       }
       if (decision.type === "task" && await this.tasks.findIn(tx, decision.task_id) === undefined) throw new TaskError("Unknown task");

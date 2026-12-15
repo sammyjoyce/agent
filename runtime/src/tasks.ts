@@ -1053,6 +1053,10 @@ export class TaskStore {
     if (only === "native") requireNative(saved);
     return this.savedTask(saved);
   }
+  async isCodingOnlyIn(tx: Tx, id: string): Promise<boolean> {
+    const task = await this.taskIn(tx, id);
+    return task !== undefined && codingOnly(task);
+  }
   /** Private parent draft. Unlike findIn, this must never cross the client boundary. */
   async codingIn(tx: Tx, id: string): Promise<{ conversationId: ConversationId; parent: CodingParent } | undefined> {
     const saved = await this.taskIn(tx, id);

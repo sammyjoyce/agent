@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineEntry, defineTask, LiveDoc, ROOT_CONVERSATION_ID, type Harness, type Registry,
-  type HarnessInspection, type NextTaskState, type Task, type TaskId as NativeTaskId, type TaskInspection, type TaskRecord, type Tx } from "@earendil-works/pi-durable";
+  type ConversationId, type HarnessInspection, type NextTaskState, type Task, type TaskId as NativeTaskId, type TaskInspection, type TaskRecord, type Tx } from "@earendil-works/pi-durable";
+import { afterChangeCommit } from "./coding/admission.js";
+import { admitJobIn, jobHeld, sameJob, type JobDecision } from "./coding/job-intake.js";
 import type { BackgroundCadence } from "./generated/BackgroundCadence.js";
 import type { BackgroundCheckpoint } from "./generated/BackgroundCheckpoint.js";
 import type { BackgroundSettings } from "./generated/BackgroundSettings.js";
@@ -28,8 +30,9 @@ type Trigger = { key: BackgroundTriggerKey; generation: number; revision: string
   task: NativeTaskId<null> | null; cursor: number | null; last: number | null; next: number | null; enabled: boolean;
   error: string | null; error_scope: "plan" | "work" | null };
 type QueuedWork = { key: BackgroundTriggerKey; work: BackgroundWork };
-type JobPreparation = { type: "replay"; receipt: JobRunReceipt } | { type: "admit"; job: ScheduledJob };
-type RunReference = { task: NativeTaskId<null>; request_id: string; schedule_id: string; scheduled_at: number; revision: string; actor_task_id?: string };
+type JobPreparation = { type: "replay"; receipt: JobRunReceipt } | { type: "admit"; occurrence: ScheduledOccurrence };
+type RunReference = { task: NativeTaskId<null>; request_id: string; schedule_id: string; scheduled_at: number; revision: string;
+  actor_task_id?: string; managed_task_id?: string };
 type Lane = { id: string; active: NativeTaskId<null> | null; pending: QueuedWork[]; actor_task_id: string | null; last_run?: RunReference };
 type State = { triggers: Trigger[]; lanes: Lane[]; jobs: ScheduledJob[] };
 const State = defineDoc<State>({ kind: "agent.background", scope: "session", version: 1,
@@ -37,7 +40,9 @@ const State = defineDoc<State>({ kind: "agent.background", scope: "session", ver
 type NativeTask = Task<BackgroundTaskInput, BackgroundCheckpoint, null, object>;
 /** Native indexed admission evidence; omitted from model context. */
 export const JobRunReceiptEntry = defineEntry<JobRunReceipt>("agent.job_run");
+const JobRunHold = defineEntry<string>("agent.job_run_held");
 
+export type { JobDecision };
 export type BackgroundCallbacks = {
   ready?(signal: AbortSignal): Promise<void>;
   plan(cadence: BackgroundCadence, after: number | null, now: number, signal: AbortSignal): Promise<OccurrencePlan>;
@@ -45,6 +50,7 @@ export type BackgroundCallbacks = {
   triageSources(signal: AbortSignal): Promise<void>;
   collectResources(signal: AbortSignal): Promise<void>;
   indexHistory(signal: AbortSignal): Promise<void>;
+  codingJob?(occurrence: ScheduledOccurrence, signal?: AbortSignal): Promise<JobDecision>;
   jobActor?(job: ScheduledJob): Promise<string | undefined>;
   runJob(occurrence: ScheduledOccurrence, signal: AbortSignal, actorId: string): Promise<void>;
 };
@@ -66,9 +72,24 @@ function restartLimited(record: TaskRecord<JsonValue, JsonValue, JsonValue> | un
   const detail = record.state.outcome.error.detail;
   return typeof detail === "object" && detail !== null && !Array.isArray(detail) && detail.reason === "restart_limit";
 }
+function isNewOccurrence(saved: Trigger, due: number) {
+  return (saved.cursor === null || due > saved.cursor) && (saved.key.type !== "job" || saved.last === null || due > saved.last);
+}
+function catalogJobAtAdmission(state: State, scheduled: ScheduledJob) {
+  return state.jobs?.find(job => job.id === scheduled.id) ?? scheduled;
+}
 function occurrenceId(value: BackgroundTriggerKey, scheduledAt: number): string {
   // A configuration revision diagnoses a run, but never creates a second occurrence.
   return createHash("sha256").update(JSON.stringify([key(value), scheduledAt])).digest("hex");
+}
+function unclaimedScheduledJobRun({ key, work }: QueuedWork, reference: RunReference | undefined, task: NativeTaskId<null>) {
+  if (work.type !== "job" || key.type !== "job" || reference?.task !== task ||
+      reference.actor_task_id !== undefined || reference.managed_task_id !== undefined) return;
+  const { occurrence } = work;
+  if (key.job_id !== occurrence.job.id || key.schedule_id !== occurrence.schedule_id || occurrence.id !== occurrenceId(key, occurrence.scheduled_at) ||
+      reference.request_id !== occurrence.id || reference.schedule_id !== key.schedule_id || reference.scheduled_at !== occurrence.scheduled_at ||
+      reference.revision !== occurrence.job.revision) return;
+  return reference;
 }
 function revision(job: ScheduledJob, schedule: JobSchedule): string {
   return createHash("sha256").update(JSON.stringify([job.id, job.title, job.prompt,
@@ -119,12 +140,13 @@ export class BackgroundScheduler {
             if (saved === undefined || !saved.enabled || saved.generation !== input.generation || saved.cursor !== cursor) return terminal();
             if (saved.error_scope === "plan") { saved.error = null; saved.error_scope = null; }
             const due = plan.due;
-            if (due !== null && (saved.cursor === null || due > saved.cursor)) {
+            if (due !== null && isNewOccurrence(saved, due)) {
               let work: BackgroundWork;
               if (input.key.type === "builtin") work = { type: input.key.name };
               else {
                 if (input.job === null) throw new Error("A job timer has no reviewed definition");
-                work = { type: "job", occurrence: { id: occurrenceId(input.key, due), job: input.job,
+                const job = callbacks.codingJob ? catalogJobAtAdmission(state, input.job) : input.job;
+                work = { type: "job", occurrence: { id: occurrenceId(input.key, due), job,
                   schedule_id: input.key.schedule_id, scheduled_at: due } };
               }
               await this.enqueueIn(tx, state, { key: input.key, work });
@@ -151,7 +173,26 @@ export class BackgroundScheduler {
               case "job":
               case "manual_job": {
                 const occurrence = input.work.occurrence;
+                const decision = await this.jobDecision(occurrence, runtime.signal);
                 const memoized = await runtime.memo<string>("job_actor_task_id", context);
+                if (decision.type !== "native" || decision.stillPermitted() !== true) {
+                  let admission: Awaited<ReturnType<typeof admitJobIn>>;
+                  await runtime.commit(async tx => {
+                    const state = await tx.doc(State), lane = state.lanes.find(item => item.id === laneId(input.key));
+                    if (lane?.active !== runtime.taskId) return terminal();
+                    const reference = unclaimedScheduledJobRun(input, lane.last_run, runtime.taskId);
+                    if (decision.type === "managed" && memoized === undefined && reference) {
+                      admission = await admitJobIn(tx, tasks, decision, occurrence, state.jobs?.find(job => job.id === occurrence.job.id));
+                      if (admission?.parentId !== undefined) reference.managed_task_id = admission.parentId;
+                    }
+                    const next = await this.finishIn(tx, state, input.key, runtime.taskId, admission?.parentId === undefined ? "held" : "completed");
+                    runtime.signal.throwIfAborted();
+                    if (admission?.parentId && decision.type === "managed" && decision.stillPermitted() !== true) throw new TaskError(jobHeld);
+                    return next;
+                  }, context);
+                  if (admission) afterChangeCommit(tasks, admission.stage);
+                  return;
+                }
                 let actorId = memoized !== undefined && !await this.session.commit((tx) => this.tasks.predatesConfinementIn(tx, memoized), context) ? memoized : undefined;
                 if (actorId === undefined) {
                   // Work admitted before actor reuse still owns its original task.
@@ -160,6 +201,8 @@ export class BackgroundScheduler {
                   const candidate = legacy ?? await this.actorCandidate(occurrence.job);
                   const created = await this.session.commit(async (tx) => {
                     const state = await tx.doc(State);
+                    runtime.signal.throwIfAborted();
+                    if (decision.stillPermitted() !== true) throw new TaskError(jobHeld);
                     const created = await this.actorIn(tx, state, occurrence.job, candidate, legacy !== undefined);
                     const reference = state.lanes.find((lane) => lane.id === laneId(input.key))?.last_run;
                     if (reference?.task === runtime.taskId) reference.actor_task_id = created.id;
@@ -168,6 +211,8 @@ export class BackgroundScheduler {
                   if (created.native !== undefined) this.tasks.rememberConversation(created.native);
                   actorId = memoized === undefined ? await runtime.memo("job_actor_task_id", created.id, context) : created.id;
                 }
+                runtime.signal.throwIfAborted();
+                if (decision.stillPermitted() !== true) throw new TaskError(jobHeld);
                 await callbacks.runJob(occurrence, runtime.signal, actorId);
                 break;
               }
@@ -190,26 +235,51 @@ export class BackgroundScheduler {
             return;
           }
           await runtime.commit(async (tx) => {
-            const state = await tx.doc(State), lane = state.lanes.find((item) => item.id === laneId(input.key));
+            const state = await tx.doc(State);
             // Polling and model judgment have separate durable lanes. Admit
             // judgment after a poll without holding the next source read open.
             if (input.work.type === "sources") await this.enqueueIn(tx, state, {
               key: { type: "builtin", name: "source_triage" }, work: { type: "source_triage" },
             });
-            if (lane?.active === runtime.taskId) {
-              lane.active = null;
-              const pending = lane.pending.shift();
-              if (pending !== undefined) lane.active = await this.createWorkIn(tx, pending);
-            }
-            const saved = state.triggers.find((trigger) => same(trigger.key, input.key));
-            if (saved?.error_scope === "work") { saved.error = null; saved.error_scope = null; }
-            return terminal();
+            return this.finishIn(tx, state, input.key, runtime.taskId);
           }, context);
         },
       },
-      abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
+      abort: async ({ input, memos }, runtime, context) => {
+        await runtime.commit(async tx => {
+          if (callbacks.codingJob && input.type === "work" && input.work.type === "job" && memos?.job_actor_task_id === undefined) {
+            const state = await tx.doc(State), lane = state.lanes.find(item => item.id === laneId(input.key));
+            if (unclaimedScheduledJobRun(input, lane?.last_run, runtime.taskId)) return this.finishIn(tx, state, input.key, runtime.taskId, "aborted");
+          }
+          return { status: "terminal", outcome: { status: "aborted" } };
+        }, context);
+      },
     });
     registry.install({ name: "background", tasks: [this.task] });
+  }
+  private async jobDecision(occurrence: ScheduledOccurrence, signal?: AbortSignal): Promise<JobDecision> {
+    if (!this.callbacks.codingJob) return { type: "native", stillPermitted: () => true };
+    const decision = await this.callbacks.codingJob(structuredClone(occurrence), signal);
+    signal?.throwIfAborted();
+    if (decision.type !== "managed") return decision;
+    const plan = structuredClone({ request: decision.request, change: decision.change });
+    await this.tasks.prepare();
+    return { type: "managed", authority: decision.authority, stillPermitted: () => decision.stillPermitted(), ...plan };
+  }
+  private async finishIn(tx: Tx, state: State, key: BackgroundTriggerKey, task: NativeTaskId<null>,
+    outcome: "completed" | "held" | "aborted" = "completed"): Promise<NextTaskState<BackgroundCheckpoint, null>> {
+    const lane = state.lanes.find(item => item.id === laneId(key));
+    if (lane?.active === task) {
+      const pending = lane.pending.shift();
+      lane.active = pending === undefined ? null : await this.createWorkIn(tx, pending);
+    }
+    const saved = state.triggers.find(trigger => same(trigger.key, key));
+    if (outcome === "held") {
+      if (saved) { saved.error = jobHeld; saved.error_scope = "work"; }
+      return { status: "terminal", outcome: { status: "failed", error: { message: jobHeld } } };
+    }
+    if (saved?.error_scope === "work") { saved.error = null; saved.error_scope = null; }
+    return outcome === "aborted" ? { status: "terminal", outcome: { status: "aborted" } } : terminal();
   }
   private async createWorkIn(tx: Tx, work: QueuedWork): Promise<NativeTaskId<null>> {
     // Work is conversation-owned, so replacing its timer cannot abort an admitted run.
@@ -220,10 +290,10 @@ export class BackgroundScheduler {
       const occurrence = work.work.occurrence;
       // Retain only a lookup reference. Pi remains authoritative for timing,
       // lifecycle and the exact submission's answer, including after reopen.
-      this.laneIn(await tx.doc(State), laneId(work.key)).last_run = {
-        task, request_id: occurrence.id, schedule_id: occurrence.schedule_id,
-        scheduled_at: occurrence.scheduled_at, revision: occurrence.job.revision,
-      };
+      const lane = this.laneIn(await tx.doc(State), laneId(work.key));
+      if (lane.last_run?.request_id === occurrence.id) lane.last_run.task = task;
+      else lane.last_run = { task, request_id: occurrence.id, schedule_id: occurrence.schedule_id,
+        scheduled_at: occurrence.scheduled_at, revision: occurrence.job.revision };
     }
     return task;
   }
@@ -266,8 +336,10 @@ export class BackgroundScheduler {
     let receipt: JobRunReceipt | undefined;
     if (saved !== undefined) {
       if (saved.type !== "write" || saved.status !== "done") throw new TaskError("The original job run admission needs reconciliation");
-      receipt = (await tx.entry(JobRunReceiptEntry, saved.entry))?.data;
-      if (receipt === undefined) throw new TaskError("The original job run receipt is unavailable");
+      const entry = await tx.entry(saved.entry);
+      if (entry && JobRunHold.is(entry)) throw new TaskError(jobHeld);
+      if (!entry || !JobRunReceiptEntry.is(entry)) throw new TaskError("The original job run receipt is unavailable");
+      receipt = entry.data;
     } else {
       const previous = await this.tasks.findIn(tx, scheduledTaskId("manual:" + request.request_id));
       if (previous === undefined) return undefined;
@@ -295,29 +367,44 @@ export class BackgroundScheduler {
       if (receipt !== undefined) return { type: "replay", receipt };
       const job = (await tx.doc(State)).jobs.find((job) => job.id === request.job_id);
       if (job === undefined) throw new TaskError("Unknown scheduled job; list jobs to choose its readable ID");
-      selectedSchedule(job, request);
-      return { type: "admit", job: { ...job, model: { ...job.model }, schedules: job.schedules.map((schedule) => ({ ...schedule })) } };
+      const schedule = selectedSchedule(job, request);
+      return { type: "admit", occurrence: { id: occurrenceId, schedule_id: schedule.id, scheduled_at: Date.now(),
+        job: { ...job, model: { ...job.model }, schedules: job.schedules.map((schedule) => ({ ...schedule })) } } };
     }, BACKGROUND_CONTEXT);
     if (prepared.type === "replay") { this.session.resume(); return prepared.receipt; }
-    const candidate = await this.actorCandidate(prepared.job);
+    const { occurrence } = prepared;
+    const decision = await this.jobDecision(occurrence);
+    const candidate = decision.type === "native" && decision.stillPermitted() === true ? await this.actorCandidate(occurrence.job) : undefined;
     const result = await this.session.commit(async (tx) => {
       // Replay must work after the source file was edited or removed.
       const previous = await this.receiptIn(tx, request);
-      if (previous !== undefined) return { receipt: previous, native: undefined };
+      if (previous !== undefined) return { receipt: previous };
       const state = await tx.doc(State), job = state.jobs.find((job) => job.id === request.job_id);
-      if (job === undefined) throw new TaskError("Unknown scheduled job; list jobs to choose its readable ID");
-      const schedule = selectedSchedule(job, request);
-      const created = await this.actorIn(tx, state, job, candidate);
-      const receipt: JobRunReceipt = { request_id: request.request_id, task_id: created.id, job_id: job.id,
-        schedule_id: schedule.id, revision: job.revision, admitted_at: Date.now() };
-      // This passive metadata write and queue admission share the native commit.
-      const entry = await tx.appendEntry(JobRunReceiptEntry, ROOT_CONVERSATION_ID, { data: receipt });
+      const admission = decision.type === "native" ? undefined : await admitJobIn(tx, this.tasks, decision, occurrence, job);
+      let native: ConversationId | undefined, receipt: JobRunReceipt | undefined;
+      if (admission?.parentId !== undefined) {
+        receipt = { request_id: request.request_id, task_id: admission.parentId, job_id: occurrence.job.id,
+          schedule_id: occurrence.schedule_id, revision: occurrence.job.revision, admitted_at: Date.now() };
+      } else if (decision.type === "native" && candidate !== undefined && decision.stillPermitted() === true &&
+          (!this.callbacks.codingJob || sameJob(occurrence, job))) {
+        if (job === undefined) throw new TaskError("Unknown scheduled job; list jobs to choose its readable ID");
+        const schedule = selectedSchedule(job, request);
+        const created = await this.actorIn(tx, state, job, candidate);
+        native = created.native;
+        receipt = { request_id: request.request_id, task_id: created.id, job_id: job.id,
+          schedule_id: schedule.id, revision: job.revision, admitted_at: Date.now() };
+        await this.enqueueIn(tx, state, { key: { type: "job", job_id: job.id, schedule_id: schedule.id },
+          work: { type: "manual_job", occurrence: { id: occurrenceId, job, schedule_id: schedule.id, scheduled_at: receipt.admitted_at } } });
+      }
+      const entry = receipt === undefined ? await tx.appendEntry(JobRunHold, ROOT_CONVERSATION_ID, { data: request.request_id })
+        : await tx.appendEntry(JobRunReceiptEntry, ROOT_CONVERSATION_ID, { data: receipt });
       await tx.createSubmission({ type: "write", status: "done", conversationId: ROOT_CONVERSATION_ID,
         requestId: "job-run:" + request.request_id, entry: entry.id });
-      await this.enqueueIn(tx, state, { key: { type: "job", job_id: job.id, schedule_id: schedule.id },
-        work: { type: "manual_job", occurrence: { id: occurrenceId, job, schedule_id: schedule.id, scheduled_at: receipt.admitted_at } } });
-      return { receipt, native: created.native };
+      if (receipt && decision.type !== "held" && decision.stillPermitted() !== true) throw new TaskError(jobHeld);
+      return { receipt, native, admission };
     }, BACKGROUND_CONTEXT);
+    if (result.admission) afterChangeCommit(this.tasks, result.admission.stage);
+    if (!result.receipt) throw new TaskError(jobHeld);
     if (result.native !== undefined) this.tasks.rememberConversation(result.native);
     this.session.resume();
     return result.receipt;
@@ -551,7 +638,7 @@ export class BackgroundScheduler {
     const characters = output === null ? [] : Array.from(output);
     const last_run: JobExecution = { schedule_id: reference.schedule_id, scheduled_at: reference.scheduled_at,
       started_at: record.startedAt ?? null, finished_at: record.endedAt ?? null, revision: reference.revision,
-      state: execution, task_id: actor?.id ?? null, output: output === null ? null : characters.slice(0, 16000).join(""),
+      state: execution, task_id: reference.managed_task_id ?? actor?.id ?? null, output: output === null ? null : characters.slice(0, 16000).join(""),
       output_truncated: characters.length > 16000 };
     return { ...job, last_run };
   }

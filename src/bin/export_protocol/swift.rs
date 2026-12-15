@@ -221,6 +221,24 @@ fn definition(name: &str, schema: &Value) -> Result<String> {
     out += "        }\n    }\n}\n\n";
     Ok(out)
 }
+
+pub fn native_schema<T: schemars::JsonSchema>(
+    variants: &str,
+    unnegotiated_variant: &str,
+) -> Result<Value> {
+    let mut schema = serde_json::to_value(schemars::schema_for!(T))?;
+    schema
+        .pointer_mut(variants)
+        .and_then(Value::as_array_mut)
+        .context("Missing native variants")?
+        .retain(|variant| variant["properties"]["type"]["const"] != unnegotiated_variant);
+    schema["$defs"]
+        .as_object_mut()
+        .context("Missing native definitions")?
+        .retain(|name, _| !name.starts_with("Coding"));
+    Ok(schema)
+}
+
 pub fn generate(schemas: &[Value]) -> Result<String> {
     let mut definitions = Map::new();
     for schema in schemas {
