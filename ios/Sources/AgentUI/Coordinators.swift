@@ -68,6 +68,7 @@ public final class Coordinators {
       draftStore: AttachmentStore(directory: applicationSupport.appending(path: "Agent/Drafts")),
       persistence: persistence, sharedInbox: sharedInbox, registration: registration,
       scope: ScopePreference(defaults: defaults),
+      dreams: DreamDismissals(defaults: defaults),
       spotlight: spotlight.map { SpotlightIndex(store: $0) })
     do {
       let stored = try Self.migrate(

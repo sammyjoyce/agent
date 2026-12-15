@@ -284,9 +284,13 @@ branching conversations legible directly from the main chat.
     no model or conversation tool can approve or apply a proposal.
   - **Decided.** Remote approval is open to any authorized paired device over
     the coordinator's service boundary (shipping alongside inspection).
-  - **Open owner decisions.** Whether Dreams lives only under coordinator
-    controls beside **Jobs and work** or also surfaces a notice when a nightly
-    run has a pending proposal.
+  - **Discovery.** The main chat shows the number of proposals to review.
+    Tap the count to open the only pending proposal or choose one from the
+    list. **Connection → Dreams** shows the same count and the history across
+    connected coordinators, even when nothing needs review.
+  - **Open.** The coordinator sends no event when a run ends and has no
+    decline operation. The app discovers proposals on its next refresh.
+    **Dismiss** removes a proposal from the count on this iPhone only.
 
 ### Targeted replies, sidechats and transcript fidelity
 

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { AttachmentStore, AttachmentError, validateInput } from "./attachments.js";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AssistantEntry, createRegistry, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type Storage, type Submission } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, type Harness, LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type Storage, type Submission } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
@@ -17,9 +17,9 @@ import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError, modelFailureMessage } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
 import { validRequest, validEvent, validApnsConfig, errorEvent, invalidHostReply, protocolLines, ModelTurnError } from "./protocol.js";
-import { nativeConversationId, TaskError, TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
+import { nativeConversationId, TaskError, type TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
 import { TaskBudgetController } from "./task_budget.js";
-import { installCodingSupervisor } from "./coding/supervisor.js";
+import { CodingAuthority } from "./coding/authority.js";
 import { readTaskGraph, watchTaskGraph } from "./task-graph.js";
 import { HistoryStore } from "./history.js";
 import { HistoryImports } from "./importer.js";
@@ -209,17 +209,14 @@ async function openApplication(): Promise<Application> {
   const registry = createRegistry();
   inference.register(registry);
   const telemetry = await DiagnosticsTelemetry.open(state);
-  let harness: Harness;
-  try {
-    harness = await startup.run("harness_recovery", () => Harness.open(storage, { models, registry, identity: { attribution: null }, telemetry: telemetry.context,
-      settings: { steeringMode: "all", followUpMode: "one-at-a-time" } }, BACKGROUND_CONTEXT));
-  } catch (error) { await telemetry.close(); throw error; }
+  const { harness, tasks } = await startup.run("harness_recovery", () => CodingAuthority.open(state, storage, {
+    models, registry, identity: { attribution: null }, telemetry: telemetry.context,
+    settings: { steeringMode: "all", followUpMode: "one-at-a-time" },
+  }, inference, waitForBackground)).catch(async (error: unknown) => { await telemetry.close(); throw error; });
   const discovery = createToolDiscovery();
   try { return await startup.run("application_recovery", async () => {
   const sidechats = new SidechatStore(harness);
   const notifications = new Notifications(harness, registry, notificationConfig(), undefined, effectGate(ownership), sidechats);
-  const tasks = new TaskStore(harness, inference);
-  installCodingSupervisor(registry, tasks, waitForBackground);
   const taskBudget = new TaskBudgetController(harness, tasks);
   tasks.useTaskBudget(taskBudget);
   const taskBudgetExtension = taskBudget.extension();

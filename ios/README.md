@@ -347,6 +347,18 @@ the phone by cable. To allow that, list the app's bundle ID under `usbApps` in
   updates, uses the shared history renderer and never sends or stops work.
   With two or more coordinators, each coordinator's page under Connection holds
   its own **Jobs and work** and **Conversation settings**.
+- Tap **1 dream to review** above the main chat to open a pending proposal.
+  If several proposals need review, the count opens the list instead. Open
+  **Connection → Dreams** to browse all runs, even when the chat shows no
+  count. The list combines runs from connected coordinators that support
+  [Dreams](../docs/setup.md#dreams). Each section shows the newest run first.
+  The app checks for proposals when you bring it to the foreground, when a
+  coordinator connects, when you open or refresh the list, and after an apply.
+  Review the proposed changes, evidence, checks, and coverage before you tap
+  **Apply**. After you confirm, the app sends the sealed outcome digest. The
+  coordinator runs the same checks as `beep-boop dreams apply`. **Dismiss**
+  removes the proposal from the count on this iPhone only. You can still
+  review and apply it under **Earlier**.
 - The top of the chat holds messages that a build without saved coordinators
   queued for the coordinator at its address. Each launch of that build keeps its
   own queue and the address it was queued for, every queue it left is held, and

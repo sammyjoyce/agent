@@ -68,13 +68,17 @@ export async function followLog(follower: LogFollower, storage: SqliteStorage): 
   }
 }
 
-async function applyEntry({ database, link, stateDirectory }: LogFollower, storage: SqliteStorage, installed: Versions, entry: LogEntry): Promise<void> {
-  const { digest, ...digested } = entry;
-  const { at, versions: written, files, removed, batch } = entry;
+export function verifyLogEntry(installed: Versions, entry: LogEntry): void {
+  const { at, versions: written } = entry;
   if (!replays(installed, written)) {
     throw new Error(`Log entry ${at} was written by Pi Durable ${written.pi_durable} and Chord ${written.chord}, and this host runs Pi Durable ${installed.pi_durable} and Chord ${installed.chord}`);
   }
-  if (logEntryDigest(digested) !== digest) throw new Error(`Log entry ${at} does not match its digest`);
+  if (logEntryDigest(entry) !== entry.digest) throw new Error(`Log entry ${at} does not match its digest`);
+}
+
+async function applyEntry({ database, link, stateDirectory }: LogFollower, storage: SqliteStorage, installed: Versions, entry: LogEntry): Promise<void> {
+  verifyLogEntry(installed, entry);
+  const { at, files, removed, batch } = entry;
   const pending = await downloadFiles(link, stateDirectory, files);
   const publish = async () => {
     await publishFiles(pending);
@@ -90,7 +94,7 @@ async function applyEntry({ database, link, stateDirectory }: LogFollower, stora
   }
 }
 
-async function batchJson(link: AuthorityLink, at: number, body: BatchBody): Promise<string> {
+export async function batchJson(link: AuthorityLink, at: number, body: BatchBody): Promise<string> {
   switch (body.kind) {
     case "inline": return body.json;
     case "blob": {

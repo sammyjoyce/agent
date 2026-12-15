@@ -502,6 +502,8 @@ enum BackupAction {
     Create { destination: PathBuf },
     /// Rebuild a state directory at TARGET, which must be absent or empty, from ARCHIVE.
     Restore { archive: PathBuf, target: PathBuf },
+    /// Report unresolved effects from a copy of the state without starting a coordinator.
+    InspectState,
     /// Let a restored coordinator run background work again.
     Release,
 }
@@ -991,6 +993,10 @@ async fn run(
                         &agent_cli::backup::restore(&archive, &target, &runtime)?,
                     )?
                 }
+                BackupAction::InspectState => print_receipt(
+                    arguments.json,
+                    &commands::inspect_state(&state::path(arguments.state_dir.clone())?, &runtime)?,
+                )?,
                 BackupAction::Release => print_receipt(
                     arguments.json,
                     &agent_cli::backup::release(&state::path(arguments.state_dir.clone())?)?,

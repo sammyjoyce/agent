@@ -23,6 +23,8 @@ const LOCAL_ON_PURPOSE: Record<string, string> = {
 
 /** Files allowed exactly these write calls and no other. */
 const PINNED: Record<string, { readonly why: string; readonly calls: Readonly<Record<string, number>> }> = {
+  "failover/inspect.ts": { why: "Offline inspection creates and removes a private temporary directory for the SQLite snapshot.",
+    calls: { mkdtemp: 1, rm: 1 } },
   "attachment-upload.ts": { why: "An upload before it completes, which no reader takes as real until RetainedFiles writes its complete metadata.",
     calls: { mkdir: 2, chmod: 1, writeFile: 2, open: 2, rename: 1, write: 1 } },
   "protocol.ts": { why: "StringDecoder.write decodes the input stream and writes no file.", calls: { write: 1 } },
@@ -88,7 +90,12 @@ function writeCalls(file: string, source: string): WriteCall[] {
     calls.push({ file, line: lineOf(match.index), call: match[1] ?? "" });
   }
   for (const match of code.matchAll(/\bopen(?:Sync)?\s*\(/g)) {
-    if (opensForWriting(argumentsAt(code, match.index + match[0].length)[1])) calls.push({ file, line: lineOf(match.index), call: "open" });
+    const prefix = code.slice(Math.max(0, match.index - 32), match.index);
+    const [first, flags] = argumentsAt(code, match.index + match[0].length);
+    if (match[0] === "open(" && (/\bstatic async $/.test(prefix) ||
+        (/\bHarness\.$/.test(prefix) && first === "storage" && flags === "options") ||
+        (/\bCodingAuthority\.$/.test(prefix) && first === "state" && flags === "storage"))) continue;
+    if (opensForWriting(flags)) calls.push({ file, line: lineOf(match.index), call: "open" });
   }
   return calls.sort((a, b) => a.line - b.line);
 }
@@ -112,12 +119,14 @@ test("the scan finds every kind of file write and no read", () => {
   const writes = [`await writeFile(path, "x");`, `writeFileSync(path, "x");`, `await appendFile(path, "x");`, `await rename(from, to);`, `renameSync(from, to);`,
     `await copyFile(from, to);`, `await mkdir(directory);`, `mkdirSync(directory);`, `await rm(path, { force: true });`, `await unlink(path);`,
     `createWriteStream(path);`, `await open(path, "w");`, `await open(path, "a", 0o600);`, `await open(path, "r+");`, `await open(path, "wx", 0o600);`,
-    `openSync(path, constants.O_WRONLY | constants.O_CREAT);`, `await open(path, flags);`, `await handle.write(bytes, 0, 4, 0);`, `await handle.writeFile(bytes);`,
+    `openSync(path, constants.O_WRONLY | constants.O_CREAT);`, `await fs.open(path, "w");`, `await otherHarness.open(path, "w");`,
+    `await Harness.open(path, "w");`, `await CodingAuthority.open(path, "w");`, `await open(path, flags);`, `await handle.write(bytes, 0, 4, 0);`, `await handle.writeFile(bytes);`,
     `await fs.promises.writeFile(path, "x");`, `await handle.truncate(0);`, `await chmod(path, 0o600);`,
     `const glob = "src/**/*.ts"; await rename(from, to); const end = "*/";`, `const url = "https://example.invalid"; await rm(path);`];
   for (const write of writes) assert.equal(writeCalls("invented.ts", write).length, 1, write);
   const reads = [`await readFile(path);`, `await open(path, "r");`, `await open(path);`, `await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);`,
-    `process.stdout.write(frame);`, `await this.files.write([file]);`, `Harness.open(storage, { models });`, `// await writeFile(path, "x");`,
+    `process.stdout.write(frame);`, `await this.files.write([file]);`, `Harness.open(storage, { models });`, `Harness.open(storage, options, context);`,
+    `CodingAuthority.open(state, storage, options);`, `static async open(path: string, storage: Storage) {}`, `// await writeFile(path, "x");`,
     `/** Renames with rename(from, to). */`, `await rewrite(path);`, `const overwrite = (path) => path;`];
   for (const read of reads) assert.deepEqual(writeCalls("invented.ts", read), [], read);
 });

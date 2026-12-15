@@ -33,6 +33,17 @@ extension View {
     }
   }
 
+  /// A bar pinned under scrolling content. From iOS 26 the system blends the content's edge into
+  /// it. Earlier systems draw the bar material behind it.
+  @ViewBuilder
+  func pinnedBottomBar(@ViewBuilder _ bar: () -> some View) -> some View {
+    if #available(iOS 26.0, macOS 26.0, *) {
+      safeAreaBar(edge: .bottom) { bar() }
+    } else {
+      safeAreaInset(edge: .bottom) { bar().background(.bar) }
+    }
+  }
+
   @ViewBuilder
   func concentricBackground(_ style: some ShapeStyle, fallbackRadius: CGFloat) -> some View {
     if #available(iOS 26.0, macOS 26.0, *) {

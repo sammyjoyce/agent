@@ -7,4 +7,4 @@ import type { LogPosition } from "./LogPosition.js";
  * failover` command needs from the authority and the blob store. The
  * operator reports facts and Rust decides.
  */
-export type OperatorRequest = { "op": "status", state: string | null, } | { "op": "stamp", state: string, position: LogPosition, } | { "op": "store_checkpoint", archive: string, part_bytes: number | null, } | { "op": "fetch_checkpoint", archive: string, } | { "op": "authority", command: AuthorityCommand, } | { "op": "follow", state: string, } | { "op": "verify", state: string, } | { "op": "unfinished", state: string, };
+export type OperatorRequest = { "op": "status", state: string | null, } | { "op": "stamp", state: string, position: LogPosition, } | { "op": "store_checkpoint", archive: string, part_bytes: number | null, } | { "op": "fetch_checkpoint", archive: string, } | { "op": "authority", command: AuthorityCommand, } | { "op": "follow", state: string, } | { "op": "verify", state: string, };

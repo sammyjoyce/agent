@@ -10,7 +10,7 @@ import { fetchCheckpoint, readCheckpointManifest, storeCheckpoint } from "./chec
 import { PositionMissing, ScopedDatabase } from "./scoped-database.js";
 import { scriptSession, type ScriptSession } from "./session.js";
 import { applyLog } from "./standby.js";
-import { appliedPosition, lastPiSequence, sessionDatabasePath, unfinishedEffects, verifyStandby } from "./state-directory.js";
+import { appliedPosition, lastPiSequence, sessionDatabasePath, verifyStandby } from "./state-directory.js";
 
 /** A part of 16 MiB on a slow uplink needs longer than the client's default. */
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -65,8 +65,6 @@ async function answer({ link, coordinatorId }: ScriptSession, request: OperatorR
     }
     case "verify":
       return { result: "verified", ...await verifyStandby(link, request.state) };
-    case "unfinished":
-      return { result: "unfinished", ...unfinishedEffects(request.state) };
     default:
       return request satisfies never;
   }

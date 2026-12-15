@@ -134,6 +134,7 @@ final class ChatModel {
   /// order come from here.
   var profiles: [CoordinatorProfile] = [] {
     didSet {
+      dreams.retain(Set(profiles.map(\.id)))
       endAnsweredQuestion()
       followScope()
       pushFeedbackTarget()
@@ -290,6 +291,7 @@ final class ChatModel {
   private(set) var source: RestoredSource? { didSet { draftChanged() } }
   /// Each lane's latest published state.
   private(set) var snapshots: [ProfileID: ChatSnapshot] = [:]
+  let dreams: DreamsInbox
   /// Bumped when a lane's session starts to retire and whenever a session attaches. Never reset,
   /// so a value is never reused.
   private(set) var laneEpochs: [ProfileID: Int] = [:]
@@ -581,9 +583,11 @@ final class ChatModel {
     sidechat: SidechatSummary? = nil,
     draftStore: AttachmentStore? = nil, persistence: ComposerDraftStore? = nil,
     sharedInbox: SharedDraftInbox? = nil, registration: NotificationRegistration? = nil,
-    scope preference: ScopePreference = .memory, spotlight: SpotlightIndex? = nil,
+    scope preference: ScopePreference = .memory, dreams dismissals: DreamDismissals = .memory,
+    spotlight: SpotlightIndex? = nil,
     admit: @escaping Admit = { deliver in await deliver() }
   ) {
+    dreams = DreamsInbox(dismissals: dismissals)
     inspectedConversation = conversation
     activeSidechat = sidechat
     self.draftStore = draftStore

@@ -62,6 +62,7 @@ fn main() -> Result<()> {
     agent_cli::failover::FailoverReport::export_all(&config)?;
     agent_cli::failover::OperatorRequest::export_all(&config)?;
     agent_cli::failover::OperatorReport::export_all(&config)?;
+    agent_cli::failover::InspectionReport::export_all(&config)?;
     agent_cli::failover::CheckpointManifest::export_all(&config)?;
     fs::write(
         output.join("browser.schema.json"),

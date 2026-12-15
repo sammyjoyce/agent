@@ -31,6 +31,8 @@ actor InteractionPeer {
   private var dreamsSummaries: [DreamsRunSummary] = []
   private var dreamsDetails: [String: DreamsRunDetail] = [:]
   private var dreamsApplyRequests: [NativeRequestDreamsApply] = []
+  private var dreamsApplyRefusal: String?
+  private var dropReceipt = false
   private var sidechatsAdvertised: Bool?
   private var servedSidechats: [SidechatSummary] = []
   private var sidechatObservers: [String: NWConnection] = [:]
@@ -132,6 +134,8 @@ actor InteractionPeer {
     dreamsDetails = Dictionary(uniqueKeysWithValues: details.map { ($0.run, $0) })
   }
   func dreamsApplies() -> [NativeRequestDreamsApply] { dreamsApplyRequests }
+  func refuseDreamsApplies(_ message: String?) { dreamsApplyRefusal = message }
+  func dropDreamsReceipt() { dropReceipt = true }
   func serveSidechats(_ items: [SidechatSummary], advertise: Bool = true, autoReply: String? = nil)
   {
     sidechatsAdvertised = advertise
@@ -394,6 +398,11 @@ actor InteractionPeer {
         try await emit(.done, to: socket)
       case .dreamsApply(let request):
         dreamsApplyRequests.append(request)
+        if let dreamsApplyRefusal {
+          try await emit(.failure(.init(message: dreamsApplyRefusal)), to: socket)
+          try await emit(.done, to: socket)
+          break
+        }
         guard var detail = dreamsDetails[request.run] else {
           try await emit(.failure(.init(message: "Unknown dreams run \(request.run)")), to: socket)
           try await emit(.done, to: socket)
@@ -408,15 +417,25 @@ actor InteractionPeer {
         let commit = "1111222233334444555566667777888899990000"
         detail.canApply = false
         detail.proposalStatus = .applied
-        detail.statusDetail = "applied at 111122223333"
-        detail.outcomeLabel = "Proposed (applied)"
+        detail.statusDetail = "Applied as commit 111122223333."
         dreamsDetails[request.run] = detail
         dreamsSummaries = dreamsSummaries.map { summary in
-          guard summary.run == request.run else { return summary }
+          guard summary.proposalStatus == .pending, var report = dreamsDetails[summary.run],
+            report.baseRevision == detail.baseRevision
+          else { return summary }
+          if summary.run != request.run {
+            report.canApply = false
+            report.proposalStatus = .stale
+            report.statusDetail = "Repository moved past proposal base."
+            dreamsDetails[summary.run] = report
+          }
           var next = summary
-          next.proposalStatus = .applied
-          next.outcomeLabel = "Proposed (applied)"
+          next.proposalStatus = report.proposalStatus
           return next
+        }
+        if dropReceipt {
+          socket.cancel()
+          return
         }
         try await emit(
           .dreamsApplied(.init(alreadyApplied: alreadyApplied, commit: commit, run: request.run)),
