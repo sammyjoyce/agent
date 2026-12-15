@@ -4,6 +4,8 @@ import type { BackgroundRequest } from "./BackgroundRequest.js";
 import type { BrowserRequest } from "./BrowserRequest.js";
 import type { CleanupPlan } from "./CleanupPlan.js";
 import type { DreamsRequest } from "./DreamsRequest.js";
+import type { EffectChallenge } from "./EffectChallenge.js";
+import type { EffectTarget } from "./EffectTarget.js";
 import type { EmbeddingPurpose } from "./EmbeddingPurpose.js";
 import type { HistoryRequest } from "./HistoryRequest.js";
 import type { ImageRead } from "./ImageRead.js";
@@ -15,7 +17,7 @@ import type { WorkerHost } from "./WorkerHost.js";
 import type { WorkerRef } from "./WorkerRef.js";
 import type { WorktreeAllocation } from "./WorktreeAllocation.js";
 
-export type HostCommand = { "type": "attachment_write", attachment: AttachmentRef, offset: number, data_base64: string, complete: boolean, } | { "type": "browser", host_id: string, request: BrowserRequest, } | { "type": "background", request: BackgroundRequest, } | { "type": "dreams", request: DreamsRequest, } | { "type": "machine_snapshot" } | { "type": "read_usage", expected_email: string, } | { "type": "reload_guidance" } | { "type": "project_guidance", cwd: string, } | { "type": "history", request: HistoryRequest, } | { "type": "embed", texts: Array<string>, purpose: EmbeddingPurpose, } | { "type": "inspect_worker", binding: WorkerRef, } | { "type": "describe", target: ObservationTarget, } | { "type": "observe", subscription: ObservationSubscription,
+export type HostCommand = { "type": "attachment_write", attachment: AttachmentRef, offset: number, data_base64: string, complete: boolean, } | { "type": "browser", host_id: string, request: BrowserRequest, } | { "type": "background", request: BackgroundRequest, } | { "type": "dreams", request: DreamsRequest, } | { "type": "machine_snapshot" } | { "type": "read_usage", expected_email: string, } | { "type": "reload_guidance" } | { "type": "project_guidance", cwd: string, } | { "type": "history", request: HistoryRequest, } | { "type": "embed", texts: Array<string>, purpose: EmbeddingPurpose, } | { "type": "inspect_worker", binding: WorkerRef, } | { "type": "prepare", target: EffectTarget, } | { "type": "apply", challenge: EffectChallenge, } | { "type": "inspect_effect", target: EffectTarget, } | { "type": "describe", target: ObservationTarget, } | { "type": "observe", subscription: ObservationSubscription,
 /**
  * None opens a watch and reads its snapshot. Cursor 0 waits for its first invalidation.
  */

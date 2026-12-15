@@ -1,5 +1,6 @@
 //! The coordinator owns routing; each connected node owns its local effects.
 
+pub mod counter;
 pub mod observations;
 
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
@@ -29,6 +30,7 @@ use crate::{
 struct Peer {
     generation: Uuid,
     coding: Option<Arc<Channel>>,
+    counter_ready: bool,
     calls: mpsc::Sender<Effect>,
     stop: watch::Sender<bool>,
     resume_agent: bool,
@@ -47,6 +49,7 @@ pub struct Broker {
     local: Option<AgentNode>,
     policy: Option<NodePolicy>,
     local_coding: Option<(Arc<Channel>, Arc<Reader>)>,
+    counter: Option<counter::Authority>,
     inspections: Semaphore,
     contexts: ContextStore,
     executor: host::Executor,
@@ -123,6 +126,7 @@ impl Broker {
             local,
             policy: None,
             local_coding: None,
+            counter: None,
             inspections: Semaphore::new(8),
             contexts,
             executor,
@@ -250,6 +254,7 @@ impl Broker {
             Peer {
                 generation,
                 coding: coding.clone(),
+                counter_ready: self.counter_ready(node, coding.as_deref()),
                 calls,
                 stop,
                 resume_agent: node
@@ -558,6 +563,9 @@ impl Broker {
                                     .into(),
                         };
                     }
+                    if counter::target(&command).is_some() {
+                        return self.dispatch_counter(&host_id, *command, cancelled).await;
+                    }
                     if matches!(
                         *command,
                         HostCommand::Describe { .. } | HostCommand::Observe { .. }
@@ -631,6 +639,12 @@ impl Broker {
                 coordinator_id: Some(runtime.coordinator_id()),
                 owner_epoch: runtime.owner_epoch(),
             }).await?;
+            if self.counter_ready(&node, coding.as_deref()) {
+                crate::service::write_frame(&mut writer, &RuntimeEventKind::CounterReady {
+                    connection_id: generation,
+                    version: crate::protocol::coding::COUNTER_VERSION,
+                }).await?;
+            }
             loop {
                 if draining && pending.is_empty() && incoming.is_empty() { return Ok(()); }
                 tokio::select! {
@@ -661,6 +675,13 @@ impl Broker {
                     }
                     effect = incoming.recv(), if !draining || !incoming.is_empty() => {
                         let Some(effect) = effect else { draining = true; continue; };
+                        if let Some(target) = counter::target(&effect.command)
+                            && (draining || *stopped.borrow() || effect.reply.is_closed()
+                                || *effect.cancelled.borrow()
+                                || self.counter_writer(target, coding.as_deref()).is_none()) {
+                            let _ = effect.reply.send(not_started());
+                            continue;
+                        }
                         let call_id = Uuid::new_v4().to_string();
                         if matches!(effect.command, HostCommand::Describe { .. } | HostCommand::Observe { .. }) {
                             if outstanding_inspection_replies.len() >= observations::PER_NODE {

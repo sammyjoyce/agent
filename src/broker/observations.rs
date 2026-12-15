@@ -11,8 +11,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::protocol::coding::{
-    CodingEndpoint, CodingRoute, Invalidation, ObservationSubscription, ObservationTarget,
-    ObservationUpdate, VERSION, WorkerObservation,
+    CodingEndpoint, CodingRoute, EffectTarget, Invalidation, ObservationSubscription,
+    ObservationTarget, ObservationUpdate, VERSION, WorkerObservation,
 };
 use crate::{
     config::NodePolicy,
@@ -129,6 +129,13 @@ impl Channel {
 
     pub fn disconnect(&self) {
         self.closed.send_replace(true);
+    }
+
+    pub(super) fn bind_counter(&self, grant: &EffectTarget) -> Option<EffectTarget> {
+        if *self.closed.borrow() {
+            return None;
+        }
+        grant.bound_to(&self.route)
     }
 
     /// Only the contiguous first edge is acknowledged. There is no history

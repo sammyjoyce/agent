@@ -374,6 +374,12 @@ async fn execute_inner(rex: &RexClient, command: HostCommand) -> Result<HostResu
                     .await?,
             })
         }
+        HostCommand::Prepare { .. }
+        | HostCommand::Apply { .. }
+        | HostCommand::InspectEffect { .. } => Ok(HostResult::Failed {
+            message: "Counter effects require a negotiated registered node".into(),
+            delivery: Some(HostDelivery::NotStarted),
+        }),
         HostCommand::Describe { .. } | HostCommand::Observe { .. } => Ok(HostResult::Failed {
             message: "Coding observations require a registered node route".into(),
             delivery: Some(HostDelivery::NotStarted),

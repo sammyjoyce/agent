@@ -132,7 +132,7 @@ pub struct Runtime {
     /// Shared with the actor. The state directory stays locked until the
     /// service that owns this value has drained its effects and dropped it,
     /// and until Pi is reaped, whichever is later.
-    _claim: Arc<OwnerClaim>,
+    claim: Arc<OwnerClaim>,
 }
 
 enum CommandMessage {
@@ -298,7 +298,7 @@ impl Runtime {
             coordinator_id,
             owner_epoch,
             restore_held,
-            _claim: held,
+            claim: held,
         })
     }
 
@@ -308,6 +308,15 @@ impl Runtime {
 
     pub fn owner_epoch(&self) -> Option<crate::failover::OwnerEpoch> {
         self.owner_epoch
+    }
+
+    pub(crate) fn active_coding_writer(&self) -> bool {
+        *self.alive.borrow()
+            && !self.commands.is_closed()
+            && !*self.stopping.borrow()
+            && !*self.shutdown.borrow()
+            && !self.restore_held
+            && !crate::backup::coding_quarantined(self.claim.state())
     }
 
     /// Whether this store waits for `backup release`, read once under this

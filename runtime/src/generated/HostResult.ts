@@ -4,6 +4,9 @@ import type { BrowserResponse } from "./BrowserResponse.js";
 import type { ContextMatch } from "./ContextMatch.js";
 import type { ContextRepository } from "./ContextRepository.js";
 import type { DreamsReply } from "./DreamsReply.js";
+import type { EffectChallenge } from "./EffectChallenge.js";
+import type { EffectReceipt } from "./EffectReceipt.js";
+import type { EffectTarget } from "./EffectTarget.js";
 import type { EmbeddingBatch } from "./EmbeddingBatch.js";
 import type { GuidanceSnapshot } from "./GuidanceSnapshot.js";
 import type { GuidanceSource } from "./GuidanceSource.js";
@@ -19,7 +22,11 @@ import type { UsageAvailability } from "./UsageAvailability.js";
 import type { WorkerPresence } from "./WorkerPresence.js";
 import type { WorkerRef } from "./WorkerRef.js";
 
-export type HostResult = { "type": "described", target: ObservationTarget, rex_api_revision: number, available_inspections: number, observed_at_ms: number,
+export type HostResult = { "type": "prepared", challenge: EffectChallenge, } | { "type": "applied", receipt: EffectReceipt, } | { "type": "inspected", target: EffectTarget,
+/**
+ * Absence does not establish non-delivery.
+ */
+receipt: EffectReceipt | null, } | { "type": "described", target: ObservationTarget, rex_api_revision: number, available_inspections: number, observed_at_ms: number,
 /**
  * This read-only version cannot certify descendant containment.
  */

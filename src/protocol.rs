@@ -127,6 +127,9 @@ pub struct WorkerCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coding_endpoint: Option<coding::CodingEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub counter_version: Option<u16>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -1598,6 +1601,15 @@ pub enum HostCommand {
     InspectWorker {
         binding: WorkerRef,
     },
+    Prepare {
+        target: Box<coding::EffectTarget>,
+    },
+    Apply {
+        challenge: Box<coding::EffectChallenge>,
+    },
+    InspectEffect {
+        target: Box<coding::EffectTarget>,
+    },
     Describe {
         target: Box<coding::ObservationTarget>,
     },
@@ -1739,6 +1751,17 @@ pub enum ImageMediaType {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostResult {
+    Prepared {
+        challenge: Box<coding::EffectChallenge>,
+    },
+    Applied {
+        receipt: Box<coding::EffectReceipt>,
+    },
+    Inspected {
+        target: Box<coding::EffectTarget>,
+        /// Absence does not establish non-delivery.
+        receipt: Option<Box<coding::EffectReceipt>>,
+    },
     Described {
         target: Box<coding::ObservationTarget>,
         rex_api_revision: u16,
@@ -1933,6 +1956,10 @@ pub enum RuntimeEventKind {
     WorkerObservationAck {
         subscription: Box<coding::ObservationSubscription>,
         sequence: u32,
+    },
+    CounterReady {
+        connection_id: Uuid,
+        version: u16,
     },
     WorkerReady {
         connection_id: String,

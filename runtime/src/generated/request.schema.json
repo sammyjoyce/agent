@@ -1012,6 +1012,137 @@
         "text"
       ]
     },
+    "EffectAction": {
+      "type": "string",
+      "enum": [
+        "counter"
+      ]
+    },
+    "EffectChallenge": {
+      "type": "object",
+      "properties": {
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "nonce": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "receiver_boot": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "target": {
+          "$ref": "#/$defs/EffectTarget"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "nonce",
+        "receiver_boot",
+        "expires_at_ms"
+      ]
+    },
+    "EffectReceipt": {
+      "type": "object",
+      "properties": {
+        "challenge_digest": {
+          "description": "SHA-256 of the canonical lowercase hyphenated nonce, in UTF-8.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "receipt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "receiver_boot": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "target": {
+          "$ref": "#/$defs/EffectTarget"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "receiver_boot",
+        "challenge_digest",
+        "receipt_id"
+      ]
+    },
+    "EffectTarget": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/EffectAction"
+        },
+        "assignment_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "expected_revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "grant_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ordinal": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "payload_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "preconditions_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "route": {
+          "$ref": "#/$defs/CodingRoute"
+        },
+        "target_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "writer_generation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "assignment_id",
+        "writer_generation",
+        "attempt_id",
+        "key",
+        "ordinal",
+        "grant_digest",
+        "payload_digest",
+        "preconditions_digest",
+        "target_digest",
+        "expected_revision",
+        "action"
+      ]
+    },
     "EmbeddingBatch": {
       "type": "object",
       "properties": {
@@ -1775,6 +1906,65 @@
     },
     "HostResult": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "challenge": {
+              "$ref": "#/$defs/EffectChallenge"
+            },
+            "type": {
+              "type": "string",
+              "const": "prepared"
+            }
+          },
+          "required": [
+            "type",
+            "challenge"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "receipt": {
+              "$ref": "#/$defs/EffectReceipt"
+            },
+            "type": {
+              "type": "string",
+              "const": "applied"
+            }
+          },
+          "required": [
+            "type",
+            "receipt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "receipt": {
+              "description": "Absence does not establish non-delivery.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EffectReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "$ref": "#/$defs/EffectTarget"
+            },
+            "type": {
+              "type": "string",
+              "const": "inspected"
+            }
+          },
+          "required": [
+            "type",
+            "target"
+          ]
+        },
         {
           "type": "object",
           "properties": {
@@ -6459,6 +6649,15 @@
           ]
         },
         "coding_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "counter_version": {
           "type": [
             "integer",
             "null"

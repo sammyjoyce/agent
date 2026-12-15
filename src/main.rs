@@ -5202,6 +5202,7 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                     }
                 };
                 tokio::pin!(watched);
+                let mut counter = agent_cli::broker::counter::WorkerCounter::default();
                 let mut effects = HostEffects::new(Capacity::RegisteredWorker);
                 let result = async {
                     loop {
@@ -5222,6 +5223,9 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                             frame = reader.next_frame() => {
                                 let frame = frame?.context("Coordinator closed the worker connection")?;
                                 match decode_coordinator_event(&frame)? {
+                                    RuntimeEventKind::CounterReady { connection_id, version } => {
+                                        counter.acknowledge(node.capabilities.as_ref(), coding.as_deref(), connection_id, version)?;
+                                    }
                                     RuntimeEventKind::WorkerObservationCancel { subscription } if coding.is_some() => {
                                         if let Some(reader) = &coding { reader.cancel(*subscription); }
                                     }
@@ -5238,6 +5242,12 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                                             };
                                             write_command(&mut *writer, &RuntimeCommand::HostReply { call_id, result }).await?;
                                             return Err(error);
+                                        }
+                                        if let Some(admission) = counter.spawn(&mut effects, &call_id, &command)? {
+                                            if let Admission::Rejected(reply) = admission {
+                                                write_command(&mut *writer, &RuntimeCommand::HostReply { call_id: reply.call_id, result: reply.result }).await?;
+                                            }
+                                            continue;
                                         }
                                         let executor = executor.clone();
                                         let reader = coding.clone();
@@ -5262,6 +5272,7 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                 }
                 .await;
                 drop(collection);
+                drop(counter);
                 drop(coding);
                 drop(observations);
                 // Reconnecting must not abandon a write admitted by this connection.

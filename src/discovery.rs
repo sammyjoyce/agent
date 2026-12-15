@@ -102,6 +102,7 @@ pub async fn local_node(
                 .as_ref()
                 .map(|_| crate::protocol::coding::VERSION),
             coding_endpoint,
+            counter_version: None,
         }),
         machine: if access.is_none_or(config::NodeAccess::general) {
             crate::machines::observe(daemon).await.ok()
