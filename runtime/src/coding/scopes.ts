@@ -79,18 +79,22 @@ export async function reserve(tx: Tx, holder: CodingHolder, scopes: CodingScope[
   return [...keys];
 }
 
-async function protect(session: Harness, request: CodingOutside, legacy?: { tasks: TaskStore; authority: CodingAuthority }): Promise<"reserved" | "replayed"> {
+type Launch = { tx: Tx; action: "reserve" | "check" };
+
+async function protect(session: Harness, request: CodingOutside,
+  legacy?: { tasks: TaskStore; authority: CodingAuthority; launch: Launch | undefined }): Promise<"reserved" | "replayed"> {
   const outside = parseCoding("outside", structuredClone(request));
   if (legacy && !outside.scopes.some(scope => scope.type === "repository")) throw new CodingError("Missing legacy repository partition");
   const holder = { type: "outside", principal: outside.principal, provenance: outside.provenance, ...(legacy ? { legacy: true } : {}) } as const;
   const scopes = outside.scopes.map(normalizedScope);
   const id = codingDigest(holder), fingerprint = codingDigest(outside), scopeDigest = codingDigest(scopes);
-  return session.commit<"reserved" | "replayed">(async tx => {
+  const apply = async (tx: Tx): Promise<"reserved" | "replayed"> => {
     const open = parseCoding("open", await tx.doc(codingOpen));
     if (legacy) legacy.authority.requireSupervisor(legacy.tasks);
     const previous = open.outside.find(item => item.id === id);
     if (previous !== undefined) {
-      if (previous.fingerprint !== fingerprint || codingDigest(previous.claimKeys) !== codingDigest(scopes.map(claimKey))) {
+      if (previous.fingerprint !== fingerprint || (legacy?.launch && previous.scopeDigest !== scopeDigest) ||
+          codingDigest(previous.claimKeys) !== codingDigest(scopes.map(claimKey))) {
         throw new CodingError("Outside reservation changed under the same identity");
       }
       for (const scope of scopes) {
@@ -101,12 +105,14 @@ async function protect(session: Harness, request: CodingOutside, legacy?: { task
       }
       return "replayed";
     }
+    if (legacy?.launch?.action === "check") throw new CodingError("Missing legacy launch reservation");
     if (open.outside.length >= 128) throw new CodingError("Outside coding reservation limit reached");
     const claimKeys = await reserve(tx, holder, scopes, legacy ? "legacy" : "outside");
     open.outside.push({ id, fingerprint, scopeDigest, claimKeys });
     parseCoding("open", open);
     return "reserved";
-  }, BACKGROUND_CONTEXT);
+  };
+  return legacy?.launch ? apply(legacy.launch.tx) : session.commit(apply, BACKGROUND_CONTEXT);
 }
 
 /** Inventory an existing authenticated outside owner. This never authorizes a launch. */
@@ -115,8 +121,8 @@ export async function protectOutside(session: Harness, request: CodingOutside): 
 }
 
 /** Reserve every partition before a new legacy writer. Never use outside inventory as a permit. */
-export async function reserveLegacy(tasks: TaskStore, authority: CodingAuthority, request: CodingOutside): Promise<"reserved" | "replayed"> {
-  return protect(tasks.session, request, { tasks, authority });
+export async function reserveLegacy(tasks: TaskStore, authority: CodingAuthority, request: CodingOutside, launch?: Launch): Promise<"reserved" | "replayed"> {
+  return protect(tasks.session, request, { tasks, authority, launch });
 }
 
 type Drain = { keys: string[]; token: string; since: number };

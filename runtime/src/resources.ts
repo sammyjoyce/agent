@@ -37,49 +37,64 @@ export class ResourceStore {
     return item;
   }
   async attach(taskId: string): Promise<void> {
+    await this.tasks.prepare();
     await this.session.commit(async (tx) => {
+      if (await this.tasks.isCodingOnlyIn(tx, taskId)) throw new TaskError("A coding-only task cannot attach native worktrees");
       const resources = await tx.doc(Resources);
       const owned = resources.resources.filter((item) => item.record.task_id === taskId);
       if (owned.some((item) => item.record.state.state === "retiring" || item.record.state.state === "partial")) {
         throw new TaskError("A task worktree is retiring or needs cleanup reconciliation; do not attach to it");
       }
-      for (const item of owned) {
-        if (item.record.state.state !== "removed" && !item.record.consumers.includes(taskId)) item.record.consumers.push(taskId);
+      for (const { record } of owned) {
+        if (record.state.state === "removed") continue;
+        const { id, task_id, host_id, repository, branch } = record;
+        await this.tasks.nativePermitIn(tx, { type: "worktree", task_id, allocation_id: id, host_id, repository, branch }, "check");
+        if (!record.consumers.includes(taskId)) record.consumers.push(taskId);
       }
     }, BACKGROUND_CONTEXT);
   }
-  async allocate(request: WorktreeAllocation, call: HostCall): Promise<ResourceRecord> {
-    await this.tasks.get(request.task_id, "native");
-    const created = await this.session.commit(async (tx) => {
+  async allocate({ task_id, allocation_id, host_id, repository, branch }: WorktreeAllocation, call: HostCall): Promise<ResourceRecord> {
+    const request = { task_id, allocation_id, host_id, repository, branch };
+    const target = { ...request, type: "worktree" } as const;
+    await this.tasks.prepare();
+    const permit = await this.session.commit(async (tx) => {
       const resources = await tx.doc(Resources);
-      const previous = resources.resources.find((item) => item.record.id === request.allocation_id);
+      const previous = resources.resources.find((item) => item.record.id === allocation_id);
       if (previous !== undefined) {
-        if (previous.record.task_id !== request.task_id || previous.record.host_id !== request.host_id ||
-            previous.record.repository !== request.repository || previous.record.branch !== request.branch) {
+        if (previous.record.task_id !== task_id || previous.record.host_id !== host_id ||
+            previous.record.repository !== repository || previous.record.branch !== branch) {
           throw new TaskError("A resource allocation ID cannot be reused for another request");
         }
-        return false;
+        await this.tasks.nativePermitIn(tx, target, "check");
+        return;
       }
-      resources.resources.push({ record: { id: request.allocation_id, host_id: request.host_id, task_id: request.task_id,
-        repository: request.repository, branch: request.branch, consumers: [request.task_id], state: { state: "allocating" } },
+      const permit = await this.tasks.nativePermitIn(tx, target, "reserve");
+      resources.resources.push({ record: { id: allocation_id, host_id, task_id, repository, branch,
+        consumers: [task_id], state: { state: "allocating" } },
         plan: null, receipt: null });
-      return true;
+      return permit;
     }, BACKGROUND_CONTEXT);
-    if (created) {
+    if (permit !== undefined) {
+      let emitted = false;
       try {
+        await this.tasks.verifyNative(target, permit);
+        emitted = true;
         const result = await call({ type: "resource_allocate", request });
         if (result.type !== "resource") throw new TaskError("Worktree allocation was not confirmed; inspect the recorded allocation before retrying");
         await this.adopt(result.report);
-      } catch {
+      } catch (error) {
         await this.session.commit(async (tx) => {
-          const item = await this.entry(tx, request.allocation_id);
+          const item = await this.entry(tx, allocation_id);
           if (item.record.state.state === "allocating") item.record.state = {
-            state: "held", identity: null, reason: "Allocation outcome is uncertain; inspect this allocation instead of creating another worktree",
+            state: "held", identity: null, reason: emitted
+              ? "Allocation outcome is uncertain; inspect this allocation instead of creating another worktree"
+              : "Allocation stopped before host dispatch because authorization could not be confirmed",
           };
         }, BACKGROUND_CONTEXT);
+        if (!emitted) throw error;
       }
     }
-    return (await this.owned(request.allocation_id)).record;
+    return (await this.owned(allocation_id)).record;
   }
   private async adopt(report: ResourceReport): Promise<void> {
     await this.session.commit(async (tx) => {
