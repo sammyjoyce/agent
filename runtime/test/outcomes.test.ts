@@ -583,7 +583,7 @@ test("empty, failed and aborted native child answers remain failures", async (t)
 });
 
 test("dismissal preserves a child report that has not been delivered to its parent", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-child-report-")); const app = await open(directory);
+  const directory = await mkdtemp(join(tmpdir(), "agent-child-report-")); let app = await open(directory);
   try {
     const parent = await app.prepare();
     app.faux.setResponses([fauxAssistantMessage("Please review the terms.")]);
@@ -594,11 +594,23 @@ test("dismissal preserves a child report that has not been delivered to its pare
     await app.tasks.update(parent.task_id, task => {
       task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
     });
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+    const actor = (await app.tasks.get(parent.task_id)).agents[0]; assert.ok(actor);
+    const report = (await app.sources.events({ pending: true })).find(record => record.outcome?.conversation_id === actor.conversation_id);
+    assert.ok(report);
+    await app.sources.decide([report.key], { type: "task", task_id: parent.task_id });
     const result = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
     assert.deepEqual(result, [{ task_id: parent.task_id, outcome: "busy" }]);
     await app.run(child);
     const saved = await app.tasks.get(parent.task_id);
     assert.equal(saved.pending.filter(input => input.content.includes("The term changed.")).length, 1);
+    app.faux.setResponses([fauxAssistantMessage("The parent has the new term.")]);
+    await app.run(parent);
+    await app.tasks.update(parent.task_id, task => {
+      task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+    });
+    const after = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
+    assert.equal(after[0]?.outcome, "dismissed");
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 

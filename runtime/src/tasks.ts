@@ -256,6 +256,7 @@ export type NoticePublication = "published" | "queued";
 export type OutcomeSink = {
   prepare?(): Promise<void>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
+  recordChildResultIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   hasPendingResultIn(tx: Tx, taskId: string, conversationId: string): Promise<boolean>;
   deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   assertSourceRemovalIn(tx: Tx, taskId: string, sources: readonly SourceRef[]): Promise<void>;
@@ -1744,7 +1745,7 @@ export class TaskStore {
     const outcome: TaskOutcome = { ...this.outcome(task, agent.conversation_id, origin?.entry_id ?? null,
       origin?.call_id ?? null, failure), summary: agent.summary,
       state: failure === undefined ? { state: "progress" } : { state: "failed", reason: failure } };
-    await this.outcomes?.recordIn(tx, outcome, false);
+    await this.outcomes?.recordChildResultIn(tx, outcome);
   }
   async waitAgents(taskId: string, timeoutMs: number): Promise<TaskAgentRecord[]> {
     const deadline = Date.now() + timeoutMs;
@@ -1767,8 +1768,10 @@ export class TaskStore {
           await this.hasNativeWorkIn(tx, conversationId)) return true;
       if (agent === undefined) continue;
       // A crash can leave a native final before reportAgentIn, or a report before parent delivery.
-      if (actor.state.state === "open" && (await tx.scanTasks({ conversationId,
-        kind: GenerationTask.definition.name, order: "descending" }, 1)).items.length > 0) return true;
+      if (actor.state.state === "open") {
+        const latest = (await tx.scanTasks({ conversationId, kind: GenerationTask.definition.name, order: "descending" }, 1)).items[0];
+        if (latest?.state.status === "terminal" && latest.state.outcome.status === "completed") return true;
+      }
       if (await this.outcomes?.hasPendingResultIn(tx, task.id, actor.conversation_id)) return true;
     }
     return false;
