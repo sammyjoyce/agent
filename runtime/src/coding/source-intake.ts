@@ -9,6 +9,8 @@ import type { CodingAuthority } from "./authority.js";
 import { causeKey } from "./changes.js";
 import { CodingError, codingDigest } from "./records.js";
 
+export class UnavailableSourceVersion extends CodingError {}
+
 export type ResolvedSource = { request: CodingRequest; change: CodingChange };
 
 /** Installed only for one authenticated, owner-filtered account. Undefined means ordinary, not failed discovery. */

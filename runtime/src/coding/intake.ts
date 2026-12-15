@@ -18,7 +18,7 @@ import { offerCodingNotice, resumeCodingNotices } from "./notices.js";
 import { assignmentIn, codingAssignments, codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
 import type { JobDecision } from "./job-intake.js";
 import { legacyOwner, nativeResolver } from "./legacy.js";
-import type { CodingSourceIntake } from "./source-intake.js";
+import { UnavailableSourceVersion, type CodingSourceIntake } from "./source-intake.js";
 
 type Lane = Omit<CodingCaller, "identity">;
 
@@ -235,7 +235,9 @@ export class CodingIntake {
       resolve: async event => {
         const entries = plans.filter(({ origin }) => origin.type === "github" && origin.eventId === event.id);
         if (!this.holds.has(codingDigest(["github", source.account, event.id]))) return;
-        const matches = entries.filter(({ origin }) => origin.type === "github" && origin.version === event.version && origin.digest === codingDigest(event));
+        const versions = entries.filter(({ origin }) => origin.type === "github" && origin.version === event.version);
+        if (!versions.length) throw new UnavailableSourceVersion("Unresolved source version");
+        const matches = versions.filter(({ origin }) => origin.type === "github" && origin.digest === codingDigest(event));
         if (matches.length !== 1 || !matches[0]) throw new CodingError("Unresolved source version");
         const { request, change } = matches[0];
         return { request, change };

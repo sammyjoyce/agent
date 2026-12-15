@@ -299,4 +299,16 @@ test("captured feedback and an authenticated poll race both devices without laun
   const protectedAccount = disabled.source(source); assert.ok(protectedAccount);
   await assert.rejects(protectedAccount.resolve({ ...event, version: "2" }), CodingError);
   assert.equal(await protectedAccount.resolve({ ...event, id: "ordinary" }), undefined);
+  const reopened = new SourceJournal(next.session, next.tasks);
+  const held = await reopened.admitPoll({ ...page, events: [{ ...event, version: "2" }], checkpoint: { value: "changed" } },
+    result.state.checkpoint, protectedAccount);
+  assert.equal(held.state.coverage.status, "unavailable");
+  assert.equal(held.checkpoint_advanced, false);
+  assert.deepEqual(held.state.checkpoint, result.state.checkpoint);
+  const other = { ...source, account: "unrelated" };
+  const ordinary = await reopened.admitPoll({ ...page, source: other,
+    events: [{ ...event, source: { ...event.source, account: other.account } }] }, null, disabled.source(other));
+  assert.equal(ordinary.checkpoint_advanced, true);
+  assert.equal(ordinary.new_events, 1);
+  assert.deepEqual((await reopened.events({ pending: true })).map(row => row.event.source.account), [other.account]);
 });

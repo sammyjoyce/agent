@@ -5,7 +5,7 @@ import { defineDoc, defineDocFamily, defineExtension, defineTool, LiveDoc, ROOT_
   type ConversationId, type Extension, type Harness, type TaskId, type TaskInspection, type Tx, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { admitChangeIn, afterChangeCommit } from "./coding/admission.js";
 import { CodingError } from "./coding/records.js";
-import { resolveSource, verifyWebhook, type CodingSourceIntake, type CodingSourceReceipt, type SignedWebhook,
+import { resolveSource, UnavailableSourceVersion, verifyWebhook, type CodingSourceIntake, type CodingSourceReceipt, type SignedWebhook,
   type SourceFinding, type VerifiedWebhook, type WebhookPolicy } from "./coding/source-intake.js";
 import type { SourceBatch } from "./generated/SourceBatch.js";
 import type { SourceCheckpoint } from "./generated/SourceCheckpoint.js";
@@ -350,7 +350,13 @@ export class SourceJournal {
       }
       for (const event of batch.events) {
         const key = delivery?.key ?? eventKey(event);
-        if (!plans.has(key)) plans.set(key, await resolveSource(intake, event, delivery));
+        if (plans.has(key)) continue;
+        try { plans.set(key, await resolveSource(intake, event, delivery)); }
+        catch (error) {
+          if (delivery || !(error instanceof UnavailableSourceVersion)) throw error;
+          return this.commitOneFindingAtATime({ source: batch.source, events: [], checkpoint: null,
+            coverage: { status: "unavailable", message: "A source version needs current authorization" } }, expected, new Map(), intake);
+        }
       }
       await this.tasks.prepare();
     }
