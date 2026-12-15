@@ -1542,6 +1542,69 @@
         "mixed"
       ]
     },
+    "CodingNativePermission": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "general"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outside": {
+              "$ref": "#/$defs/CodingOutside"
+            },
+            "type": {
+              "type": "string",
+              "const": "legacy"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "outside"
+          ]
+        }
+      ]
+    },
+    "CodingNativeRule": {
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "permission": {
+          "$ref": "#/$defs/CodingNativePermission"
+        },
+        "targetDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "taskId",
+        "targetDigest",
+        "observedAt",
+        "expiresAt",
+        "permission"
+      ]
+    },
     "CodingNextStep": {
       "type": "string",
       "enum": [
@@ -1903,6 +1966,16 @@
       "properties": {
         "coordinator": {
           "type": "string"
+        },
+        "nativeRules": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/CodingNativeRule"
+          },
+          "maxItems": 64
         },
         "plans": {
           "type": "array",

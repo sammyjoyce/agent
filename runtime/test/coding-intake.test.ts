@@ -16,7 +16,8 @@ import { FeedbackDispatcher } from "../src/feedback-dispatch.js";
 import { FeedbackStore } from "../src/feedback.js";
 import type { SourceBatch } from "../src/generated/SourceBatch.js";
 import { SourceJournal } from "../src/sources.js";
-import { TaskError } from "../src/tasks.js";
+import { TaskError, type HostCall } from "../src/tasks.js";
+import { binding, host as fixtureHost } from "./delegation.js";
 import type { CodingCaller } from "../src/generated/CodingCaller.js";
 import type { CodingAdmissionPlan } from "../src/generated/CodingAdmissionPlan.js";
 import type { CodingStartup } from "../src/generated/CodingStartup.js";
@@ -141,6 +142,40 @@ test("scheduled and manual policy pins join chat, including after a previous occ
   assert.equal((await app.live()).length, 1);
   assert.deepEqual(native, []);
   assert.equal(app.faux.state.callCount, 0);
+});
+
+test("startup binds legacy and unrelated workers to one exact target, even across policy loss", async t => {
+  const app = await fixture(t);
+  const host = { ...fixtureHost, host_id: binding.host_id };
+  const ordinary = async () => app.tasks.create({ title: "Calendar", outcome: "Review the invitation" });
+  const scoped = await ordinary(), unrelated = await ordinary(), unclassified = await ordinary();
+  const target = (id: string) => ({ task_id: id, type: "worker", host_id: host.host_id, cwd: host.cwd });
+  const rule = (id: string) => ({ taskId: id, targetDigest: codingDigest(["agent.coding.native", 1, target(id)]),
+    observedAt: app.clock.now(), expiresAt: app.clock.now() + 120_000 });
+  const outside = { principal: "legacy", provenance: "observed", scopes: app.plan.request.assignments.flatMap(item => item.scopes) };
+  app.startup.policy.nativeRules = [{ ...rule(scoped.id), permission: { type: "legacy", outside } },
+    { ...rule(unrelated.id), permission: { type: "general" } }];
+  await app.open();
+  const emitted: string[] = [];
+  const call: HostCall = async command => {
+    if (command.type === "on_node") {
+      emitted.push(command.command.type);
+      return { type: "worker_presence", presence: { state: "present", running: true } };
+    }
+    emitted.push(command.type);
+    return { type: "spawned", binding };
+  };
+  await assert.rejects(app.tasks.dispatch(scoped.id, host, call), CodingError);
+  await assert.rejects(app.tasks.dispatch(unclassified.id, host, call), CodingError);
+  await assert.rejects(app.tasks.dispatch(unrelated.id, { ...host, cwd: "/another" }, call), CodingError);
+  await app.tasks.dispatch(unrelated.id, host, call);
+  assert.deepEqual(emitted, ["spawn_workspace_worker"]);
+  const next = await app.reopen();
+  await CodingIntake.open(next.tasks, next.authority, undefined);
+  await assert.rejects(next.tasks.dispatch(scoped.id, host, call), CodingError);
+  assert.deepEqual(emitted, ["spawn_workspace_worker"]);
+  await next.tasks.dispatch(unclassified.id, host, call);
+  assert.deepEqual(emitted, ["spawn_workspace_worker", "inspect_worker", "spawn_workspace_worker"]);
 });
 
 test("a disabled policy cannot convert protected jobs and inputs back into ordinary work", async t => {

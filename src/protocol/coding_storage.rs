@@ -84,6 +84,28 @@ pub struct CodingPolicy {
     pub coordinator: String,
     #[schemars(length(min = 1, max = 64))]
     pub plans: Vec<CodingAdmissionPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
+    #[ts(optional)]
+    pub native_rules: Option<Vec<CodingNativeRule>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingNativeRule {
+    pub task_id: String,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub target_digest: Sha256Hex,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    pub permission: CodingNativePermission,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingNativePermission {
+    General,
+    Legacy { outside: CodingOutside },
 }
 
 #[derive(Serialize, JsonSchema, TS)]

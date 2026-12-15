@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
+import type { CodingNativeRule } from "../generated/CodingNativeRule.js";
 import type { CodingOutside } from "../generated/CodingOutside.js";
 import type { WorktreeAllocation } from "../generated/WorktreeAllocation.js";
 import type { TaskStore } from "../tasks.js";
@@ -13,6 +14,27 @@ export type NativeTarget =
 
 /** Resolve the exact target against authenticated policy. Selectors are not evidence of ownership. */
 export type LegacyResolver = (target: Readonly<NativeTarget>) => CodingOutside | "general" | undefined;
+
+export function legacyOwner(taskId: string) { return codingDigest(["legacy", taskId]); }
+
+export function nativeResolver(rules: readonly CodingNativeRule[], authority: CodingAuthority): LegacyResolver {
+  const byTarget = new Map<string, CodingNativeRule>();
+  for (const rule of rules) {
+    if (rule.observedAt >= rule.expiresAt || byTarget.has(rule.targetDigest)) throw new CodingError("Invalid or ambiguous native policy");
+    byTarget.set(rule.targetDigest, rule);
+  }
+  return target => {
+    const rule = byTarget.get(codingDigest(["agent.coding.native", 1, target]));
+    const now = authority.now();
+    if (!rule || rule.taskId !== target.task_id || now < rule.observedAt || now - rule.observedAt > 60_000 || now >= rule.expiresAt) return;
+    const { permission } = rule;
+    switch (permission.type) {
+      case "general": return "general";
+      case "legacy": return permission.outside;
+      default: permission satisfies never; throw new CodingError("Unknown native permission");
+    }
+  };
+}
 
 export class LegacyGate {
   private policy?: { authority: CodingAuthority; resolve: LegacyResolver };
@@ -36,7 +58,7 @@ export class LegacyGate {
     if (!this.active) return "general";
     const policy = this.policy;
     // A new allocation ID must not bypass a missing policy on restart. With policy, classify each target separately.
-    const owner = codingDigest(["legacy", target.task_id]);
+    const owner = legacyOwner(target.task_id);
     if (!policy) {
       if (this.prior.includes(owner)) throw new CodingError("Legacy launch requires its original policy");
       return "general";

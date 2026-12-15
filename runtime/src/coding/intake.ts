@@ -13,6 +13,7 @@ import type { CodingAuthority } from "./authority.js";
 import { controlCoding, readCodingWork, respondCodingDecision, type CodingAccess } from "./decisions.js";
 import { codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
 import type { JobDecision } from "./job-intake.js";
+import { legacyOwner, nativeResolver } from "./legacy.js";
 import type { CodingSourceIntake } from "./source-intake.js";
 
 type Lane = Omit<CodingCaller, "identity">;
@@ -78,6 +79,9 @@ export class CodingIntake {
       this.plans.set(parentId, plan);
       for (const key of routeKeys(plan)) this.holds.add(key);
     }
+    const rules = policy.nativeRules ?? [];
+    for (const rule of rules) if (rule.permission.type === "legacy") this.holds.add(legacyOwner(rule.taskId));
+    tasks.useLegacyPolicy(authority, nativeResolver(rules, authority));
   }
 
   get hasHolds() { return this.holds.size > 0; }
