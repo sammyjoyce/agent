@@ -174,7 +174,7 @@ test("ready observation streams do not consume coordinator request admission", {
   } finally { lines.close(); child.kill(); await closed; await rm(directory, { recursive: true, force: true }); }
 });
 
-test("real bridge ignores a delayed interrupt after Done and still interrupts active chat", { timeout: 10_000 }, async () => {
+test("real bridge ignores a delayed interrupt or submit after Done and still interrupts active chat", { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-late-interrupt-")); await chmod(directory, 0o700);
   const child = spawn(process.execPath, ["--no-warnings", fileURLToPath(new URL("../src/bridge.js", import.meta.url)), directory],
     { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, OPENAI_API_KEY: "" } });
@@ -195,12 +195,70 @@ test("real bridge ignores a delayed interrupt after Done and still interrupts ac
     const first = done(1); send(1, chat); await first;
     // Rust can still have this request pending while Done waits unread in its pipe.
     send(1, { type: "interrupt" });
+    send(1, { type: "submit_input", input_id: "late-input", input: "Synthetic late input", mode: "steer" });
     const barrier = done(2); send(2, { type: "status" }); await barrier;
     const active = done(3); send(3, chat); send(3, { type: "interrupt" }); await active;
     child.stdin.end(); assert.equal(await closed, 0, errors);
     assert.deepEqual(frames.filter((frame) => frame.id === 1).map((frame) => frame.event.type), ["failure", "done"],
       "A stale control must not emit another frame after the request's Done");
     assert.deepEqual(frames.filter((frame) => frame.id === 3).map((frame) => frame.event.type), ["interrupted", "done"]);
+  } finally { lines.close(); child.kill(); await closed; await rm(directory, { recursive: true, force: true }); }
+});
+
+test("real bridge drains queued worker input before Done and ignores stale submits after Done", { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-queued-worker-input-")); await chmod(directory, 0o700);
+  const child = spawn(process.execPath, ["--no-warnings", fileURLToPath(new URL("../src/bridge.js", import.meta.url)), directory],
+    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, OPENAI_API_KEY: "" } });
+  const closed = new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject); });
+  const lines = createInterface({ input: child.stdout });
+  const frames: RuntimeEvent[] = [];
+  const completed = new Map<number, () => void>();
+  let errors = ""; child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
+  lines.on("line", (line) => {
+    const event: unknown = JSON.parse(line); assert.ok(validEvent(event)); frames.push(event);
+    if (event.event.type === "done") completed.get(event.id)?.();
+  });
+  const send = (id: number, command: RuntimeCommand) => child.stdin.write(JSON.stringify({ version: 1, id, command }) + "\n");
+  const sendBatch = (items: [number, RuntimeCommand][]) =>
+    child.stdin.write(items.map(([id, command]) => JSON.stringify({ version: 1, id, command }) + "\n").join(""));
+  const done = (id: number) => new Promise<void>((resolve) => { completed.set(id, resolve); });
+  const runTask: RuntimeCommand = {
+    type: "run_task",
+    task_id: "00000000-0000-4000-8000-000000000001",
+    allocation_id: "00000000-0000-4000-8000-000000000002",
+    binding: {
+      host_id: "11111111-1111-4111-8111-111111111111",
+      session_id: "synthetic-session",
+      window_id: "synthetic-window",
+      block_id: "synthetic-block",
+      rex_instance_id: "33333333-3333-4333-8333-333333333333",
+    },
+    instructions: "",
+    model: DEFAULT_MODEL,
+    cwd: "/tmp",
+    interactive: true,
+  };
+  try {
+    const queuedWorker = done(1);
+    sendBatch([
+      [1, runTask],
+      [1, { type: "worker_input", input_id: "in-flight-worker", input: "Synthetic queued worker input" }],
+    ]);
+    await queuedWorker;
+    const firstBarrier = done(2); send(2, { type: "status" }); await firstBarrier;
+    const queuedSubmit = done(3);
+    sendBatch([
+      [3, runTask],
+      [3, { type: "submit_input", input_id: "in-flight-submit", input: "Synthetic queued submit", mode: "steer" }],
+    ]);
+    await queuedSubmit;
+    send(3, { type: "submit_input", input_id: "late-submit", input: "Synthetic stale submit", mode: "steer" });
+    const secondBarrier = done(4); send(4, { type: "status" }); await secondBarrier;
+    child.stdin.end(); assert.equal(await closed, 0, errors);
+    assert.deepEqual(frames.filter((frame) => frame.id === 1).map((frame) => frame.event.type), ["failure", "input_rejected", "done"],
+      "A queued worker_input must settle before the request's Done");
+    assert.deepEqual(frames.filter((frame) => frame.id === 3).map((frame) => frame.event.type), ["failure", "input_rejected", "done"],
+      "Live submit_input rejection must arrive before Done and post-Done submit_input must emit nothing");
   } finally { lines.close(); child.kill(); await closed; await rm(directory, { recursive: true, force: true }); }
 });
 

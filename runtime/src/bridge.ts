@@ -1424,13 +1424,15 @@ try {
       continue;
     }
     if (request.command.type === "submit_input") {
-      submitInput(mainViews.get(request.id)?.owner ?? request.id, {
+      if (!activeCommands.has(request.id)) continue;
+      const target = mainViews.get(request.id)?.owner ?? request.id;
+      submitInput(target, {
         input_id: request.command.input_id,
         input: request.command.input,
         mode: request.command.mode,
         ...(request.command.origin === undefined ? {} : { origin: request.command.origin }),
         ...(request.command.attachments === undefined ? {} : { attachments: request.command.attachments }),
-      });
+      }, activeCommands.has(target) ? target : request.id);
       continue;
     }
     if (request.command.type === "host_reply") {
@@ -1442,18 +1444,26 @@ try {
       continue;
     }
     if (request.command.type === "worker_input" || request.command.type === "detach_worker") {
+      if (!activeCommands.has(request.id)) continue;
       const worker = workers.get(request.id);
       if (worker === undefined) continue;
       if (request.command.type === "detach_worker") worker.controller.abort();
       else {
-        const { input, input_id } = request.command;
-        try {
+        const { input, input_id, attachments } = request.command;
+        if (ending.has(request.id)) {
+          emit(request.id, { type: "input_rejected", input_id, message: "The turn ended before admission; retry this input." });
+          continue;
+        }
+        const operations = inputControls.get(request.id) ?? new Set<Promise<void>>();
+        inputControls.set(request.id, operations);
+        const operation = (async () => {
           if (worker.controller.signal.aborted) throw new TaskError("This worker is detaching");
-          await (await app()).tasks.input(worker.command, input, input_id, undefined, request.command.attachments);
-        } catch (error) {
+          await (await app()).tasks.input(worker.command, input, input_id, undefined, attachments);
+        })().catch((error: unknown) => {
           emit(request.id, { type: "input_rejected", input_id,
             message: error instanceof TaskError ? error.message : "Input could not be saved; its previous history is retained" });
-        }
+        }).finally(() => { operations.delete(operation); });
+        operations.add(operation);
       }
       continue;
     }
