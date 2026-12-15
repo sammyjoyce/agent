@@ -1143,8 +1143,24 @@ async fn run(
         let node = {
             let (rex, daemon, launch) = (rex.clone(), daemon.clone(), launch.clone());
             let name = config.node_name.clone();
+            let policy = config.node_policy.clone();
             async move {
-                match discovery::local_node(&rex, None, launch, name.as_deref(), &daemon).await {
+                if policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.local().is_none())
+                {
+                    return Ok(None);
+                }
+                match discovery::local_node(
+                    &rex,
+                    None,
+                    launch,
+                    name.as_deref(),
+                    &daemon,
+                    policy.as_ref(),
+                )
+                .await
+                {
                     Ok(node) => Ok(Some(node)),
                     // Exit so the service manager restarts us once the private Rex is up.
                     Err(error) if rex.is_private() => {
@@ -5015,7 +5031,11 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
         coordinator.is_some(),
         "A worker needs a selected coordinator"
     );
-    let _scrawl = scrawl_watcher(client);
+    let general = config
+        .node_policy
+        .as_ref()
+        .is_none_or(|policy| policy.local().is_some_and(config::NodeAccess::general));
+    let _scrawl = general.then(|| scrawl_watcher(client));
     let daemon = agent_cli::tailnet::Daemon::new(config.tailscale_socket.as_deref())?;
     let executor = Arc::new(
         host::Executor::with_tailscale(directory, daemon.clone(), rex.clone())
@@ -5060,47 +5080,72 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                     .context("Missing worker launch metadata")?,
                 config.node_name.as_deref(),
                 &daemon,
+                config.node_policy.as_ref(),
             )
             .await?;
-            let settings = coordinator_answer(environment(client)).await?;
-            configure_messages(&settings.sources).await;
-            let (reader, mut writer, child, link, coordinator_id) = coordinator_answer(async {
-                let mut wire = connection(client, false).await?;
-                write_command(
-                    &mut *wire.writer,
-                    &RuntimeCommand::ConnectWorker { node: node.clone() },
-                )
+            if general {
+                let settings = coordinator_answer(environment(client)).await?;
+                configure_messages(&settings.sources).await;
+            }
+            let (reader, mut writer, child, link, coordinator_id, coding) =
+                coordinator_answer(async {
+                    let mut wire = connection(client, false).await?;
+                    write_command(
+                        &mut *wire.writer,
+                        &RuntimeCommand::ConnectWorker { node: node.clone() },
+                    )
+                    .await?;
+                    let mut reader = FrameReader::new(BufReader::new(wire.reader));
+                    let frame = reader
+                        .next_frame()
+                        .await?
+                        .context("Coordinator closed the worker registration")?;
+                    let ready = decode_coordinator_event(&frame)?;
+                    let RuntimeEventKind::WorkerReady {
+                        coordinator_id,
+                        owner_epoch,
+                        ..
+                    } = ready
+                    else {
+                        bail!("Coordinator did not accept this worker");
+                    };
+                    let link = OwnerLink::new(coordinator_id, owner_epoch);
+                    let coding = agent_cli::broker::observations::Reader::worker(
+                        &node,
+                        config.node_policy.as_ref(),
+                        &ready,
+                    );
+                    Ok((
+                        reader,
+                        wire.writer,
+                        wire.child,
+                        link,
+                        coordinator_id,
+                        coding,
+                    ))
+                })
                 .await?;
-                let mut reader = FrameReader::new(BufReader::new(wire.reader));
-                let frame = reader
-                    .next_frame()
-                    .await?
-                    .context("Coordinator closed the worker registration")?;
-                let RuntimeEventKind::WorkerReady {
-                    coordinator_id,
-                    owner_epoch,
-                    ..
-                } = decode_coordinator_event(&frame)?
-                else {
-                    bail!("Coordinator did not accept this worker");
-                };
-                let link = OwnerLink::new(coordinator_id, owner_epoch);
-                Ok((reader, wire.writer, wire.child, link, coordinator_id))
-            })
-            .await?;
             if let Err(error) = floor.admit(link) {
                 service_notice(format_args!("{error:#}"));
                 let _ = close_connection(&mut *writer, child).await;
                 return Err(error);
             }
-            Ok::<_, anyhow::Error>((node, reader, writer, child, link, coordinator_id))
+            Ok::<_, anyhow::Error>((node, reader, writer, child, link, coordinator_id, coding))
         };
         let registered = tokio::select! {
             registered = register => registered,
             signal = &mut shutdown => { signal?; return Ok(()); }
         };
         match registered {
-            Ok((node, mut reader, mut writer, child, link, coordinator_id)) => {
+            Ok((
+                node,
+                mut reader,
+                mut writer,
+                child,
+                link,
+                coordinator_id,
+                (coding, mut observations),
+            )) => {
                 delay = 1;
                 if let Some(status) = &status {
                     let coordinator_id =
@@ -5116,6 +5161,9 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                 let collector = rex.clone();
                 let terminal = terminal.clone();
                 let collection = WatchGuard(tokio::spawn(async move {
+                    if !general {
+                        return;
+                    }
                     let client = ClientContext {
                         config: &profile,
                         coordinator: target.as_deref(),
@@ -5157,6 +5205,10 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                                 service_notice(format_args!("{error:#}"));
                                 return Err(error);
                             }
+                            observation = observations.next(), if coding.is_some() => {
+                                floor.check(link)?;
+                                write_command(&mut *writer, &RuntimeCommand::WorkerObservation { observation: Box::new(observation) }).await?;
+                            }
                             completed = effects.next(), if !effects.is_empty() => {
                                 let reply = completed?.context("Worker effect queue closed")?;
                                 write_command(&mut *writer, &RuntimeCommand::HostReply { call_id: reply.call_id, result: reply.result }).await?;
@@ -5164,6 +5216,12 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                             frame = reader.next_frame() => {
                                 let frame = frame?.context("Coordinator closed the worker connection")?;
                                 match decode_coordinator_event(&frame)? {
+                                    RuntimeEventKind::WorkerObservationCancel { subscription } if coding.is_some() => {
+                                        if let Some(reader) = &coding { reader.cancel(*subscription); }
+                                    }
+                                    RuntimeEventKind::WorkerObservationAck { subscription, sequence } if coding.is_some() => {
+                                        observations.acknowledge(&subscription, sequence);
+                                    }
                                     RuntimeEventKind::HostCancel { call_id } => { effects.cancel(&call_id); }
                                     RuntimeEventKind::HostCall { call_id, command } => {
                                         if let Err(error) = floor.check(link) {
@@ -5176,7 +5234,15 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                                             return Err(error);
                                         }
                                         let executor = executor.clone();
+                                        let reader = coding.clone();
                                         if let Admission::Rejected(reply) = effects.spawn(call_id, |cancelled| async move {
+                                            if matches!(*command, agent_cli::protocol::HostCommand::Describe { .. } | agent_cli::protocol::HostCommand::Observe { .. })
+                                                && let Some(reader) = reader {
+                                                return reader.execute(&command, cancelled).await;
+                                            }
+                                            if !general {
+                                                return HostResult::Failed { delivery: Some(HostDelivery::NotStarted), message: "No ordinary work is allowed on this node".into() };
+                                            }
                                             executor.execute_cancelled(*command, cancelled).await
                                         })? {
                                             write_command(&mut *writer, &RuntimeCommand::HostReply { call_id: reply.call_id, result: reply.result }).await?;
@@ -5190,6 +5256,8 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                 }
                 .await;
                 drop(collection);
+                drop(coding);
+                drop(observations);
                 // Reconnecting must not abandon a write admitted by this connection.
                 let mut draining = effects.shutdown();
                 let mut drained = Ok(());

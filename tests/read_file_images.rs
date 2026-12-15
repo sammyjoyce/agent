@@ -214,6 +214,7 @@ impl Coordinator {
                 bootstrap: bootstrap.clone(),
             },
             RuntimeCommand::SetConnectedNodes {
+                placement: None,
                 host_ids: vec![HOST_ID.into()],
             },
         ] {
@@ -673,6 +674,7 @@ async fn a_registered_worker_serves_image_reads_from_its_own_host() {
                 RuntimeCommand::ConnectWorker { .. } => {
                     attached
                         .send([RuntimeEventKind::WorkerReady {
+                            coding_version: None,
                             connection_id: "invented-connection".into(),
                             coordinator_id: None,
                             owner_epoch: None,

@@ -11,6 +11,8 @@ import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { CoordinatorEnvironment } from "../src/environment.js";
+import type { ObservationCall } from "../src/coding/observations.js";
+import type { CodingRoute } from "../src/generated/CodingRoute.js";
 import { createGuidance } from "../src/guidance.js";
 import { ConversationModels } from "../src/models.js";
 import { ResourceStore } from "../src/resources.js";
@@ -34,7 +36,7 @@ const settings: CoordinatorSettings = { model: fixtureModel, instructions: "Keep
   context_repositories: [{ id: "operations", root: "/home/desktop/operations", instructions: "Follow the owning playbook." }], sources: [] };
 const binding: WorkerRef = { host_id: coordinator.host_id, session_id: "session:33333333-3333-4333-8333-333333333333",
   window_id: "window:44444444-4444-4444-8444-444444444444", block_id: "block:55555555-5555-4555-8555-555555555555" };
-async function open(directory: string) {
+async function open(directory: string, observe?: ObservationCall) {
   const database = await openNodeSqliteDatabase(join(directory, "session.sqlite"));
   const models = createModels();
   const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 });
@@ -43,7 +45,7 @@ async function open(directory: string) {
   const session = await Harness.open(await SqliteStorage.open(database), { models, registry,
     identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const inference = new ConversationModels(models); const tasks = new TaskStore(session, inference);
-  const environment = new CoordinatorEnvironment(session); tasks.useEnvironment(environment);
+  const environment = new CoordinatorEnvironment(session, observe); tasks.useEnvironment(environment);
   const executions = new Executions(); const tools = createAppTools(tasks, executions);
   registry.install(tools.host); registry.install(tools.main); registry.install(tools.worker);
   return { session, environment, tasks, executions, tools, inference, faux, registry };
@@ -77,6 +79,76 @@ test("canonical settings and node history survive Pi reopen while online members
     await assert.rejects(app.environment.register({ ...laptop, host_id: "66666666-6666-4666-8666-666666666666", name: "DESKTOP" }), /one native Rex host/);
     assert.equal((await app.environment.environment()).nodes.length, 2);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("deployment roles filter inventory, probes, fallback and registered reads before any discovery", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-role-policy-"));
+  const route: CodingRoute = { host_id: laptop.host_id, profile: "apple", version: 1, coordinator_id: randomUUID(),
+    owner_epoch: 3, connection_id: randomUUID(), endpoint: { socket_sha256: "a".repeat(64), instance_id: randomUUID() } };
+  const attempts = { assignment_id: "b".repeat(64), attempt_id: randomUUID(), writer_generation: 1 };
+  const controller = new AbortController();
+  const machine: MachineSnapshot = { observed_at_ms: 100, os: "linux", architecture: "x86_64", logical_cpus: 4,
+    memory_total_bytes: 65536, memory_available_bytes: null, load_average: null, tailscale_ip: null };
+  const restricted = { ...laptop, machine, capabilities: { coding_version: 1, coding_endpoint: route.endpoint,
+    browser: false, browser_user_tabs: false, browser_screenshots: false, browser_profiles: false, resume_agent: false } };
+  const forbidden = { ...restricted, name: "other", host_id: randomUUID() };
+  const signals: string[] = [];
+  const call: ObservationCall = async (command) => {
+    assert.equal(command.type, "on_node");
+    if (command.type === "on_node" && command.command.type === "observe") {
+      return { type: "failed", delivery: "not_started", message: "No watch slots available" };
+    }
+    if (command.type !== "on_node" || command.command.type !== "describe") assert.fail("Unexpected managed discovery");
+    signals.push(command.host_id);
+    return { type: "described", target: command.command.target, rex_api_revision: 18,
+      observed_at_ms: Date.now(), available_inspections: 2, containment_verified: false };
+  };
+  const app = await open(directory, call);
+  try {
+    const { environment: env } = app;
+    await env.configure({ settings, node: { ...coordinator, machine } });
+    await env.register(restricted); await env.register(forbidden);
+    const all = [coordinator.host_id, laptop.host_id, forbidden.host_id];
+    env.setConnected(all);
+    assert.equal(await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal), undefined, "an advertisement alone grants nothing");
+    const placement = { general_host_ids: [coordinator.host_id], coding: [route] };
+    env.setConnected(all, placement);
+    const probes: string[] = [];
+    const visible = await env.environment(async (request) => {
+      if (request.type !== "on_node") assert.fail("unexpected fallback");
+      probes.push(request.host_id);
+      return { type: "machine_snapshot", snapshot: machine };
+    });
+    assert.deepEqual(probes, [coordinator.host_id]);
+    assert.deepEqual(visible.nodes.map((node) => node.host_id), probes);
+    assert.deepEqual(visible.online_host_ids, probes);
+    const hosts = await env.hosts("/", forbidden.host_id, []);
+    assert.deepEqual(hosts.map((host) => host.host_id), probes);
+    const host = hosts[0]; assert.ok(host);
+    await assert.rejects(env.deployment({ ...host, host_id: forbidden.host_id }));
+    assert.equal(await env.coding.describe(forbidden.host_id, "apple", attempts, controller.signal), undefined);
+    assert.equal(await env.coding.describe(laptop.host_id, "portable", attempts, controller.signal), undefined);
+    assert.deepEqual(signals, []);
+    const description = await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal);
+    assert.ok(description);
+    const pane = { ...binding, host_id: laptop.host_id, rex_instance_id: route.endpoint.instance_id };
+    assert.deepEqual(await env.coding.observe(description, pane, controller.signal), { type: "incomplete", reason: "refused" });
+    assert.deepEqual(signals, [laptop.host_id]);
+    env.setConnected([laptop.host_id], { ...placement, coding: [{ ...route, connection_id: randomUUID() }] });
+    assert.deepEqual(await env.hosts("/", null, hosts), []);
+    assert.equal(await env.defaultHost(hosts), null);
+    assert.equal((await env.coding.observe(description, pane, controller.signal)).type, "incomplete");
+    env.setConnected([], placement); env.setConnected([laptop.host_id], placement);
+    assert.equal(await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal), undefined);
+    assert.deepEqual(signals, [laptop.host_id], "no stale, offline or ineligible route crossed the host boundary");
+  } finally { await app.session.close(BACKGROUND_CONTEXT); }
+  const reopened = await open(directory, call);
+  try {
+    const { environment: env } = reopened;
+    env.setConnected([laptop.host_id], { general_host_ids: [laptop.host_id], coding: [route] });
+    assert.equal(await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal), undefined);
+    assert.equal((await env.environment()).nodes[0]?.capabilities?.coding_version, undefined);
+  } finally { await reopened.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("machine refresh probes only online hosts concurrently and preserves sampled values and unknown coverage across SQLite reopen", async () => {

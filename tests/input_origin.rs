@@ -235,6 +235,7 @@ async fn cli_and_native_origins_reach_inference_per_input_without_text_or_host_i
         &runtime,
         runtime
             .request(RuntimeCommand::SetConnectedNodes {
+                placement: None,
                 host_ids: vec![host.into()],
             })
             .await

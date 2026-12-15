@@ -225,7 +225,7 @@ async function openApplication(): Promise<Application> {
   await startup.run("task_migration", () => tasks.prepare());
   const files = retainedFiles();
   const attachments = new AttachmentStore(files); tasks.useAttachments(attachments);
-  const environment = new CoordinatorEnvironment(harness); environment.useLiveGuidance(); tasks.useEnvironment(environment);
+  const environment = new CoordinatorEnvironment(harness, backgroundCall); environment.useLiveGuidance(); tasks.useEnvironment(environment);
   const assets = join(state, "history", "assets");
   const histories = new HistoryStore(harness, assets); tasks.useHistory(histories);
   const catalog = new ConversationCatalog(harness, histories, tasks, sidechats);
@@ -837,8 +837,8 @@ async function handle(request: RuntimeRequest): Promise<void> {
       }
       case "set_connected_nodes": {
         const { environment, tasks } = await app();
-        const arrived = new Set(command.host_ids.filter((hostId) => !environment.isConnected(hostId)));
-        environment.setConnected(command.host_ids); emit(id, { type: "configured" });
+        const arrived = environment.setConnected(command.host_ids, command.placement);
+        emit(id, { type: "configured" });
         if (arrived.size > 0) void tasks.resumeActors(arrived).catch(() => {});
         break;
       }

@@ -68,6 +68,14 @@ test("LF frames preserve Unicode and UTF-8 across every byte boundary, CRLF and 
   assert.deepEqual(empty, []);
 });
 
+test("legacy worker frames remain valid without a coding route or capability", () => {
+  const ready = JSON.parse('{"type":"worker_ready","connection_id":"7"}');
+  assert.ok(validEvent({ version: 1, id: 1, event: ready }));
+  assert.ok(validRequest({ version: 1, id: 1, command: JSON.parse('{"type":"set_connected_nodes","host_ids":[]}') }));
+  assert.ok(validEvent({ version: 1, id: 1, event: { ...ready, coding_version: 1 } }));
+  assert.equal(validRequest({ version: 1, id: 1, command: { type: "worker_observation", observation: { sequence: 1 } } }), false);
+});
+
 test("machine telemetry preserves legacy environment reads and validates native IPv4 samples", () => {
   assert.equal(validRequest({ version: 1, id: 1, command: { type: "environment" } }), true);
   const snapshot: MachineSnapshot = { observed_at_ms: 1000, os: "linux", architecture: "x86_64", logical_cpus: 8,

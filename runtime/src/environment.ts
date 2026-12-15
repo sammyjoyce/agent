@@ -1,6 +1,8 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
 import { DEFAULT_MODEL } from "./models.js";
+import { CodingObservations, type ObservationCall } from "./coding/observations.js";
+import type { NodePlacement } from "./generated/NodePlacement.js";
 import type { AgentNode } from "./generated/AgentNode.js";
 import type { CoordinatorBootstrap } from "./generated/CoordinatorBootstrap.js";
 import type { CoordinatorSettings } from "./generated/CoordinatorSettings.js";
@@ -25,6 +27,10 @@ function validateNode(node: AgentNode): void {
 }
 function upsert(registry: Registry, node: AgentNode): void {
   validateNode(node);
+  if (node.capabilities) {
+    const { coding_version: _version, coding_endpoint: _endpoint, ...ordinary } = node.capabilities;
+    node = { ...node, capabilities: ordinary };
+  }
   if (registry.nodes.some((saved) => saved.node.host_id !== node.host_id && name(saved.node.name) === name(node.name))) {
     throw new EnvironmentError("Worker names must identify one native Rex host.");
   }
@@ -46,7 +52,9 @@ function upsert(registry: Registry, node: AgentNode): void {
 export class CoordinatorEnvironment {
   private connected = new Set<string>();
   private liveGuidance = false;
-  constructor(readonly session: Harness) {}
+  private general: Set<string> | undefined;
+  readonly coding: CodingObservations;
+  constructor(readonly session: Harness, call?: ObservationCall) { this.coding = new CodingObservations(call); }
   useLiveGuidance(): void { this.liveGuidance = true; }
   async configure(bootstrap: CoordinatorBootstrap): Promise<void> {
     await this.session.commit(async (tx) => {
@@ -56,11 +64,19 @@ export class CoordinatorEnvironment {
         upsert(registry, bootstrap.node); registry.coordinator_host_id = bootstrap.node.host_id;
       }
     }, BACKGROUND_CONTEXT);
+    if (bootstrap.node !== null) this.coding.register(bootstrap.node);
   }
   async register(node: AgentNode): Promise<void> {
     await this.session.commit(async (tx) => upsert(await tx.doc(State), node), BACKGROUND_CONTEXT);
+    this.coding.register(node);
   }
-  setConnected(hostIds: readonly string[]): void { this.connected = new Set(hostIds); }
+  setConnected(hostIds: readonly string[], placement?: NodePlacement): Set<string> {
+    const previous = this.connected;
+    this.general = placement === undefined ? undefined : new Set(placement.general_host_ids);
+    this.connected = new Set(hostIds.filter((id) => this.general?.has(id) ?? true));
+    this.coding.connect(new Set(hostIds), placement?.coding ?? []);
+    return new Set([...this.connected].filter((id) => !previous.has(id)));
+  }
   isConnected(hostId: string): boolean { return this.connected.has(hostId); }
   async environment(call?: HostCall): Promise<Extract<RuntimeEventKind, { type: "environment" }>> {
     const unavailable: string[] = [];
@@ -87,7 +103,7 @@ export class CoordinatorEnvironment {
     }
     const registry = await this.session.snapshot(State, BACKGROUND_CONTEXT);
     return { type: "environment", settings: registry?.settings ?? DEFAULT_SETTINGS,
-      nodes: registry?.nodes.map((saved) => saved.node) ?? [], online_host_ids: [...this.connected],
+      nodes: registry?.nodes.filter(({ node }) => this.general?.has(node.host_id) ?? true).map((saved) => saved.node) ?? [], online_host_ids: [...this.connected],
       ...(unavailable.length === 0 ? {} : { unavailable_host_ids: unavailable.sort() }) };
   }
   async model(override: ModelSelection | null): Promise<ModelSelection> {
@@ -112,7 +128,7 @@ export class CoordinatorEnvironment {
   }
   async hosts(cwd: string, origin: string | null, fallback: readonly WorkerHost[]): Promise<WorkerHost[]> {
     const registry = await this.session.snapshot(State, BACKGROUND_CONTEXT);
-    if (registry?.settings === null || registry?.settings === undefined) return [...fallback];
+    if (registry?.settings === null || registry?.settings === undefined) return this.general === undefined ? [...fallback] : [];
     const preferred = registry.coordinator_host_id;
     return registry.nodes.filter((saved) => this.connected.has(saved.node.host_id))
       .sort((left, right) => Number(right.node.host_id === preferred) - Number(left.node.host_id === preferred) || left.node.name.localeCompare(right.node.name))
@@ -120,13 +136,15 @@ export class CoordinatorEnvironment {
   }
   async defaultHost(hosts: readonly WorkerHost[]): Promise<WorkerHost | null> {
     const registry = await this.session.snapshot(State, BACKGROUND_CONTEXT);
-    if (registry?.settings === null || registry?.settings === undefined) return hosts[0] ?? null;
-    return hosts.find((host) => host.host_id === registry.coordinator_host_id) ?? null;
+    if (registry?.settings === null || registry?.settings === undefined) return this.general === undefined ? hosts[0] ?? null : null;
+    return hosts.find((host) => host.host_id === registry.coordinator_host_id &&
+      (this.general === undefined || host.host_id !== null && this.connected.has(host.host_id))) ?? null;
   }
   async deployment(host: WorkerHost, bindingHostId?: string, model?: ModelSelection | null): Promise<WorkerHost> {
     const registry = await this.session.snapshot(State, BACKGROUND_CONTEXT);
-    if (registry?.settings === null || registry?.settings === undefined) return host;
     const id = host.host_id ?? bindingHostId;
+    if (this.general && (!id || !this.connected.has(id))) throw new EnvironmentError("This execution host is unavailable.");
+    if (registry?.settings === null || registry?.settings === undefined) return host;
     const node = registry.nodes.find((saved) => saved.node.host_id === id)?.node;
     if (node === undefined) throw new EnvironmentError("This task's native execution host is not registered.");
     if (!this.connected.has(node.host_id)) throw new EnvironmentError(`Worker ${node.name} is offline; its task was retained.`);
@@ -135,6 +153,7 @@ export class CoordinatorEnvironment {
   route(command: HostCommand, node: WorkerHost | null): HostCommand {
     if (!["exec", "read_file", "write_file", "edit_file", "attachment_write"].includes(command.type)) return command;
     if (node === null) throw new EnvironmentError("The coordinator execution host is offline; choose a connected host explicitly.");
+    if (this.general && (!node.host_id || !this.connected.has(node.host_id))) throw new EnvironmentError("This execution host is unavailable.");
     return node.host_id === null || node.host_id === undefined ? command : { type: "on_node", host_id: node.host_id, command };
   }
 }

@@ -721,6 +721,74 @@
         "summary"
       ]
     },
+    "CodingEndpoint": {
+      "type": "object",
+      "properties": {
+        "instance_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "socket_sha256": {
+          "description": "Digest of the explicit node-local socket. The coordinator cannot supply a path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "socket_sha256",
+        "instance_id"
+      ]
+    },
+    "CodingProfile": {
+      "type": "string",
+      "enum": [
+        "portable",
+        "apple"
+      ]
+    },
+    "CodingRoute": {
+      "type": "object",
+      "properties": {
+        "connection_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "coordinator_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "endpoint": {
+          "$ref": "#/$defs/CodingEndpoint"
+        },
+        "host_id": {
+          "type": "string"
+        },
+        "owner_epoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "profile": {
+          "$ref": "#/$defs/CodingProfile"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "version",
+        "host_id",
+        "profile",
+        "endpoint",
+        "connection_id",
+        "coordinator_id"
+      ]
+    },
     "ContextMatch": {
       "type": "object",
       "properties": {
@@ -1710,6 +1778,73 @@
         {
           "type": "object",
           "properties": {
+            "available_inspections": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "containment_verified": {
+              "description": "This read-only version cannot certify descendant containment.",
+              "type": "boolean"
+            },
+            "observed_at_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "rex_api_revision": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "target": {
+              "$ref": "#/$defs/ObservationTarget"
+            },
+            "type": {
+              "type": "string",
+              "const": "described"
+            }
+          },
+          "required": [
+            "type",
+            "target",
+            "rex_api_revision",
+            "available_inspections",
+            "observed_at_ms",
+            "containment_verified"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sequence": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "subscription": {
+              "$ref": "#/$defs/ObservationSubscription"
+            },
+            "type": {
+              "type": "string",
+              "const": "observed"
+            },
+            "update": {
+              "$ref": "#/$defs/ObservationUpdate"
+            }
+          },
+          "required": [
+            "type",
+            "subscription",
+            "sequence",
+            "update"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "next_offset": {
               "type": "integer",
               "format": "uint32",
@@ -2151,6 +2286,17 @@
         "ios",
         "siri",
         "carplay"
+      ]
+    },
+    "Invalidation": {
+      "type": "string",
+      "enum": [
+        "changed",
+        "placement",
+        "endpoint",
+        "disconnected",
+        "gap",
+        "expired"
       ]
     },
     "JobId": {
@@ -3061,6 +3207,28 @@
         "head"
       ]
     },
+    "NodePlacement": {
+      "description": "An in-memory projection from trusted policy, never from the stored registry.",
+      "type": "object",
+      "properties": {
+        "coding": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingRoute"
+          }
+        },
+        "general_host_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "general_host_ids",
+        "coding"
+      ]
+    },
     "NotificationRequest": {
       "oneOf": [
         {
@@ -3123,6 +3291,103 @@
           "required": [
             "type",
             "installation_id"
+          ]
+        }
+      ]
+    },
+    "ObservationSubscription": {
+      "type": "object",
+      "properties": {
+        "block_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "subscription_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "target": {
+          "$ref": "#/$defs/ObservationTarget"
+        },
+        "window_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "subscription_id",
+        "session_id",
+        "window_id",
+        "block_id"
+      ]
+    },
+    "ObservationTarget": {
+      "type": "object",
+      "properties": {
+        "assignment_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "attempt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "observation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "route": {
+          "$ref": "#/$defs/CodingRoute"
+        },
+        "writer_generation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "route",
+        "observation_id",
+        "assignment_id",
+        "writer_generation",
+        "attempt_id"
+      ]
+    },
+    "ObservationUpdate": {
+      "oneOf": [
+        {
+          "description": "Complete only for the placement and terminal process at the time of the read.",
+          "type": "object",
+          "properties": {
+            "process": {
+              "$ref": "#/$defs/TerminalProcessState"
+            },
+            "type": {
+              "type": "string",
+              "const": "snapshot"
+            }
+          },
+          "required": [
+            "type",
+            "process"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/Invalidation"
+            },
+            "type": {
+              "type": "string",
+              "const": "incomplete"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
           ]
         }
       ]
@@ -3715,6 +3980,16 @@
               "items": {
                 "type": "string"
               }
+            },
+            "placement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NodePlacement"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "type": {
               "type": "string",
@@ -5302,6 +5577,22 @@
         {
           "type": "object",
           "properties": {
+            "observation": {
+              "$ref": "#/$defs/WorkerObservation"
+            },
+            "type": {
+              "type": "string",
+              "const": "worker_observation"
+            }
+          },
+          "required": [
+            "type",
+            "observation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "call_id": {
               "type": "string"
             },
@@ -5962,6 +6253,57 @@
       "type": "string",
       "format": "uuid"
     },
+    "TerminalProcessState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "pid": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "type",
+            "pid"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "exit_code": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "type": {
+              "type": "string",
+              "const": "exited"
+            }
+          },
+          "required": [
+            "type",
+            "exit_code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
     "TimezoneId": {
       "type": "string"
     },
@@ -6106,6 +6448,25 @@
           "type": "boolean",
           "default": false
         },
+        "coding_endpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingEndpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coding_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
         "resume_agent": {
           "type": "boolean",
           "default": false
@@ -6199,6 +6560,28 @@
           ]
         }
       }
+    },
+    "WorkerObservation": {
+      "description": "A replaceable hint only. Acknowledging it says nothing about operation receipts.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/Invalidation"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "subscription": {
+          "$ref": "#/$defs/ObservationSubscription"
+        }
+      },
+      "required": [
+        "subscription",
+        "sequence",
+        "reason"
+      ]
     },
     "WorkerPresence": {
       "oneOf": [

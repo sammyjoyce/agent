@@ -1,19 +1,24 @@
 //! The coordinator owns routing; each connected node owns its local effects.
 
-use std::{collections::HashMap, path::Path, time::Duration};
+pub mod observations;
+
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, Semaphore, mpsc, oneshot, watch},
     time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
 
 use crate::{
+    broker::observations::{Channel, Reader},
+    config::NodePolicy,
     context::ContextStore,
     discovery::validate_node,
     host,
+    protocol::coding::NodePlacement,
     protocol::{
         AgentNode, CoordinatorBootstrap, HostCommand, HostDelivery, HostResult, RuntimeCommand,
         RuntimeEventKind,
@@ -23,6 +28,7 @@ use crate::{
 
 struct Peer {
     generation: Uuid,
+    coding: Option<Arc<Channel>>,
     calls: mpsc::Sender<Effect>,
     stop: watch::Sender<bool>,
     resume_agent: bool,
@@ -39,6 +45,9 @@ struct Effect {
 
 pub struct Broker {
     local: Option<AgentNode>,
+    policy: Option<NodePolicy>,
+    local_coding: Option<(Arc<Channel>, Arc<Reader>)>,
+    inspections: Semaphore,
     contexts: ContextStore,
     executor: host::Executor,
     state: std::path::PathBuf,
@@ -112,6 +121,9 @@ impl Broker {
         let dreams_available = dreams.is_some() || crate::dreams::DreamsStore::holds_runs(state);
         Ok(Self {
             local,
+            policy: None,
+            local_coding: None,
+            inspections: Semaphore::new(8),
             contexts,
             executor,
             state: state.to_path_buf(),
@@ -125,6 +137,32 @@ impl Broker {
                 .unwrap_or(crate::instructions::default_path()?),
             peers: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn with_node_policy(
+        mut self,
+        policy: Option<NodePolicy>,
+        runtime: &Runtime,
+    ) -> Result<Self> {
+        if let (Some(policy), Some(node)) = (&policy, &self.local) {
+            ensure!(
+                policy.local_host_id.as_ref() == Some(&node.host_id),
+                "Local node does not match its registered ID"
+            );
+            if let Some(route) = observations::negotiate(
+                Some(policy),
+                node,
+                Uuid::new_v4(),
+                runtime.coordinator_id(),
+                runtime.owner_epoch(),
+            ) {
+                let channel = Channel::new(route);
+                self.local_coding =
+                    Reader::local(node, policy, channel.clone()).map(|reader| (channel, reader));
+            }
+        }
+        self.policy = policy;
+        Ok(self)
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -141,13 +179,30 @@ impl Broker {
         self.dreams_available
     }
 
-    fn online(&self, peers: &HashMap<String, Peer>) -> Vec<String> {
+    fn online(&self, peers: &HashMap<String, Peer>) -> RuntimeCommand {
         let mut ids: Vec<_> = peers.keys().cloned().collect();
         if let Some(local) = &self.local {
             ids.push(local.host_id.clone());
         }
         ids.sort();
-        ids
+        let placement = self.policy.as_ref().map(|policy| NodePlacement {
+            general_host_ids: policy
+                .nodes
+                .iter()
+                .filter(|(_, access)| access.general())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            coding: peers
+                .values()
+                .filter_map(|peer| peer.coding.as_ref())
+                .chain(self.local_coding.as_ref().map(|(channel, _)| channel))
+                .map(|channel| channel.route.clone())
+                .collect(),
+        });
+        RuntimeCommand::SetConnectedNodes {
+            host_ids: ids,
+            placement,
+        }
     }
 
     async fn register(
@@ -156,7 +211,18 @@ impl Broker {
         node: &AgentNode,
         calls: mpsc::Sender<Effect>,
         stop: watch::Sender<bool>,
-    ) -> Result<Uuid> {
+        authenticated_peer: Option<&str>,
+    ) -> Result<(Uuid, Option<Arc<Channel>>)> {
+        if let Some(policy) = &self.policy {
+            let access = policy
+                .nodes
+                .get(&node.host_id)
+                .context("This node is not permitted to register")?;
+            ensure!(
+                authenticated_peer.is_some() && access.peer.as_deref() == authenticated_peer,
+                "This transport does not own the registered node ID"
+            );
+        }
         validate_node(node)?;
         ensure!(
             self.local
@@ -171,10 +237,19 @@ impl Broker {
         let mut peers = self.peers.lock().await;
         control(runtime, RuntimeCommand::RegisterNode { node: node.clone() }).await?;
         let generation = Uuid::new_v4();
+        let coding = observations::negotiate(
+            self.policy.as_ref(),
+            node,
+            generation,
+            runtime.coordinator_id(),
+            runtime.owner_epoch(),
+        )
+        .map(Channel::new);
         let previous = peers.insert(
             node.host_id.clone(),
             Peer {
                 generation,
+                coding: coding.clone(),
                 calls,
                 stop,
                 resume_agent: node
@@ -199,14 +274,7 @@ impl Broker {
                     .is_some_and(|capabilities| capabilities.browser_profiles),
             },
         );
-        if let Err(error) = control(
-            runtime,
-            RuntimeCommand::SetConnectedNodes {
-                host_ids: self.online(&peers),
-            },
-        )
-        .await
-        {
+        if let Err(error) = control(runtime, self.online(&peers)).await {
             peers.remove(&node.host_id);
             if let Some(previous) = previous {
                 peers.insert(node.host_id.clone(), previous);
@@ -214,9 +282,12 @@ impl Broker {
             return Err(error);
         }
         if let Some(previous) = previous {
+            if let Some(channel) = previous.coding {
+                channel.disconnect();
+            }
             let _ = previous.stop.send(true);
         }
-        Ok(generation)
+        Ok((generation, coding))
     }
 
     async fn unregister(&self, runtime: &Runtime, id: &str, generation: Uuid) {
@@ -227,14 +298,56 @@ impl Broker {
         {
             return;
         }
-        peers.remove(id);
-        let _ = control(
-            runtime,
-            RuntimeCommand::SetConnectedNodes {
-                host_ids: self.online(&peers),
-            },
-        )
-        .await;
+        if let Some(channel) = peers.remove(id).and_then(|peer| peer.coding) {
+            channel.disconnect();
+        }
+        let _ = control(runtime, self.online(&peers)).await;
+    }
+
+    async fn inspect(
+        &self,
+        id: &str,
+        command: HostCommand,
+        cancelled: watch::Receiver<bool>,
+    ) -> HostResult {
+        if let Some((channel, reader)) = &self.local_coding
+            && channel.route.host_id == id
+        {
+            return channel
+                .read(
+                    &command,
+                    cancelled.clone(),
+                    &self.inspections,
+                    reader.execute(&command, cancelled),
+                )
+                .await;
+        }
+        let remote = self
+            .peers
+            .lock()
+            .await
+            .get(id)
+            .and_then(|peer| Some((peer.coding.clone()?, peer.calls.clone())));
+        let Some((channel, sender)) = remote else {
+            return observations::refused();
+        };
+        let dispatch = async {
+            let (reply, received) = oneshot::channel();
+            if sender
+                .try_send(Effect {
+                    command: command.clone(),
+                    reply,
+                    cancelled: cancelled.clone(),
+                })
+                .is_err()
+            {
+                return not_started();
+            }
+            received.await.unwrap_or_else(|_| unavailable())
+        };
+        channel
+            .read(&command, cancelled.clone(), &self.inspections, dispatch)
+            .await
     }
 
     async fn node(
@@ -243,6 +356,18 @@ impl Broker {
         command: HostCommand,
         cancelled: watch::Receiver<bool>,
     ) -> HostResult {
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.nodes.get(id).is_some_and(|access| access.general()))
+        {
+            return HostResult::Failed {
+                delivery: Some(HostDelivery::NotStarted),
+                message:
+                    "Node policy does not allow general work on this host. No command was started."
+                        .into(),
+            };
+        }
         if self.local.as_ref().is_some_and(|node| node.host_id == id) {
             return self.executor.execute_cancelled(command, cancelled).await;
         }
@@ -433,6 +558,12 @@ impl Broker {
                                     .into(),
                         };
                     }
+                    if matches!(
+                        *command,
+                        HostCommand::Describe { .. } | HostCommand::Observe { .. }
+                    ) {
+                        return self.inspect(&host_id, *command, cancelled).await;
+                    }
                     if target(&command).is_some_and(|target| target != host_id) {
                         return HostResult::Failed {
                             delivery: Some(HostDelivery::NotStarted),
@@ -445,6 +576,25 @@ impl Broker {
                 command => {
                     if let Some(id) = target(&command).map(str::to_owned) {
                         return self.node(&id, command, cancelled).await;
+                    }
+                    if self.policy.is_some()
+                        && matches!(
+                            command,
+                            HostCommand::MachineSnapshot
+                                | HostCommand::ProjectGuidance { .. }
+                                | HostCommand::Exec { .. }
+                                | HostCommand::ReadFile { .. }
+                                | HostCommand::EditFile { .. }
+                                | HostCommand::WriteFile { .. }
+                                | HostCommand::AttachmentWrite { .. }
+                                | HostCommand::SpawnWorker { .. }
+                                | HostCommand::SpawnWorkspaceWorker { .. }
+                        )
+                    {
+                        let Some(local) = &self.local else {
+                            return not_started();
+                        };
+                        return self.node(&local.host_id, command, cancelled).await;
                     }
                     return self.executor.execute_cancelled(command, cancelled).await;
                 }
@@ -461,16 +611,23 @@ impl Broker {
         mut writer: W,
         runtime: &Runtime,
         node: AgentNode,
+        authenticated_peer: Option<&str>,
     ) -> Result<()> {
         let (calls, mut incoming) = mpsc::channel::<Effect>(32);
         let (stop, mut stopped) = watch::channel(false);
-        let generation = self.register(runtime, &node, calls, stop).await?;
+        let (generation, coding) = self
+            .register(runtime, &node, calls, stop, authenticated_peer)
+            .await?;
+        let mut releases = coding.as_ref().map(|channel| channel.releases());
         let mut pending: HashMap<String, oneshot::Sender<HostResult>> = HashMap::new();
+        let mut outstanding_inspection_replies: HashMap<String, oneshot::Sender<HostResult>> =
+            HashMap::new();
         let mut cancellations = tokio::task::JoinSet::new();
         let mut draining = false;
         let result: Result<()> = async {
             crate::service::write_frame(&mut writer, &RuntimeEventKind::WorkerReady {
                 connection_id: generation.to_string(),
+                coding_version: coding.as_ref().map(|channel| channel.route.version),
                 coordinator_id: Some(runtime.coordinator_id()),
                 owner_epoch: runtime.owner_epoch(),
             }).await?;
@@ -486,7 +643,7 @@ impl Broker {
                     }
                     finished = cancellations.join_next(), if !cancellations.is_empty() => {
                         if let Some(Ok((call_id, cancelled))) = finished {
-                            if cancelled && pending.contains_key(&call_id) {
+                            if cancelled && pending.contains_key(&call_id) || outstanding_inspection_replies.get(&call_id).is_some_and(|reply| cancelled || reply.is_closed()) {
                                 crate::service::write_frame(&mut writer, &RuntimeEventKind::HostCancel { call_id }).await?;
                             } else if pending.get(&call_id).is_some_and(oneshot::Sender::is_closed) {
                                 // A timed-out caller already received uncertainty.
@@ -495,10 +652,25 @@ impl Broker {
                             }
                         }
                     }
+                    release = async { releases.as_mut()?.recv().await.ok() }, if releases.is_some() => {
+                        if let Some(subscription) = release {
+                            crate::service::write_frame(&mut writer, &RuntimeEventKind::WorkerObservationCancel {
+                                subscription: Box::new(subscription),
+                            }).await?;
+                        }
+                    }
                     effect = incoming.recv(), if !draining || !incoming.is_empty() => {
                         let Some(effect) = effect else { draining = true; continue; };
                         let call_id = Uuid::new_v4().to_string();
-                        pending.insert(call_id.clone(), effect.reply);
+                        if matches!(effect.command, HostCommand::Describe { .. } | HostCommand::Observe { .. }) {
+                            if outstanding_inspection_replies.len() >= observations::PER_NODE {
+                                let _ = effect.reply.send(not_started());
+                                continue;
+                            }
+                            outstanding_inspection_replies.insert(call_id.clone(), effect.reply);
+                        } else {
+                            pending.insert(call_id.clone(), effect.reply);
+                        }
                         let watched = call_id.clone();
                         let mut cancelled = effect.cancelled;
                         cancellations.spawn(async move {
@@ -512,8 +684,18 @@ impl Broker {
                     frame = reader.next_frame() => {
                         let frame = frame?.context("The node connection closed")?;
                         let command: RuntimeCommand = serde_json::from_slice(&frame).context("The node sent an invalid reply")?;
+                        if let RuntimeCommand::WorkerObservation { observation } = command {
+                            let channel = coding.as_ref().context("This worker did not negotiate observations")?;
+                            if channel.publish(&observation).await {
+                                crate::service::write_frame(&mut writer, &RuntimeEventKind::WorkerObservationAck {
+                                    subscription: Box::new(observation.subscription), sequence: observation.sequence,
+                                }).await?;
+                            }
+                            continue;
+                        }
                         let RuntimeCommand::HostReply { call_id, result } = command else { anyhow::bail!("A registered node may only answer its owned host calls"); };
-                        let reply = pending.remove(&call_id).context("Node replied to an unknown effect")?;
+                        let reply = pending.remove(&call_id).or_else(|| outstanding_inspection_replies.remove(&call_id))
+                            .context("Node replied to an unknown effect")?;
                         let _ = reply.send(result);
                     }
                 }
@@ -548,14 +730,13 @@ fn target(command: &HostCommand) -> Option<&str> {
 
 /// Durable migrations run before the first coordinator request can complete.
 /// Startup owns one bounded budget; connected-node metadata keeps its deadline.
-pub(crate) async fn initialize(runtime: &Runtime, bootstrap: CoordinatorBootstrap) -> Result<()> {
+pub(crate) async fn initialize(
+    runtime: &Runtime,
+    bootstrap: CoordinatorBootstrap,
+    broker: &Broker,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10 * 60);
-    let host_ids = bootstrap
-        .node
-        .as_ref()
-        .map(|node| node.host_id.clone())
-        .into_iter()
-        .collect();
+
     control_until(
         runtime,
         RuntimeCommand::ConfigureCoordinator { bootstrap },
@@ -563,13 +744,9 @@ pub(crate) async fn initialize(runtime: &Runtime, bootstrap: CoordinatorBootstra
     )
     .await
     .context("Coordinator initialization failed")?;
-    control_until(
-        runtime,
-        RuntimeCommand::SetConnectedNodes { host_ids },
-        deadline,
-    )
-    .await
-    .context("Coordinator initialization failed")
+    control_until(runtime, broker.online(&HashMap::new()), deadline)
+        .await
+        .context("Coordinator initialization failed")
 }
 
 /// How long the coordinator gives one metadata update. A worker's registration makes two.
@@ -626,6 +803,7 @@ fn unavailable() -> HostResult {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    mod coding;
     mod delivery;
     mod source_cancellation;
     use crate::{
@@ -772,8 +950,6 @@ mod tests {
             id: &str,
             capabilities: Option<crate::protocol::WorkerCapabilities>,
         ) -> Self {
-            let (client, server) = tokio::io::duplex(65536);
-            let (read, write) = tokio::io::split(server);
             let node = AgentNode {
                 host_id: id.into(),
                 name: format!("node-{id}"),
@@ -791,6 +967,16 @@ mod tests {
                 machine: None,
                 capabilities,
             };
+            Self::register(broker, runtime, node, None).await.0
+        }
+        async fn register(
+            broker: Arc<Broker>,
+            runtime: Arc<Runtime>,
+            node: AgentNode,
+            peer: Option<&'static str>,
+        ) -> (Self, RuntimeEventKind) {
+            let (client, server) = tokio::io::duplex(65536);
+            let (read, write) = tokio::io::split(server);
             let task = tokio::spawn(async move {
                 broker
                     .worker(
@@ -798,20 +984,22 @@ mod tests {
                         write,
                         &runtime,
                         node,
+                        peer,
                     )
                     .await
             });
             let (read, writer) = tokio::io::split(client);
             let mut reader = FrameReader::new(BufReader::new(read));
-            assert!(matches!(
-                event(&mut reader).await,
-                RuntimeEventKind::WorkerReady { .. }
-            ));
-            Self {
-                reader,
-                writer,
-                task,
-            }
+            let ready = event(&mut reader).await;
+            assert!(matches!(ready, RuntimeEventKind::WorkerReady { .. }));
+            (
+                Self {
+                    reader,
+                    writer,
+                    task,
+                },
+                ready,
+            )
         }
         async fn close(self) {
             drop((self.reader, self.writer));
@@ -1111,6 +1299,7 @@ mod tests {
                 browser_user_tabs: true,
                 browser_screenshots: false,
                 browser_profiles: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -1221,6 +1410,7 @@ mod tests {
                 browser_user_tabs: true,
                 browser_screenshots: true,
                 browser_profiles: true,
+                ..Default::default()
             }),
         )
         .await;

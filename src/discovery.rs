@@ -15,9 +15,37 @@ pub async fn local_node(
     launch: WorkerLaunch,
     name: Option<&str>,
     daemon: &crate::tailnet::Daemon,
+    policy: Option<&config::NodePolicy>,
 ) -> Result<AgentNode> {
+    let access = policy
+        .map(|p| p.local().context("No local registration is permitted"))
+        .transpose()?;
+    let endpoint = if let Some(server) = access.and_then(|access| access.server.as_deref()) {
+        let socket = rex
+            .coding_socket()
+            .context("Managed node requires an explicit Unix endpoint")?;
+        ensure!(
+            server.strip_prefix("unix://") == Some(socket),
+            "Local Rex endpoint is not permitted"
+        );
+        Some(socket)
+    } else {
+        None
+    };
     let identity = rex.whoami().await?;
-    let inventory = rex.peer_inventory().await;
+    if let Some(policy) = policy {
+        ensure!(
+            policy.local_host_id.as_deref() == Some(identity.host_id.as_str()),
+            "Local registration does not match node_policy"
+        );
+    }
+    let coding_endpoint = endpoint
+        .map(|socket| crate::protocol::coding::CodingEndpoint::new(socket, identity.instance_id));
+    let inventory = if policy.is_none() {
+        rex.peer_inventory().await
+    } else {
+        None
+    };
     let peer = inventory.as_ref().and_then(|hosts| {
         hosts
             .iter()
@@ -70,8 +98,16 @@ pub async fn local_node(
             browser_user_tabs: true,
             browser_screenshots: true,
             browser_profiles: true,
+            coding_version: coding_endpoint
+                .as_ref()
+                .map(|_| crate::protocol::coding::VERSION),
+            coding_endpoint,
         }),
-        machine: crate::machines::observe(daemon).await.ok(),
+        machine: if access.is_none_or(config::NodeAccess::general) {
+            crate::machines::observe(daemon).await.ok()
+        } else {
+            None
+        },
     };
     validate_node(&node)?;
     Ok(node)
@@ -129,6 +165,64 @@ mod tests {
     use crate::{protocol::WorkerLaunch, rex::RexClient, rex::fake_rex};
 
     #[tokio::test]
+    async fn placement_denial_precedes_rex_discovery_and_requires_the_explicit_socket() {
+        use crate::{
+            config::{NodeAccess, NodePolicy},
+            protocol::coding::CodingProfile,
+        };
+        const TEST: &str = "discovery::tests::placement_denial_precedes_rex_discovery_and_requires_the_explicit_socket";
+        if fake_rex::case().is_none() {
+            fake_rex::run(TEST, "private", &[]);
+            return;
+        }
+        let daemon =
+            crate::tailnet::Daemon::new(Some(std::path::Path::new("/nonexistent/tailscaled.sock")))
+                .unwrap();
+        let launch = WorkerLaunch {
+            state_dir: None,
+            runtime: None,
+            config: None,
+            instructions: None,
+            model: None,
+        };
+        let server = "unix:///run/user/1000/rex-agent/server.sock";
+        let mut policy = NodePolicy {
+            local_host_id: None,
+            nodes: Default::default(),
+        };
+        let rex = RexClient::for_process(Some(server)).unwrap();
+        assert!(
+            local_node(&rex, None, launch.clone(), None, &daemon, Some(&policy))
+                .await
+                .is_err()
+        );
+        policy.local_host_id = Some(fake_rex::HOST.into());
+        policy.nodes.insert(
+            fake_rex::HOST.into(),
+            NodeAccess {
+                peer: None,
+                profile: Some(CodingProfile::Portable),
+                server: Some(server.into()),
+            },
+        );
+        for wrong in [None, Some("unix:///wrong/server.sock")] {
+            let other = RexClient::for_process(wrong).unwrap();
+            assert!(
+                local_node(&other, None, launch.clone(), None, &daemon, Some(&policy))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(fake_rex::calls().is_empty());
+        let node = local_node(&rex, None, launch, None, &daemon, Some(&policy))
+            .await
+            .unwrap();
+        assert_eq!(node.capabilities.unwrap().coding_version, Some(1));
+        assert_eq!(fake_rex::methods(), ["whoami"]);
+        assert_eq!(fake_rex::calls()[0].server(), Some(server));
+    }
+
+    #[tokio::test]
     async fn a_private_node_announces_no_rex_address_and_reads_no_peer_inventory() {
         const TEST: &str =
             "discovery::tests::a_private_node_announces_no_rex_address_and_reads_no_peer_inventory";
@@ -156,7 +250,9 @@ mod tests {
             instructions: None,
             model: None,
         };
-        let node = local_node(&rex, None, launch, None, &daemon).await.unwrap();
+        let node = local_node(&rex, None, launch, None, &daemon, None)
+            .await
+            .unwrap();
         assert_eq!(node.host_id, fake_rex::HOST);
         if case == "private" {
             assert_eq!(node.rex_server, None);

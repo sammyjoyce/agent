@@ -251,7 +251,7 @@ pub(crate) async fn validate_connection(
     peer: SocketAddr,
     policy: &PeerPolicy,
     daemon: &Daemon,
-) -> Result<()> {
+) -> Result<Option<String>> {
     tailnet_v4(peer.ip())?;
     let status: Status = invoke(daemon, &["status", "--json"]).await?;
     ensure!(
@@ -259,7 +259,8 @@ pub(crate) async fn validate_connection(
         "Coordinator listener is no longer the active Tailscale address"
     );
     let whois = peer_identity(peer, daemon).await?;
-    authorize(&status, peer, &whois, policy)
+    authorize(&status, peer, &whois, policy)?;
+    Ok(whois.node.stable_id)
 }
 
 pub async fn connect(peer: SocketAddr, policy: &PeerPolicy, daemon: &Daemon) -> Result<TcpStream> {
