@@ -18,7 +18,8 @@ import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import type { NativeRequest } from "../src/generated/NativeRequest.js";
 import { sessions } from "./fixtures/coordinator-native.js";
 import { pidsMatching } from "./fixtures/coordinator-world.js";
-import type { ModelQueue, ModelStep } from "./fixtures/coordinator-runtime.js";
+import { modelScript } from "./fixtures/coordinator-queue.js";
+import type { ModelStep } from "./fixtures/coordinator-runtime.js";
 
 type GoalCheck = { type: "file_contains"; path: string; text: string };
 type GoalView = {
@@ -118,9 +119,7 @@ test("a /goal persists, pauses across a coordinator restart, resumes once and co
   async function tasks(): Promise<TaskRecord[]> {
     const event = (await cli(["tasks", "list"])).find((event) => event.type === "tasks"); assert.ok(event?.type === "tasks"); return event.tasks;
   }
-  async function script(key: string, steps: ModelStep[]): Promise<void> {
-    const current: ModelQueue = JSON.parse(await readFile(queue, "utf8")); current[key] = steps; await writeFile(queue, JSON.stringify(current));
-  }
+  const script = modelScript(queue);
   async function requests(): Promise<{ key: string }[]> {
     return (await readFile(queue + ".requests", "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { key: string });
   }

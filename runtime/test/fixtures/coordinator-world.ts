@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { delimiter, join } from "node:path";
 import type { TestContext } from "node:test";
@@ -10,7 +10,8 @@ import { promisify } from "node:util";
 import { validEvent } from "../../src/protocol.js";
 import type { RuntimeCommand } from "../../src/generated/RuntimeCommand.js";
 import type { RuntimeEventKind } from "../../src/generated/RuntimeEventKind.js";
-import type { ModelQueue, ModelStep } from "./coordinator-runtime.js";
+import { modelScript } from "./coordinator-queue.js";
+import type { ModelStep } from "./coordinator-runtime.js";
 
 export type OwnedProcess = {
   child: ChildProcessWithoutNullStreams; exited: Promise<number | null>; output: () => string; errors: () => string;
@@ -141,9 +142,7 @@ export async function coordinatorWorld(t: WorldOwner, prepare: (homes: readonly 
   async function tasks() {
     const event = (await cli(0, ["tasks", "list"])).find((event) => event.type === "tasks"); assert.ok(event?.type === "tasks"); return event.tasks;
   }
-  async function script(key: string, steps: ModelStep[]): Promise<void> {
-    const current: ModelQueue = JSON.parse(await readFile(queue, "utf8")); current[key] = steps; await writeFile(queue, JSON.stringify(current));
-  }
+  const script = modelScript(queue);
 
   await mkdir(bin); await writeFile(queue, "{}");
   for (const method of ["rex", "ssh"]) {
