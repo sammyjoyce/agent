@@ -129,6 +129,7 @@ export async function offerCodingDecision(tasks: TaskStore, access: CodingAccess
     markChanged(assignment);
     await signalCodingChangeIn(tx, assignment);
     current(tasks, access, owner.parent, owner.audience);
+    if (offer.expiresAt <= access.authority.now()) throw new CodingError("Coding decision expired");
     return id;
   }, context);
   tasks.session.resume();
@@ -210,10 +211,13 @@ export async function publishCodingNotice(tasks: TaskStore, access: CodingAccess
       if (saved?.type !== "write" || saved.id.toString() !== decision.noticeSubmissionId) throw new CodingError("Conflicting coding notice");
       return decision.noticeSubmissionId;
     }
-    if (!available(owner, memberFor(owner, assignmentId)) || !actionable(owner.parent, assignment, decision, access.authority.now())) return;
+    const recipient = await tasks.findIn(tx, assignment.parentId);
+    if (recipient?.delivery_conversation_id !== owner.audience.destination || !available(owner, memberFor(owner, assignmentId)) ||
+        !actionable(owner.parent, assignment, decision, access.authority.now())) return;
     const data = { task_id: assignment.parentId, text: "A coding decision was requested. Check Active Work for its current status." };
     decision.noticeSubmissionId = (await target.admit(tx, { type: "write", requestId, entry: { kind: UserNoticeEntry.kind, data } })).toString();
     current(tasks, access, owner.parent, owner.audience);
+    if (decision.offer.expiresAt <= access.authority.now()) throw new CodingError("Coding decision expired");
     parseCoding("assignment", assignment);
     return decision.noticeSubmissionId;
   }, context);
