@@ -23,6 +23,7 @@ import type { ModelSelection } from "./ModelSelection.js";
 import type { NotificationStatus } from "./NotificationStatus.js";
 import type { ObservationSubscription } from "./ObservationSubscription.js";
 import type { OwnerEpoch } from "./OwnerEpoch.js";
+import type { OwnerWaitDismissalResult } from "./OwnerWaitDismissalResult.js";
 import type { ResourceRecord } from "./ResourceRecord.js";
 import type { SavedConversation } from "./SavedConversation.js";
 import type { SavedMatch } from "./SavedMatch.js";
@@ -45,7 +46,7 @@ coordinator_id?: CoordinatorId,
  * The epoch the failover authority granted this coordinator start.
  * Absent for a coordinator without a `[failover]` section.
  */
-owner_epoch?: OwnerEpoch, } | { "type": "environment", settings: CoordinatorSettings, nodes: Array<AgentNode>, online_host_ids: Array<string>, unavailable_host_ids?: Array<string> | null, } | { "type": "resources", resources: Array<ResourceRecord>, } | { "type": "sources", sources: Array<SourceState>, } | { "type": "source_admitted", new_events: number, checkpoint_advanced: boolean, state: SourceState, } | { "type": "notice", task_id: TaskId | null, text: string, } | { "type": "host_call", call_id: string, command: HostCommand, } | { "type": "tasks", tasks: Array<TaskRecord>, } | { "type": "task", task: TaskRecord, history: string, } | { "type": "task_graph", graph: TaskGraphSnapshot, } | { "type": "authorization_url", url: string, } | { "type": "auth_status", status: AuthStatus, } | { "type": "conversation_settings", settings: ConversationSettings, } | { "type": "goal", status: GoalStatus, } | { "type": "main_ready",
+owner_epoch?: OwnerEpoch, } | { "type": "environment", settings: CoordinatorSettings, nodes: Array<AgentNode>, online_host_ids: Array<string>, unavailable_host_ids?: Array<string> | null, } | { "type": "resources", resources: Array<ResourceRecord>, } | { "type": "sources", sources: Array<SourceState>, } | { "type": "source_admitted", new_events: number, checkpoint_advanced: boolean, state: SourceState, } | { "type": "notice", task_id: TaskId | null, text: string, } | { "type": "host_call", call_id: string, command: HostCommand, } | { "type": "tasks", tasks: Array<TaskRecord>, } | { "type": "task", task: TaskRecord, history: string, } | { "type": "task_graph", graph: TaskGraphSnapshot, } | { "type": "owner_waits_dismissed", results: Array<OwnerWaitDismissalResult>, } | { "type": "authorization_url", url: string, } | { "type": "auth_status", status: AuthStatus, } | { "type": "conversation_settings", settings: ConversationSettings, } | { "type": "goal", status: GoalStatus, } | { "type": "main_ready",
 /**
  * Advertised by the runtime that persists and projects transport provenance.
  */

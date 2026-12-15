@@ -36,19 +36,21 @@ public struct ActiveWorkItem: Codable, Sendable, Equatable {
     public var `host`: String?
     public var `id`: String
     public var `isJob`: Bool
+    public var `ownerWait`: ActiveWorkOwnerWait?
     public var `sidechatSlug`: String?
     public var `startedAt`: Int?
     public var `status`: ActiveWorkStatus
     public var `taskId`: TaskId?
     public var `title`: String
     public var `tools`: [String]?
-    public init(`children`: [ActiveWorkChild]? = nil, `conversationId`: String, `detail`: String? = nil, `host`: String? = nil, `id`: String, `isJob`: Bool, `sidechatSlug`: String? = nil, `startedAt`: Int? = nil, `status`: ActiveWorkStatus, `taskId`: TaskId? = nil, `title`: String, `tools`: [String]? = nil) {
+    public init(`children`: [ActiveWorkChild]? = nil, `conversationId`: String, `detail`: String? = nil, `host`: String? = nil, `id`: String, `isJob`: Bool, `ownerWait`: ActiveWorkOwnerWait? = nil, `sidechatSlug`: String? = nil, `startedAt`: Int? = nil, `status`: ActiveWorkStatus, `taskId`: TaskId? = nil, `title`: String, `tools`: [String]? = nil) {
         self.`children` = `children`
         self.`conversationId` = `conversationId`
         self.`detail` = `detail`
         self.`host` = `host`
         self.`id` = `id`
         self.`isJob` = `isJob`
+        self.`ownerWait` = `ownerWait`
         self.`sidechatSlug` = `sidechatSlug`
         self.`startedAt` = `startedAt`
         self.`status` = `status`
@@ -63,12 +65,26 @@ public struct ActiveWorkItem: Codable, Sendable, Equatable {
         case `host` = "host"
         case `id` = "id"
         case `isJob` = "is_job"
+        case `ownerWait` = "owner_wait"
         case `sidechatSlug` = "sidechat_slug"
         case `startedAt` = "started_at"
         case `status` = "status"
         case `taskId` = "task_id"
         case `title` = "title"
         case `tools` = "tools"
+    }
+}
+
+public struct ActiveWorkOwnerWait: Codable, Sendable, Equatable {
+    public var `since`: Int
+    public var `stale`: Bool
+    public init(`since`: Int, `stale`: Bool) {
+        self.`since` = `since`
+        self.`stale` = `stale`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `since` = "since"
+        case `stale` = "stale"
     }
 }
 
@@ -1408,6 +1424,16 @@ public struct NativeEventTaskGraph: Codable, Sendable, Equatable {
     }
 }
 
+public struct NativeEventOwnerWaitsDismissed: Codable, Sendable, Equatable {
+    public var `results`: [OwnerWaitDismissalResult]
+    public init(`results`: [OwnerWaitDismissalResult]) {
+        self.`results` = `results`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `results` = "results"
+    }
+}
+
 public struct NativeEventHistory: Codable, Sendable, Equatable {
     public var `messages`: [HistoryMessage]
     public var `nextCursor`: String?
@@ -1703,6 +1729,7 @@ public enum NativeEvent: Codable, Sendable, Equatable {
     case `commands`(NativeEventCommands)
     case `ready`(NativeEventReady)
     case `taskGraph`(NativeEventTaskGraph)
+    case `ownerWaitsDismissed`(NativeEventOwnerWaitsDismissed)
     case `history`(NativeEventHistory)
     case `sources`(NativeEventSources)
     case `conversations`(NativeEventConversations)
@@ -1737,6 +1764,7 @@ public enum NativeEvent: Codable, Sendable, Equatable {
         case "commands": self = .`commands`(try NativeEventCommands(from: decoder))
         case "ready": self = .`ready`(try NativeEventReady(from: decoder))
         case "task_graph": self = .`taskGraph`(try NativeEventTaskGraph(from: decoder))
+        case "owner_waits_dismissed": self = .`ownerWaitsDismissed`(try NativeEventOwnerWaitsDismissed(from: decoder))
         case "history": self = .`history`(try NativeEventHistory(from: decoder))
         case "sources": self = .`sources`(try NativeEventSources(from: decoder))
         case "conversations": self = .`conversations`(try NativeEventConversations(from: decoder))
@@ -1782,6 +1810,9 @@ public enum NativeEvent: Codable, Sendable, Equatable {
             try value.encode(to: encoder)
         case .`taskGraph`(let value):
             try tag.encode("task_graph", forKey: .type)
+            try value.encode(to: encoder)
+        case .`ownerWaitsDismissed`(let value):
+            try tag.encode("owner_waits_dismissed", forKey: .type)
             try value.encode(to: encoder)
         case .`history`(let value):
             try tag.encode("history", forKey: .type)
@@ -1998,6 +2029,19 @@ public struct NativeRequestRetryJob: Codable, Sendable, Equatable {
     }
     enum CodingKeys: String, CodingKey {
         case `jobId` = "job_id"
+    }
+}
+
+public struct NativeRequestDismissOwnerWaits: Codable, Sendable, Equatable {
+    public var `origin`: InputOrigin?
+    public var `waits`: [OwnerWaitRef]
+    public init(`origin`: InputOrigin? = nil, `waits`: [OwnerWaitRef]) {
+        self.`origin` = `origin`
+        self.`waits` = `waits`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `origin` = "origin"
+        case `waits` = "waits"
     }
 }
 
@@ -2226,6 +2270,7 @@ public enum NativeRequest: Codable, Sendable, Equatable {
     case `history`(NativeRequestHistory)
     case `jobs`(NativeRequestJobs)
     case `retryJob`(NativeRequestRetryJob)
+    case `dismissOwnerWaits`(NativeRequestDismissOwnerWaits)
     case `conversations`(NativeRequestConversations)
     case `inspect`(NativeRequestInspect)
     case `settings`(NativeRequestSettings)
@@ -2254,6 +2299,7 @@ public enum NativeRequest: Codable, Sendable, Equatable {
         case "history": self = .`history`(try NativeRequestHistory(from: decoder))
         case "jobs": self = .`jobs`(try NativeRequestJobs(from: decoder))
         case "retry_job": self = .`retryJob`(try NativeRequestRetryJob(from: decoder))
+        case "dismiss_owner_waits": self = .`dismissOwnerWaits`(try NativeRequestDismissOwnerWaits(from: decoder))
         case "conversations": self = .`conversations`(try NativeRequestConversations(from: decoder))
         case "inspect": self = .`inspect`(try NativeRequestInspect(from: decoder))
         case "settings": self = .`settings`(try NativeRequestSettings(from: decoder))
@@ -2297,6 +2343,9 @@ public enum NativeRequest: Codable, Sendable, Equatable {
             try value.encode(to: encoder)
         case .`retryJob`(let value):
             try tag.encode("retry_job", forKey: .type)
+            try value.encode(to: encoder)
+        case .`dismissOwnerWaits`(let value):
+            try tag.encode("dismiss_owner_waits", forKey: .type)
             try value.encode(to: encoder)
         case .`conversations`(let value):
             try tag.encode("conversations", forKey: .type)
@@ -2517,6 +2566,39 @@ public struct NotificationTarget: Codable, Sendable, Equatable {
         case `conversationId` = "conversation_id"
         case `entryId` = "entry_id"
         case `installationId` = "installation_id"
+    }
+}
+
+public enum OwnerWaitDismissalOutcome: String, Codable, Sendable, Equatable {
+    case `dismissed` = "dismissed"
+    case `notWaiting` = "not_waiting"
+    case `changed` = "changed"
+    case `busy` = "busy"
+}
+
+public struct OwnerWaitDismissalResult: Codable, Sendable, Equatable {
+    public var `outcome`: OwnerWaitDismissalOutcome
+    public var `taskId`: TaskId
+    public init(`outcome`: OwnerWaitDismissalOutcome, `taskId`: TaskId) {
+        self.`outcome` = `outcome`
+        self.`taskId` = `taskId`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `outcome` = "outcome"
+        case `taskId` = "task_id"
+    }
+}
+
+public struct OwnerWaitRef: Codable, Sendable, Equatable {
+    public var `since`: Int?
+    public var `taskId`: TaskId
+    public init(`since`: Int? = nil, `taskId`: TaskId) {
+        self.`since` = `since`
+        self.`taskId` = `taskId`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `since` = "since"
+        case `taskId` = "task_id"
     }
 }
 
@@ -2954,6 +3036,67 @@ public enum TaskAgentState: Codable, Sendable, Equatable {
             try tag.encode("done", forKey: .state)
         case .`failed`(let value):
             try tag.encode("failed", forKey: .state)
+            try value.encode(to: encoder)
+        }
+    }
+}
+
+public struct TaskDismissal: Codable, Sendable, Equatable {
+    public var `actor`: TaskDismissalActor
+    public var `at`: Int
+    public var `reason`: String?
+    public init(`actor`: TaskDismissalActor, `at`: Int, `reason`: String? = nil) {
+        self.`actor` = `actor`
+        self.`at` = `at`
+        self.`reason` = `reason`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `actor` = "actor"
+        case `at` = "at"
+        case `reason` = "reason"
+    }
+}
+
+public struct TaskDismissalActorOwner: Codable, Sendable, Equatable {
+    public var `origin`: InputOrigin?
+    public init(`origin`: InputOrigin? = nil) {
+        self.`origin` = `origin`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `origin` = "origin"
+    }
+}
+
+public struct TaskDismissalActorAgent: Codable, Sendable, Equatable {
+    public var `conversationId`: String
+    public init(`conversationId`: String) {
+        self.`conversationId` = `conversationId`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `conversationId` = "conversation_id"
+    }
+}
+
+public enum TaskDismissalActor: Codable, Sendable, Equatable {
+    case `owner`(TaskDismissalActorOwner)
+    case `agent`(TaskDismissalActorAgent)
+    enum CodingKeys: String, CodingKey { case type }
+    public init(from decoder: any Decoder) throws {
+        let tag = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .type)
+        switch tag {
+        case "owner": self = .`owner`(try TaskDismissalActorOwner(from: decoder))
+        case "agent": self = .`agent`(try TaskDismissalActorAgent(from: decoder))
+        default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unsupported protocol event: \(tag)"))
+        }
+    }
+    public func encode(to encoder: any Encoder) throws {
+        var tag = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .`owner`(let value):
+            try tag.encode("owner", forKey: .type)
+            try value.encode(to: encoder)
+        case .`agent`(let value):
+            try tag.encode("agent", forKey: .type)
             try value.encode(to: encoder)
         }
     }
@@ -3441,25 +3584,31 @@ public struct TaskRecord: Codable, Sendable, Equatable {
 public struct TaskStateWaiting: Codable, Sendable, Equatable {
     public var `actor`: String
     public var `nextCheck`: String?
+    public var `since`: Int?
     public var `target`: TaskWaitTarget?
-    public init(`actor`: String, `nextCheck`: String? = nil, `target`: TaskWaitTarget? = nil) {
+    public init(`actor`: String, `nextCheck`: String? = nil, `since`: Int? = nil, `target`: TaskWaitTarget? = nil) {
         self.`actor` = `actor`
         self.`nextCheck` = `nextCheck`
+        self.`since` = `since`
         self.`target` = `target`
     }
     enum CodingKeys: String, CodingKey {
         case `actor` = "actor"
         case `nextCheck` = "next_check"
+        case `since` = "since"
         case `target` = "target"
     }
 }
 
 public struct TaskStateResolved: Codable, Sendable, Equatable {
+    public var `dismissal`: TaskDismissal?
     public var `evidence`: String
-    public init(`evidence`: String) {
+    public init(`dismissal`: TaskDismissal? = nil, `evidence`: String) {
+        self.`dismissal` = `dismissal`
         self.`evidence` = `evidence`
     }
     enum CodingKeys: String, CodingKey {
+        case `dismissal` = "dismissal"
         case `evidence` = "evidence"
     }
 }

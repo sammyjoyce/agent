@@ -20,7 +20,7 @@ import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { WorkerHost } from "./generated/WorkerHost.js";
 import { output } from "./host-output.js";
 import { validEvent } from "./protocol.js";
-import { nativeConversationId, TaskError, type HostCall, type TaskStore } from "./tasks.js";
+import { nativeConversationId, TaskError, UNFINISHED_AGENTS_REFUSAL, type HostCall, type TaskStore } from "./tasks.js";
 import { MAX_FILE_READ_BYTES, resolveHostPath, type Execution, type Executions } from "./tools.js";
 
 /** Automatic continuations one activation may admit before the goal pauses itself. */
@@ -63,6 +63,9 @@ export type GoalPolicy = {
   /** Every transition of a task to resolved. A task with an unfinished goal resolves only with a proof for its current
    * activation. A refused attempt with an origin is recorded on the goal. */
   resolutionIn(tx: Tx, task: TaskRecord, attempt: ResolutionAttempt): Promise<ResolutionVerdict>;
+  /** Pause the task's active goal as requested, when its owner wait is dismissed. The goal is kept, so `/goal resume`
+   * continues it. */
+  pauseIn(tx: Tx, taskId: string): Promise<void>;
   /** Whether `/goal pause` stopped this goal input, so its actor ends the turn without aborting the conversation. */
   stopped(taskId: string, inputId: string): Promise<boolean>;
 };
@@ -307,6 +310,11 @@ export class GoalStore implements GoalPolicy {
     return { type: "allowed", evidence: `Goal verified by the runtime. ${describe(proof.check)} (verification entry ${entry.id}, sha256 ${proof.observed.sha256})` };
   }
 
+  async pauseIn(tx: Tx, taskId: string): Promise<void> {
+    const goal = (await tx.doc(GoalDoc, taskId, null)).goal;
+    if (goal?.state.state === "active") pauseIn(goal, "requested");
+  }
+
   async stopped(taskId: string, id: string): Promise<boolean> {
     const goal = (await this.session.snapshot(GoalDoc, taskId, BACKGROUND_CONTEXT))?.goal ?? null;
     if (goal === null || !id.startsWith(inputPrefix(goal))) return false;
@@ -321,7 +329,7 @@ export class GoalStore implements GoalPolicy {
     const goal = (await this.session.snapshot(GoalDoc, task.id, BACKGROUND_CONTEXT))?.goal ?? null;
     if (goal === null || goal.state.state === "complete") throw new TaskError("This task has no unfinished goal");
     if (goal.state.state === "paused") throw new TaskError("The goal is paused. It continues after /goal resume.");
-    if (!this.tasks.canResolve(task)) throw new TaskError("Wait for unfinished task agents before completing the goal");
+    if (!this.tasks.canResolve(task)) throw new TaskError(UNFINISHED_AGENTS_REFUSAL);
     const check = pinnable(request.check, execution);
     if (goal.activation.check !== null && !sameCheck(goal.activation.check, check)) {
       throw new TaskError(`This activation already verifies ${describe(goal.activation.check)}. Complete that check.`);

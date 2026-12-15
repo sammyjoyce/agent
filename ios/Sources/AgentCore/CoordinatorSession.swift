@@ -1477,6 +1477,24 @@ public actor CoordinatorSession {
     return detail.job
   }
 
+  /// The most waits one `dismiss_owner_waits` may name.
+  public static let mostOwnerWaitsPerDismissal = 64
+
+  /// Closes owner waits without a reply, one result for each. Each `since` names the wait on
+  /// screen, so the coordinator never closes a newer request than the one the owner saw.
+  public func dismissOwnerWaits(_ waits: [OwnerWaitRef]) async throws
+    -> [OwnerWaitDismissalResult]
+  {
+    let request = NativeRequestDismissOwnerWaits(origin: accepts(.ios) ? .ios : nil, waits: waits)
+    let event = try await shortLivedControl(
+      .dismissOwnerWaits(request), supported: snapshot.activeWorkSupported,
+      unsupportedMessage: "Update the coordinator to dismiss requests.")
+    guard case .ownerWaitsDismissed(let dismissed) = event else {
+      throw ConnectionError.incompleteFrame
+    }
+    return dismissed.results
+  }
+
   public func conversations(query: String = "", cursor: String? = nil) async throws
     -> NativeEventConversations
   {
@@ -1581,7 +1599,8 @@ public actor CoordinatorSession {
           case .notice(let notice) where notice.jobStatus != nil:
             guard result == nil else { throw ConnectionError.incompleteFrame }
             result = event
-          case .conversations, .dreamsList, .dreamsShow, .dreamsApplied, .sidechat, .sidechats:
+          case .conversations, .dreamsList, .dreamsShow, .dreamsApplied, .sidechat, .sidechats,
+            .ownerWaitsDismissed:
             guard result == nil else { throw ConnectionError.incompleteFrame }
             result = event
           case .done:
@@ -1937,7 +1956,8 @@ public actor CoordinatorSession {
       transcript.idle()
     // `VerifiedConnection` fails a socket that repeats `identity`, so it never arrives here.
     case .attachment, .toolDetails, .conversations, .dreamsList, .dreamsShow, .dreamsApplied,
-      .sidechat, .sidechats, .notifications, .serviceStatus, .disconnect, .done, .identity:
+      .sidechat, .sidechats, .ownerWaitsDismissed, .notifications, .serviceStatus, .disconnect,
+      .done, .identity:
       break
     }
     switch event {

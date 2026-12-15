@@ -62,6 +62,45 @@ async function open(directory: string) {
   return { session, tasks, executions, sources, tools, sourceTools, faux, prepare, run };
 }
 
+test("reattaching a dismissed worker does not publish its old answer for triage or overwrite its summary", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-dismiss-reattach-"));
+  const app = await open(directory);
+  try {
+    const command = await app.prepare("Review a lease");
+    app.faux.setResponses([fauxAssistantMessage("Waiting to hear about the lease.")]);
+    await app.run(command);
+    const child = await childCommand(app, command);
+    app.faux.setResponses([fauxAssistantMessage("The term changed."), fauxAssistantMessage("Please approve the new term.")]);
+    await app.run(child);
+    await app.run(command);
+    await app.tasks.update(command.task_id, (task) => {
+      task.summary = "Is the corrected lease approved?";
+      task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+    });
+    const results = await app.tasks.dismissOwnerWaits([{ task_id: command.task_id }], { type: "owner" }, "Superseded");
+    assert.equal(results[0]?.outcome, "dismissed");
+    const outcomes = () => app.sources.events({ provider: "task_outcomes", thread_id: command.task_id });
+    const settled = await outcomes();
+    assert.ok(settled.length > 0 && settled.every((event) => event.decision !== null));
+    await app.run(command);
+    assert.equal((await app.tasks.get(command.task_id)).summary, "Is the corrected lease approved?");
+    assert.deepEqual(await outcomes(), settled);
+    for (const input of [command, child]) {
+      await assert.rejects(app.tasks.run(input, () => () => {}, [], undefined, async () => {
+        throw new Error("Fixture model unavailable");
+      }), /Fixture model unavailable/);
+      const task = await app.tasks.get(command.task_id);
+      assert.equal(task.state.state, "resolved");
+      assert.deepEqual(task.pending, []);
+      assert.deepEqual(await outcomes(), settled, "A failed reattachment is not a new task outcome");
+    }
+    assert.equal(await app.sources.hasWork(), false);
+  } finally {
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("bookkeeping finals stay internal until outcome triage selects one useful notification", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-outcome-publication-")); let app = await open(directory);
   let stop = () => {};
@@ -184,15 +223,18 @@ test("an empty final stays silent live and after reopening while preserving its 
     await app.run(command);
     const root = await app.session.root(BACKGROUND_CONTEXT);
     assert.equal((await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.filter((entry) => entry.kind === "agent.notice").length, 0);
-    assert.equal((await app.tasks.get(command.task_id)).summary, summary);
-    assert.deepEqual((await app.tasks.get(command.task_id)).state, state);
+    const saved = await app.tasks.get(command.task_id);
+    assert.equal(saved.summary, summary);
+    assert.deepEqual(saved.state, state);
     const outcomes = await app.sources.events({ provider: "task_outcomes", thread_id: command.task_id });
     assert.equal(outcomes.at(-1)?.outcome?.summary, summary);
     assert.equal(outcomes.find((record) => record.outcome?.tool_call_id === null)?.decision, null,
       "A quiet final still needs coordinator outcome judgment");
     assert.equal(await app.sources.hasWork(), true);
     await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
-    assert.equal((await app.tasks.get(command.task_id)).summary, summary);
+    const reopened = await app.tasks.get(command.task_id);
+    assert.equal(reopened.summary, summary);
+    assert.deepEqual(reopened.state, saved.state);
     assert.equal(await app.sources.hasWork(), true);
     await app.run(command);
     assert.equal((await app.tasks.get(command.task_id)).summary, summary);
@@ -540,13 +582,51 @@ test("empty, failed and aborted native child answers remain failures", async (t)
   });
 });
 
+test("dismissal preserves a child report that has not been delivered to its parent", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-child-report-")); let app = await open(directory);
+  try {
+    const parent = await app.prepare();
+    app.faux.setResponses([fauxAssistantMessage("Please review the terms.")]);
+    await app.run(parent);
+    const child = await childCommand(app, parent);
+    await app.session.commit(tx => app.tasks.withdrawIn(tx, parent.task_id, child.agent_id, () => true), BACKGROUND_CONTEXT);
+    await app.tasks.reportAgent(parent.task_id, child.agent_id, "The term changed.");
+    await app.tasks.update(parent.task_id, task => {
+      task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+    });
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+    const actor = (await app.tasks.get(parent.task_id)).agents[0]; assert.ok(actor);
+    const report = (await app.sources.events({ pending: true })).find(record => record.outcome?.conversation_id === actor.conversation_id);
+    assert.ok(report);
+    await app.sources.decide([report.key], { type: "task", task_id: parent.task_id });
+    const result = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
+    assert.deepEqual(result, [{ task_id: parent.task_id, outcome: "busy" }]);
+    await app.run(child);
+    const saved = await app.tasks.get(parent.task_id);
+    assert.equal(saved.pending.filter(input => input.content.includes("The term changed.")).length, 1);
+    app.faux.setResponses([fauxAssistantMessage("The parent has the new term.")]);
+    await app.run(parent);
+    await app.tasks.update(parent.task_id, task => {
+      task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+    });
+    const after = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
+    assert.equal(after[0]?.outcome, "dismissed");
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("reopening after a native child final uses its durable receipt and rejects a newer unanswered generation", { timeout: 15_000 }, async (t) => {
   for (const newerFailure of [false, true]) await t.test(newerFailure ? "newer native failure" : "completed final", async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-child-recovery-")); let app = await open(directory);
     const controller = new AbortController(); let resume = () => {}, releaseExecution = () => {};
     let running: Promise<unknown> | undefined;
     try {
-      const command = await childCommand(app), answer = "The native bounded review finished before parent delivery.";
+      const parent = await app.prepare();
+      app.faux.setResponses([fauxAssistantMessage("I will ask for a review.")]);
+      await app.run(parent);
+      const command = await childCommand(app, parent), answer = "The native bounded review finished before parent delivery.";
+      await app.tasks.update(parent.task_id, task => {
+        task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+      });
       let pause = () => {}; const paused = new Promise<void>((resolve) => { pause = resolve; });
       const gate = new Promise<void>((resolve) => { resume = resolve; }); let boundaries = 0;
       app.faux.setResponses([fauxAssistantMessage(answer)]);
@@ -566,6 +646,9 @@ test("reopening after a native child final uses its durable receipt and rejects 
       assert.ok(native?.type === "input" && native.status === "done");
       await app.session.close(BACKGROUND_CONTEXT); controller.abort(); resume(); await running; running = undefined; releaseExecution();
       app = await open(directory);
+      const dismissal = await app.tasks.dismissOwnerWaits([{ task_id: parent.task_id }], { type: "owner" });
+      assert.deepEqual(dismissal, [{ task_id: parent.task_id, outcome: "busy" }], "The parent has not received the child final yet");
+      assert.equal((await app.tasks.get(parent.task_id)).state.state, "waiting");
       if (newerFailure) {
         const reopened = await app.tasks.conversation(child.conversation_id);
         await reopened.configure({ model: { provider: "unavailable-fixture", modelId: "missing" } }, BACKGROUND_CONTEXT);
@@ -588,8 +671,8 @@ test("reopening after a native child final uses its durable receipt and rejects 
   });
 });
 
-async function childCommand(app: Awaited<ReturnType<typeof open>>) {
-  const command = await app.prepare();
+async function childCommand(app: Awaited<ReturnType<typeof open>>, parent?: Awaited<ReturnType<typeof app.prepare>>) {
+  const command = parent ?? await app.prepare();
   const child = await app.tasks.createAgent(command.task_id, { id: "bounded-review", title: "Review", outcome: "Review the original evidence",
     input: "Complete the bounded review", inputId: "child-assignment" });
   const childBinding = { ...binding, block_id: "block:66666666-6666-4666-8666-666666666666" };

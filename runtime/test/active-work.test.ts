@@ -17,7 +17,7 @@ import type { TaskGraphSnapshot } from "../src/generated/TaskGraphSnapshot.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import { Notifications } from "../src/notifications.js";
 import { watchConversationWorking } from "../src/main_observation.js";
-import { readTaskGraph } from "../src/task-graph.js";
+import { readTaskGraph, watchTaskGraph } from "../src/task-graph.js";
 import { openBridgeHarness } from "./bridge-harness.js";
 import { heldCall, host, open, type App } from "./delegation.js";
 import { until } from "./fixtures/until.js";
@@ -135,6 +135,123 @@ test("a background compaction alone gives no row for a child agent, its idle tas
     backgroundNode(81, "80", "pi.compaction", { status: "running", phase: "summarize" }),
   ], [taskRecord("task-board", "70", "Board review", { agents: [agent] })], actors);
   assert.deepEqual(work, []);
+});
+
+const NOW = Date.UTC(2026, 11, 15, 12);
+const DAY = 24 * 60 * 60 * 1000;
+const waitingOnOwner = (since?: number): TaskRecord["state"] =>
+  ({ state: "waiting", actor: "Owner", next_check: null, target: "owner", ...(since === undefined ? {} : { since }) });
+
+test("only a row that waits on the owner carries its wait, which turns stale at seven days", () => {
+  const work = buildActiveWork([turnNode(61, "60")], [
+    taskRecord("task-fresh", "40", "Fee approval", { state: waitingOnOwner(NOW - 7 * DAY + 1) }),
+    taskRecord("task-week", "50", "Lease renewal", { state: waitingOnOwner(NOW - 7 * DAY) }),
+    taskRecord("task-ci", "70", "CI build", { state: { state: "waiting", actor: "CI", next_check: null, target: "external", since: NOW - 14 * DAY } }),
+    taskRecord("task-busy", "60", "Board review", { state: waitingOnOwner(NOW - 14 * DAY) }),
+  ], actors, undefined, NOW);
+  assert.deepEqual(work.map((item) => [item.title, item.status, item.owner_wait]), [
+    ["Board review", "running", undefined],
+    ["Fee approval", "waiting_owner", { since: NOW - 7 * DAY + 1, stale: false }],
+    ["Lease renewal", "waiting_owner", { since: NOW - 7 * DAY, stale: true }],
+    ["CI build", "waiting_external", undefined],
+  ]);
+});
+
+test("fresh owner waits sort above stale ones and the newest wait comes first in each, whenever their tasks started", () => {
+  const work = buildActiveWork([], [
+    taskRecord("task-a", "40", "Oldest stale", { started_at: 100, state: waitingOnOwner(NOW - 30 * DAY) }),
+    taskRecord("task-b", "41", "Newer stale", { started_at: 200, state: waitingOnOwner(NOW - 8 * DAY) }),
+    taskRecord("task-c", "42", "Older fresh", { started_at: 50, state: waitingOnOwner(NOW - 3 * DAY) }),
+    taskRecord("task-d", "43", "Newest fresh", { started_at: 10, state: waitingOnOwner(NOW - 60_000) }),
+  ], actors, undefined, NOW);
+  assert.deepEqual(work.map((item) => item.title), ["Newest fresh", "Older fresh", "Newer stale", "Oldest stale"]);
+  assert.deepEqual(work.map((item) => item.started_at), [10, 50, 200, 100], "Each row keeps the start older clients show");
+});
+
+test("a task record saved before waits recorded their start still projects, from its last update", () => {
+  const legacy = taskRecord("task-legacy", "40", "Lease renewal", { updated_at: NOW - 10 * DAY, state: waitingOnOwner() });
+  assert.deepEqual(buildActiveWork([], [legacy], actors, undefined, NOW).map((item) => [item.status, item.owner_wait]),
+    [["waiting_owner", { since: NOW - 10 * DAY, stale: true }]]);
+});
+
+test("a quiet Needs you observer moves the request to older requests at seven days without another commit", { timeout: 10_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-owner-wait-watch-"));
+  await chmod(dir, 0o700);
+  const app = await open(dir);
+  try {
+    const task = await app.tasks.create({ title: "Lease renewal", outcome: "Review the lease" });
+    // A standby clock one second behind the writer refreshes once before the deadline.
+    await app.tasks.update(task.id, (record) => { record.state = waitingOnOwner(NOW + 1000); });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+    const seen: boolean[] = [];
+    let notify: () => void;
+    let fail: (error: unknown) => void;
+    const stale = new Promise<void>((resolve, reject) => { notify = resolve; fail = reject; });
+    const detach = await watchTaskGraph(app.tasks, (graph) => {
+      const wait = graph.work.find((row) => row.task_id === task.id)?.owner_wait;
+      if (wait !== undefined) seen.push(wait.stale);
+      if (wait?.stale) notify();
+    }, (error) => fail(error));
+    try {
+      assert.deepEqual(seen, [false]);
+      t.mock.timers.tick(7 * DAY);
+      await readTaskGraph(app.tasks);
+      assert.deepEqual(seen, [false]);
+      t.mock.timers.tick(1000);
+      await stale;
+      assert.deepEqual(seen, [false, true]);
+    } finally {
+      t.mock.timers.reset();
+      await detach();
+    }
+  } finally {
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bridge dismiss_owner_waits answers for each request, and a watch_task_graph observer gets a snapshot without the dismissed row", { timeout: 30_000 }, async (t) => {
+  const seeded: TaskRecord[] = [];
+  const bridge = await openBridgeHarness(t, {}, async (directory) => {
+    const app = await open(directory);
+    try {
+      for (const [title, summary] of [["Fee approval", "Approve the invented fee?"], ["Lease renewal", "Sign the invented lease?"]] as const) {
+        const task = await app.tasks.create({ title, outcome: title });
+        seeded.push(await app.tasks.update(task.id, (record) => { record.summary = summary; record.state = waitingOnOwner(); }));
+        await new Promise<void>((resolve) => setTimeout(resolve, 3));
+      }
+    } finally { await app.session.close(BACKGROUND_CONTEXT); }
+  });
+  const [fee, lease] = seeded;
+  assert.ok(fee !== undefined && lease !== undefined);
+  const snapshots = () => bridge.frames.flatMap((frame) => frame.id === 3 && frame.event.type === "task_graph" ? [frame.event.graph.work] : []);
+  const waits = (work: readonly ActiveWorkItem[]) => work.map((item) => [item.task_id, item.owner_wait?.since]);
+  try {
+    bridge.send(3, { type: "watch_task_graph" });
+    await bridge.waitFor("a snapshot with both requests", () => snapshots().length > 0);
+    assert.deepEqual(waits(snapshots().at(-1) ?? []), [[lease.id, lease.updated_at], [fee.id, fee.updated_at]], "The newer request comes first");
+
+    bridge.send(4, { type: "dismiss_owner_waits", origin: "ios", reason: "Paid by hand",
+      waits: [{ task_id: fee.id, since: fee.updated_at }, { task_id: lease.id, since: lease.updated_at - 1 }] });
+    const answered = await bridge.collect(4);
+    assert.deepEqual(answered, [{ type: "owner_waits_dismissed", results: [{ task_id: fee.id, outcome: "dismissed" }, { task_id: lease.id, outcome: "changed" }] },
+      { type: "done" }]);
+    await bridge.waitFor("a snapshot without the dismissed request", () => JSON.stringify(waits(snapshots().at(-1) ?? [])) === JSON.stringify([[lease.id, lease.updated_at]]));
+
+    bridge.send(5, { type: "read_task", task_id: fee.id });
+    const read = (await bridge.collect(5)).find((event) => event.type === "task");
+    assert.ok(read?.type === "task" && read.task.state.state === "resolved");
+    assert.deepEqual(read.task.state.dismissal?.actor, { type: "owner", origin: "ios" });
+
+    bridge.send(6, { type: "dismiss_owner_waits", sender_conversation_id: "987654", waits: [{ task_id: lease.id }] });
+    const refused = await bridge.collect(6);
+    assert.equal(refused[0]?.type, "failure", "A sender the coordinator cannot place is refused");
+
+    bridge.send(3, { type: "detach_task_graph" });
+    await bridge.collect(3);
+  } finally {
+    await bridge.close();
+  }
 });
 
 const pushSender = (graph: TaskGraphSnapshot, status: TaskGraphNode["state"]["status"]) => graph.nodes.find((node) =>

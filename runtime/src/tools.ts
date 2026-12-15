@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { defineExtension, defineTool, GenerationTask, hook, ROOT_CONVERSATION_ID, type Extension, type Harness, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { DEFAULT_MODEL } from "./models.js";
-import { agentPresentation, commandPresentation, outputPreview, type MessageContent } from "./message-presentation.js";
+import { agentPresentation, commandPresentation, excerpt, outputPreview, type MessageContent } from "./message-presentation.js";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskAgentRecord } from "./generated/TaskAgentRecord.js";
@@ -21,7 +21,8 @@ import type { DelegationDecision } from "./generated/DelegationDecision.js";
 import type { InputMode } from "./generated/InputMode.js";
 import type { TaskWaitTarget } from "./generated/TaskWaitTarget.js";
 import type { TaskMessageSender } from "./generated/TaskMessageSender.js";
-import { TaskError, TaskStore, type HostCall, type SearchQuery } from "./tasks.js";
+import { OWNER_WAIT_DISMISSAL_REASON_LIMIT, TaskError, TaskStore, type HostCall, type SearchQuery } from "./tasks.js";
+import { readOwnerWaits } from "./task-graph.js";
 import { importedSummary } from "./history.js";
 import type { BackgroundScheduler } from "./background.js";
 import { hostOutput, output } from "./host-output.js";
@@ -76,6 +77,12 @@ export class Executions {
     const execution = this.get(id);
     return id === ROOT_CONVERSATION_ID.toString() || execution.role === "triage" || execution.role === "sidechat";
   }
+  assertOwnerChat(id: string): void {
+    const execution = this.get(id);
+    if (id !== ROOT_CONVERSATION_ID.toString() && execution.role !== "sidechat") {
+      throw new TaskError("The owner's requests are managed from the main conversation or a side chat");
+    }
+  }
   async sender(tasks: TaskStore, id: string): Promise<TaskMessageSender> {
     // Source triage and standing side chats are coordinator-owned, each with its own native conversation.
     return this.isCoordinator(id) ? { type: "coordinator", conversation_id: id } : tasks.messageSender(id);
@@ -93,6 +100,12 @@ export class Executions {
   }
 }
 
+function waitAge(milliseconds: number): string {
+  const minutes = Math.max(0, Math.floor(milliseconds / 60_000)), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+  const [count, unit] = days > 0 ? [days, "day"] : hours > 0 ? [hours, "hour"] : [minutes, "minute"];
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
 function agentOutput(name: string, args: ToolCall["arguments"], sender: string, value: TaskRecord | TaskAgentRecord[], targetAgentId?: string): ToolExecutionResult {
   const details: MessageContent = { role: "tool", text: "", presentation: agentPresentation({ name, arguments: args }, sender, value, targetAgentId) };
   return { ...output(value), details };
@@ -106,7 +119,7 @@ const taskState = Type.Union([
   Type.Object({ state: Type.Literal("waiting"), actor: Type.String({ minLength: 1 }),
     next_check: Type.Union([Type.String(), Type.Null()]),
     target: Type.Enum(taskWaitTargets,
-      { description: "Who must act next: 'owner' when waiting for the user's reply or decision, or 'external' when waiting on someone or something else." }) }),
+      { description: "Who must act next: 'owner' only when the user must reply or decide before the task can continue; 'external' when waiting on someone or something else, including this task's own unfinished agents. A task that is finished or superseded records state 'resolved' instead of waiting on the owner." }) }),
   Type.Object({ state: Type.Literal("resolved"), evidence: Type.String({ minLength: 1 }) }),
 ]);
 
@@ -256,7 +269,7 @@ export function createJobTools(jobs: BackgroundScheduler, executions: Executions
 }
 
 export function createAppTools(tasks: TaskStore, executions: Executions): {
-  host: Extension; main: Extension; worker: Extension; agent: Extension; legacy: Extension;
+  host: Extension; main: Extension; ownerWaits: Extension; worker: Extension; agent: Extension; legacy: Extension;
 } {
   const host = defineExtension({ name: "host-tools", tools: [
     defineTool({ name: "read_attachment", description: "Read a user attachment by its stable attachment ID. Images use native image content; original files are materialized privately on this actor's execution host. Pass attachment IDs with delegation when another agent needs the files.",
@@ -485,6 +498,40 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
       } }),
     record,
   ] });
+  const observedWait = Type.Object({ task_id: Type.String({ minLength: 1 }), since: Type.Integer({ minimum: 0 }) });
+  const ownerWaits = defineExtension({ name: "owner-waits", tools: [
+    defineTool({ name: "list_owner_waits", replay: "safe",
+      description: "List the requests shown to the owner under \"Needs you\": each task's ID, title, summary, since (when the wait began, for dismiss_owner_waits), age, and stale (unanswered for 7 days or more). Pass next as after until next is null to see all requests, newest first.",
+      parameters: Type.Object({ after: Type.Optional(observedWait) }),
+      async execute({ after }, api) {
+        executions.assertOwnerChat(api.conversationId.toString());
+        const requests = await readOwnerWaits(tasks);
+        const now = Date.now();
+        const waits: (typeof requests[number] & { age: string })[] = [];
+        // Keep the JSON intact below Pi's 50 KiB limit, even for multi-byte summaries.
+        let remaining = 32 * 1024;
+        for (const wait of requests) {
+          if (after !== undefined && (wait.since > after.since ||
+              (wait.since === after.since && wait.task_id.localeCompare(after.task_id) <= 0))) continue;
+          const row = { ...wait, title: excerpt(wait.title, 180) ?? "Untitled", age: waitAge(now - wait.since) };
+          remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
+          const last = waits.at(-1);
+          if (remaining < 0 && last !== undefined) return output({ waits, next: { task_id: last.task_id, since: last.since } });
+          waits.push(row);
+        }
+        return output({ waits, next: null });
+      } }),
+    defineTool({ name: "dismiss_owner_waits",
+      description: "Close \"Needs you\" requests without an answer. Each task resolves with your reason on record, and a later message reopens it. Use it when the owner asks you to, or after you read the task and verify the request is resolved, superseded, or no longer relevant. Age alone is not enough. Never dismiss a request that still needs the owner's decision, such as an unpaid invoice or an approval. Pass each since from list_owner_waits so a newer request on the same task stays open. Each result is dismissed, not_waiting, changed (a newer request is waiting) or busy (the task is working).",
+      parameters: Type.Object({
+        waits: Type.Array(observedWait, { minItems: 1, maxItems: 64 }),
+        reason: Type.String({ minLength: 1, maxLength: OWNER_WAIT_DISMISSAL_REASON_LIMIT, description: "Why these requests no longer need the owner, in one sentence the owner can read." }) }),
+      async execute(args, api) {
+        const conversation_id = api.conversationId.toString();
+        executions.assertOwnerChat(conversation_id);
+        return output(await tasks.dismissOwnerWaits(args.waits, { type: "agent", conversation_id }, args.reason));
+      } }),
+  ] });
   const messageTask = defineTool({ name: "message_task", description: "Send relevant context to an existing task. Steer when needed now; follow_up queues it. The recipient retains its owning outcome.",
     parameters: Type.Object({ task_id: Type.String({ minLength: 1 }), input: Type.String({ maxLength: 16000 }),
       attachments: attachmentIds, mode: Type.Optional(Type.Enum(inputModes)) }),
@@ -560,5 +607,5 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
   const agent = defineExtension({ name: "task-agent", tools: [searchTask, readTask, messageTask, readAgents, reportResult] });
   // Pending actors may recover before their next configuration refresh.
   const legacy = defineExtension({ name: "task-worker", hooks: [workerOwnerWaitHook], tools: [record, searchTask, readTask, messageTask, continueAgent, spawnAgent, readAgents, waitAgents, reportResult] });
-  return { host, main, worker, agent, legacy };
+  return { host, main, ownerWaits, worker, agent, legacy };
 }

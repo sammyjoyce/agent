@@ -22,6 +22,11 @@ import type { TaskState } from "./generated/TaskState.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { CodingParent } from "./generated/CodingParent.js";
 import { parseCoding } from "./coding/records.js";
+import type { TaskDismissal } from "./generated/TaskDismissal.js";
+import type { TaskDismissalActor } from "./generated/TaskDismissalActor.js";
+import type { OwnerWaitRef } from "./generated/OwnerWaitRef.js";
+import type { OwnerWaitDismissalOutcome } from "./generated/OwnerWaitDismissalOutcome.js";
+import type { OwnerWaitDismissalResult } from "./generated/OwnerWaitDismissalResult.js";
 import type { JobRunReceipt } from "./generated/JobRunReceipt.js";
 import { TASK_SUMMARY_MAX_UTF16_UNITS } from "./generated/task-limits.js";
 import { noticeContextModel, placeNoticeContext } from "./notice_context.js";
@@ -132,6 +137,42 @@ function finishedWork(actor: TaskRecord | TaskAgentRecord): boolean {
     default: { const unknown: never = actor.state; throw new TaskError(`Unknown actor state ${JSON.stringify(unknown)}`); }
   }
 }
+/** Older records identify the current owner request by the last task update. */
+export function ownerWaitSince(task: Pick<TaskRecord, "state" | "updated_at">): number | undefined {
+  return task.state.state === "waiting" && task.state.target === "owner" ? task.state.since ?? task.updated_at : undefined;
+}
+function markTaskUpdated(task: TaskRecord, before: TaskState = task.state): void {
+  if (before.state === "waiting" && before.target === "owner" && task.state.state === "waiting" && task.state.target === "owner") {
+    task.state.since ??= before.since ?? task.updated_at;
+  }
+  task.updated_at = Date.now();
+}
+/** Only the coordinator supplies an owner request's start time or records a dismissal. */
+function recordedState(previous: Pick<TaskRecord, "state" | "updated_at">, next: TaskState, now: number): TaskState {
+  switch (next.state) {
+    case "open": return { state: "open" };
+    case "resolved": return { state: "resolved", evidence: next.evidence };
+    case "waiting": return { state: "waiting", actor: next.actor, next_check: next.next_check,
+      ...(next.target === undefined ? {} : { target: next.target }),
+      ...(next.target === "owner" ? { since: ownerWaitSince(previous) ?? now } : {}) };
+    default: { const unknown: never = next; throw new TaskError(`Unknown task state ${JSON.stringify(unknown)}`); }
+  }
+}
+/** The longest reason a dismissal keeps. */
+export const OWNER_WAIT_DISMISSAL_REASON_LIMIT = 500;
+const DISMISSED_AGENT = "Dismissed with its task, whose request no longer needs the owner";
+const DISMISSAL_SURFACES = { cli: "the command line", ios: "the iPhone app", siri: "Siri", carplay: "CarPlay" } as const satisfies Record<InputOrigin, string>;
+function dismissedState({ actor, reason, at }: TaskDismissal): Extract<TaskState, { state: "resolved" }> {
+  let who: string;
+  switch (actor.type) {
+    case "owner": who = actor.origin === undefined ? "The owner" : `The owner, from ${DISMISSAL_SURFACES[actor.origin]},`; break;
+    case "agent": who = `Beep Boop, from conversation ${actor.conversation_id},`; break;
+    default: { const unknown: never = actor; throw new TaskError(`Unknown dismissal actor ${JSON.stringify(unknown)}`); }
+  }
+  const evidence = `${who} dismissed this request without a reply` + (reason === null ? "." : `: ${reason}${/[.!?]$/u.test(reason) ? "" : "."}`);
+  return { state: "resolved", evidence, dismissal: { actor: { ...actor }, reason, at } };
+}
+export const UNFINISHED_AGENTS_REFUSAL = "This task has unfinished agents. Record state waiting with target external until they finish; their work does not need the owner";
 const CONFINED_ACTOR_ONLY = "A confined task runs only its scheduler's input, as coordinator background work without agents or terminals";
 const PREDATES_CONFINEMENT = "This task held work before Dreams reserved its job id; it does not run, and a new task runs Dreams";
 const CONFINED_SCHEDULER_WRITES = "Only the scheduler writes to a confined task";
@@ -215,6 +256,8 @@ export type NoticePublication = "published" | "queued";
 export type OutcomeSink = {
   prepare?(): Promise<void>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
+  recordChildResultIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
+  hasPendingResultIn(tx: Tx, taskId: string, conversationId: string): Promise<boolean>;
   deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   assertSourceRemovalIn(tx: Tx, taskId: string, sources: readonly SourceRef[]): Promise<void>;
 };
@@ -315,6 +358,7 @@ export class TaskStore {
   private readonly stoppedTurns = new WeakSet<AbortController>();
   private readonly resuming = new Set<string>();
   private readonly workspaceTurns = new Map<string, Promise<unknown>>();
+  private readonly ownerWaitTurns = new Map<string, Promise<void>>();
   private readonly nativeIds = new Map<string, ConversationId>();
   private resources: { attach(taskId: string): Promise<void>; list?(): Promise<ResourceRecord[]> } | undefined;
   private outcomes: OutcomeSink | undefined;
@@ -415,12 +459,15 @@ export class TaskStore {
       throw error;
     }
   }
+  private async hasNativeWorkIn(tx: Tx, id: ConversationId): Promise<boolean> {
+    return (await tx.doc(LiveDoc, id)).run !== undefined ||
+      (await tx.doc(InboxDoc, id)).items.some((item) => item.mode !== "write");
+  }
   private async hasAdmittedWork(task: TaskRecord, ref: ActorRef): Promise<boolean> {
     const actor = this.actor(task, ref.agent_id);
     const conversation = await this.conversation(actor.conversation_id);
     return this.session.commit(async (tx) => {
-      if ((await tx.doc(LiveDoc, conversation.id)).run !== undefined ||
-          (await tx.doc(InboxDoc, conversation.id)).items.some((item) => item.mode !== "write")) return true;
+      if (await this.hasNativeWorkIn(tx, conversation.id)) return true;
       for (const input of actor.pending) {
         const native = await tx.submissionByRequest(conversation.id, input.id);
         if (native === undefined || native.status === "queued" || native.status === "placed") return true;
@@ -703,6 +750,9 @@ export class TaskStore {
       if (task === undefined) throw new TaskError("Unknown task");
       requireNative(task);
       this.refuseConfinedWrite(task);
+      if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+        throw new TaskError("This request was dismissed. Only new input can reopen it. Do not repeat the question.");
+      }
       task.agents ??= [];
       let reconciliation: TaskInputReconciliation | undefined;
       if (input.reconciles_input !== undefined) {
@@ -721,7 +771,7 @@ export class TaskStore {
         reconciliation = { original: { request_id: input.reconciles_input, submission_id: original.id.toString() }, recovery_inputs: recoveryInputs };
       }
       if (input.state.state === "resolved" && task.coding !== undefined) throw new TaskError("Coding obligations must settle before resolution");
-      if (input.state.state === "resolved" && !this.canResolve(task)) throw new TaskError("Wait for unfinished task agents before resolving the task");
+      if (input.state.state === "resolved" && !this.canResolve(task)) throw new TaskError(UNFINISHED_AGENTS_REFUSAL);
       if (proof !== undefined) {
         if (task.conversation_id !== provenance.conversation_id) throw new TaskError("A goal check records only in its own task");
         await this.assertCheckUncancelledIn(tx, conversation.id, provenance.native_task_id);
@@ -736,7 +786,8 @@ export class TaskStore {
       if (input.remove_sources !== undefined && input.remove_sources.length > 0) {
         await this.outcomes?.assertSourceRemovalIn(tx, id, input.remove_sources);
       }
-      task.summary = input.summary.slice(-TASK_SUMMARY_MAX_UTF16_UNITS); task.state = state; task.updated_at = Date.now();
+      const now = Date.now();
+      task.summary = input.summary.slice(-TASK_SUMMARY_MAX_UTF16_UNITS); task.state = recordedState(task, state, now); task.updated_at = now;
       await this.relinkSourcesIn(tx, id, input.sources ?? [], input.remove_sources ?? []);
       const outcome = this.outcome(task, provenance.conversation_id, origin.id.toString(), provenance.call_id);
       if (reconciliation !== undefined) outcome.reconciliation = reconciliation;
@@ -857,7 +908,37 @@ export class TaskStore {
       }
     }, BACKGROUND_CONTEXT);
   }
+  // Publishing to Main needs its own Pi commit. Order publication and dismissal for the same
+  // task, without making unrelated tasks wait or holding a storage transaction across submit().
+  private async ownerWaitTurn<T>(ids: string[], action: () => Promise<T>): Promise<T> {
+    const turn = Promise.all(ids.map((id) => this.ownerWaitTurns.get(id))).then(action);
+    const done = turn.then(() => {}, () => {});
+    for (const id of ids) this.ownerWaitTurns.set(id, done);
+    try { return await turn; }
+    finally {
+      for (const id of ids) if (this.ownerWaitTurns.get(id) === done) this.ownerWaitTurns.delete(id);
+    }
+  }
+  async withTaskNotice<T>(taskId: string | null, linked: readonly string[], publish: (task: TaskRecord | undefined) => Promise<T>): Promise<T> {
+    const ids = new Set(linked);
+    if (taskId !== null) ids.add(taskId);
+    if (ids.size === 0) return publish(undefined);
+    return this.ownerWaitTurn([...ids], async () => {
+      let target: TaskRecord | undefined;
+      for (const id of ids) {
+        const task = await this.get(id);
+        if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+          throw new TaskError("This request was dismissed. No notification was sent. Do not repeat the question.");
+        }
+        if (taskId === id) target = task;
+      }
+      return publish(target);
+    });
+  }
   async flushOwnerWait(taskId: string): Promise<void> {
+    return this.ownerWaitTurn([taskId], () => this.publishOwnerWait(taskId));
+  }
+  private async publishOwnerWait(taskId: string): Promise<void> {
     const snapshot = await this.session.snapshot(OwnerWait, taskId, BACKGROUND_CONTEXT);
     const pending = snapshot?.pending_escalation;
     if (pending === undefined) return;
@@ -984,7 +1065,7 @@ export class TaskStore {
   async canReleaseIn(tx: Tx, id: string): Promise<boolean> {
     const task = await this.taskIn(tx, id);
     if (task === undefined) return false;
-    return this.quiescent(task) && task.state.state === "resolved";
+    return this.quiescent(task) && task.state.state === "resolved" && task.state.dismissal === undefined;
   }
   private quiescent(task: TaskRecord): boolean {
     task.agents ??= [];
@@ -994,9 +1075,7 @@ export class TaskStore {
   /** Scheduled settlement also waits for native inputs, independently of resource cleanup. */
   async canSettleScheduledIn(tx: Tx, id: string, conversationId: ConversationId): Promise<boolean> {
     const task = await this.taskIn(tx, id);
-    return task !== undefined && this.quiescent(task) &&
-      (await tx.doc(LiveDoc, conversationId)).run === undefined &&
-      (await tx.doc(InboxDoc, conversationId)).items.every((item) => item.mode === "write");
+    return task !== undefined && this.quiescent(task) && !await this.hasNativeWorkIn(tx, conversationId);
   }
   async conversation(id: string): Promise<Conversation> {
     const imported = await this.histories?.conversation(id);
@@ -1297,16 +1376,16 @@ export class TaskStore {
     if (task === undefined) throw new TaskError("Unknown task");
     requireNative(task);
     Object.assign(task, this.savedTask(task));
-    const resolved = task.state.state === "resolved";
+    const before = task.state;
     const sources = task.sources.map(source => ({ ...source }));
     await change(task);
-    if (!resolved && task.state.state === "resolved" && task.coding !== undefined) throw new TaskError("Coding obligations must settle before resolution");
-    if (!resolved && task.state.state === "resolved" && this.goals !== undefined) {
+    if (before.state !== "resolved" && task.state.state === "resolved" && task.coding !== undefined) throw new TaskError("Coding obligations must settle before resolution");
+    if (before.state !== "resolved" && task.state.state === "resolved" && this.goals !== undefined) {
       const verdict = await this.goals.resolutionIn(tx, task, {});
       if (verdict.type === "rejected") throw new TaskError(verdict.message);
     }
     await this.indexTaskIn(tx, task, sources);
-    task.updated_at = Date.now();
+    markTaskUpdated(task, before);
   }
   /** Journal decisions and current routing change atomically; immutable receipts advance every affected index tail. */
   async relinkSourcesIn(tx: Tx, id: string, add: readonly SourceRef[], remove: readonly SourceRef[]): Promise<void> {
@@ -1324,7 +1403,7 @@ export class TaskStore {
     if (added.length === 0 && removed.length === 0) return;
     refuseScheduledJobSources([...added, ...removed]);
     if (added.length > 0) this.refuseConfinedWrite(task);
-    task.sources = [...sources, ...added]; task.updated_at = Date.now();
+    task.sources = [...sources, ...added]; markTaskUpdated(task);
     await this.indexTaskIn(tx, task, [...sources, ...removed]);
     // Child records inherit their parent's source references. Each native tail
     // must change so restart catchup also replaces its published provenance.
@@ -1662,11 +1741,11 @@ export class TaskStore {
     this.assertSource(agent.conversation_id);
     agent.summary = summary.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
     agent.state = failure === undefined ? { state: "done" } : { state: "failed", reason: failure };
-    agent.updated_at = Date.now(); task.updated_at = Date.now();
+    agent.updated_at = Date.now(); markTaskUpdated(task);
     const outcome: TaskOutcome = { ...this.outcome(task, agent.conversation_id, origin?.entry_id ?? null,
       origin?.call_id ?? null, failure), summary: agent.summary,
       state: failure === undefined ? { state: "progress" } : { state: "failed", reason: failure } };
-    await this.outcomes?.recordIn(tx, outcome, false);
+    await this.outcomes?.recordChildResultIn(tx, outcome);
   }
   async waitAgents(taskId: string, timeoutMs: number): Promise<TaskAgentRecord[]> {
     const deadline = Date.now() + timeoutMs;
@@ -1679,6 +1758,71 @@ export class TaskStore {
   canResolve(task: TaskRecord): boolean {
     return task.agents.every((agent) => agent.state.state !== "open" && agent.pending.length === 0 &&
       (agent.worker.state === "unassigned" || agent.worker.state === "bound") && !this.busy(task.id, agent.id));
+  }
+  private async hasLiveWorkIn(tx: Tx, task: TaskRecord): Promise<boolean> {
+    for (const actor of [task, ...task.agents ?? []]) {
+      const agent = actor === task ? undefined : actor.id;
+      const conversationId = nativeConversationId(actor.conversation_id);
+      if (this.busy(task.id, agent) || this.resuming.has(this.actorKey(task.id, agent)) || actor.pending.length > 0 ||
+          (actor.worker.state !== "unassigned" && actor.worker.state !== "bound") ||
+          await this.hasNativeWorkIn(tx, conversationId)) return true;
+      if (agent === undefined) continue;
+      // A crash can leave a native final before reportAgentIn, or a report before parent delivery.
+      if (actor.state.state === "open") {
+        const latest = (await tx.scanTasks({ conversationId, kind: GenerationTask.definition.name, order: "descending" }, 1)).items[0];
+        if (latest?.state.status === "terminal" && latest.state.outcome.status === "completed") return true;
+      }
+      if (await this.outcomes?.hasPendingResultIn(tx, task.id, actor.conversation_id)) return true;
+    }
+    return false;
+  }
+  /**
+   * Close owner waits without an answer, in one transaction, with one result for each wait in request order. A task that
+   * still waits on its owner as named, with no live work, resolves with the dismissal on record. Any other task is left
+   * unchanged. An unknown task fails the whole request.
+   */
+  async dismissOwnerWaits(waits: readonly OwnerWaitRef[], actor: TaskDismissalActor, reason?: string): Promise<OwnerWaitDismissalResult[]> {
+    await this.prepare();
+    const text = reason?.trim() ?? "";
+    if (actor.type === "agent") {
+      if (text.length === 0) throw new TaskError("Say why these requests no longer need the owner");
+      if (waits.some(wait => wait.since === undefined)) {
+        throw new TaskError("Use dismiss_owner_waits with each request's since from list_owner_waits");
+      }
+    }
+    if (text.length > OWNER_WAIT_DISMISSAL_REASON_LIMIT) throw new TaskError(`A dismissal reason is at most ${OWNER_WAIT_DISMISSAL_REASON_LIMIT} characters`);
+    const { results, wake } = await this.ownerWaitTurn(waits.map((wait) => wait.task_id), () => this.session.commit(async (tx) => {
+      const dismissal: TaskDismissal = { actor, reason: text || null, at: Date.now() };
+      const results: OwnerWaitDismissalResult[] = [];
+      const wake: ActorRef[] = [];
+      for (const wait of waits) {
+        const task = await this.taskIn(tx, wait.task_id);
+        if (task === undefined) throw new TaskError("Unknown task");
+        const outcome = await this.dismissOwnerWaitIn(tx, task, wait.since, dismissal);
+        results.push({ task_id: task.id, outcome });
+        if (outcome === "dismissed") {
+          wake.push({ task_id: task.id });
+          for (const agent of task.agents ?? []) wake.push({ task_id: task.id, agent_id: agent.id });
+        }
+      }
+      return { results, wake };
+    }, BACKGROUND_CONTEXT));
+    for (const ref of wake) this.wakeActor(ref.task_id, ref.agent_id);
+    return results;
+  }
+  private async dismissOwnerWaitIn(tx: Tx, task: StoredTask, since: number | undefined, dismissal: TaskDismissal): Promise<OwnerWaitDismissalOutcome> {
+    const current = ownerWaitSince(task);
+    if (current === undefined) return "not_waiting";
+    if (since !== undefined && since !== current) return "changed";
+    if (task.coding !== undefined || this.isConfined(task) || await this.hasLiveWorkIn(tx, task)) return "busy";
+    for (const agent of task.agents ?? []) if (agent.state.state === "open") {
+      agent.state = { state: "failed", reason: DISMISSED_AGENT }; agent.updated_at = dismissal.at;
+    }
+    await this.goals?.pauseIn(tx, task.id);
+    task.state = dismissedState(dismissal); task.updated_at = dismissal.at;
+    await this.resetOwnerWaitIn(tx, task);
+    await this.outcomes?.recordIn(tx, this.outcome(task, task.conversation_id, null, null), true);
+    return "dismissed";
   }
   /** Revoke admission before replacement; this never deletes a native session or retries input. */
   async revokeAllocation(id: string, allocationId: string, agentId?: string): Promise<TaskRecord> {
@@ -1763,7 +1907,7 @@ export class TaskStore {
         });
       }
       task.worker = { state: "unassigned" };
-      task.updated_at = Date.now();
+      markTaskUpdated(task);
       const transferred = await tx.doc(TaskTransferDoc, id, null);
       transferred.transfer = transfer;
       await tx.appendEntry(TaskTransferEntry, conversation.id, { data: transfer });
@@ -1912,7 +2056,7 @@ export class TaskStore {
           const worker = actor.worker;
           if (("binding" in worker && worker.binding.host_id === saved.binding.host_id && worker.binding.session_id === saved.binding.session_id) ||
               (worker.state === "uncertain" && worker.session_id === saved.binding.session_id && recordedHostId(worker) === saved.binding.host_id)) {
-            actor.worker = { state: "unassigned" }; task.updated_at = Date.now();
+            actor.worker = { state: "unassigned" }; markTaskUpdated(task);
           }
         }
       }
@@ -2391,9 +2535,10 @@ export class TaskStore {
           }
         }
         if (current.state.state === "open" || (current.state.state === "waiting" && current.state.target !== "owner")) {
-          current.state = { state: "waiting", actor: "user", next_check: null, target: "owner" };
+          const now = Date.now();
+          current.state = recordedState(current, { state: "waiting", actor: "user", next_check: null, target: "owner" }, now);
           current.summary = noticeText.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
-          current.updated_at = Date.now();
+          current.updated_at = now;
         }
       });
       const current = await this.taskIn(tx, taskId);
@@ -2562,6 +2707,10 @@ export class TaskStore {
           task = await this.get(input.task_id);
           actor = this.actor(task, input.agent_id);
           if (actor.pending.length > 0) continue;
+          if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+            recoverPrevious = false;
+            childResultPending = false;
+          }
           if (answer.length === 0 && recoverPrevious) {
             recoverPrevious = false;
             for await (const entries of this.historyPages(conversation, { order: "descending" })) {
@@ -2720,6 +2869,11 @@ export class TaskStore {
     } catch (error) {
       if (active.fenced && active.mode === "job") throw error;
       if (active.fenced) return { conversation_id: active.answer.conversation_id, text: "" };
+      let task = await this.get(input.task_id);
+      if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+        childResultPending = false;
+        throw error;
+      }
       const preparing = active.mode === "job" && active.phase === "starting" && !active.turn.controller.signal.aborted;
       if (preparing) childResultPending = false;
       // Native failures retain queued inbox inputs. Withdraw them explicitly
@@ -2728,9 +2882,8 @@ export class TaskStore {
       if (!preparing) await active.conversation?.abort(BACKGROUND_CONTEXT);
       if (input.agent_id !== undefined && !preparing) {
         childResultPending = true;
-        await this.reportAgent(input.task_id, input.agent_id, answer, "Agent execution did not complete; its conversation is retained");
+        task = await this.reportAgent(input.task_id, input.agent_id, answer, "Agent execution did not complete; its conversation is retained");
       }
-      const task = await this.get(input.task_id);
       if (input.agent_id === undefined && this.hasSidechatDelivery(task)) {
         await this.flushOwnerWait(task.id).catch(() => {});
       }

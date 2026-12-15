@@ -350,6 +350,7 @@ pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
         | RuntimeCommand::ReadConversation { .. }
         | RuntimeCommand::OpenConversation { .. }
         | RuntimeCommand::RevokeAllocation { .. }
+        | RuntimeCommand::DismissOwnerWaits { .. }
         | RuntimeCommand::TransferTask { .. } => None,
     }
 }

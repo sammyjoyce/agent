@@ -12,6 +12,7 @@ import type { SourceRef } from "./generated/SourceRef.js";
 import type { SourceState } from "./generated/SourceState.js";
 import type { ModelSelection } from "./generated/ModelSelection.js";
 import type { TaskOutcome } from "./generated/TaskOutcome.js";
+import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
 import { NoticeContextPlacement } from "./notice_context.js";
 import { nativeConversationId, publishConversationNotice, sourceReference, TaskError, TaskStore, type NoticePublication } from "./tasks.js";
@@ -26,6 +27,7 @@ type DueTask = { id: string; next_check: string };
 type TriageWork = { id: string; events: string[]; due: DueTask[]; attempt: number; content: string | null; model?: ModelSelection };
 type Journal = { sources: SourceState[]; events: StoredEvent[]; conversation_id: string | null; active: TriageWork | null;
   last_claimed_source?: SourceKey; next_event?: Record<string, "oldest" | "newest"> };
+const PARENT_DELIVERY_REASON = "Delivered to the parent task";
 const OUTCOMES: SourceKey = { provider: "task_outcomes", account: "local" };
 function outcomeState(): SourceState { return { source: OUTCOMES, checkpoint: null, coverage: { status: "complete" }, checked_at: 0 }; }
 const Sources = defineDoc<Journal>({
@@ -41,12 +43,13 @@ const Control = defineDoc<Control>({ kind: "agent.source.control", scope: "sessi
 type PendingEvent = { key: string; occurred_at?: number; task_id?: string };
 const Pending = defineDocFamily<{ items: PendingEvent[] }, null>({ kind: "agent.source.pending", scope: "session", family: true, version: 1,
   initial: () => ({ items: [] }), checkpointWhen: () => false });
-const Related = defineDocFamily<{ keys: string[] }, null>({ kind: "agent.source.related", scope: "session", family: true, version: 1,
+const Related = defineDocFamily<{ keys: string[]; pendingParentResult?: boolean }, null>({ kind: "agent.source.related", scope: "session", family: true, version: 1,
   initial: () => ({ keys: [] }), checkpointWhen: () => false });
 function streamKey(source: SourceKey): string { return JSON.stringify([source.provider, source.account]); }
+function outcomeKey(taskId: string, conversationId: string): string { return "outcome:" + JSON.stringify([taskId, conversationId]); }
 function relatedKey(record: StoredEvent): string {
   return record.outcome === undefined ? "source:" + sourceReference(record.event.source)
-    : "outcome:" + JSON.stringify([record.outcome.task_id, record.outcome.conversation_id]);
+    : outcomeKey(record.outcome.task_id, record.outcome.conversation_id);
 }
 function sameSource(left: SourceKey, right: SourceKey): boolean {
   return left.provider === right.provider && left.account === right.account;
@@ -147,7 +150,7 @@ export class SourceJournal {
       text: JSON.stringify(outcome) };
     const key = eventKey(event);
     if (await this.records.valueIn(tx, key) !== undefined) return;
-    for (const record of await this.relatedIn(tx, "outcome:" + JSON.stringify([outcome.task_id, outcome.conversation_id]))) {
+    for (const record of await this.relatedIn(tx, outcomeKey(outcome.task_id, outcome.conversation_id))) {
       if (record.decision === null && record.outcome !== undefined && record.outcome.task_id === outcome.task_id &&
           record.outcome.conversation_id === outcome.conversation_id) {
         await this.decideIn(tx, record, { type: "dismissed", reason: "Superseded by a newer outcome from the same task conversation" });
@@ -165,7 +168,7 @@ export class SourceJournal {
   async reconcilesIn(tx: Tx, taskId: string, conversationId: ConversationId, requestId: string): Promise<boolean> {
     const original = await tx.submissionByRequest(conversationId, requestId);
     if (original?.type !== "input" || original.status !== "unanswered") return false;
-    for (const { outcome } of await this.relatedIn(tx, "outcome:" + JSON.stringify([taskId, conversationId.toString()]))) {
+    for (const { outcome } of await this.relatedIn(tx, outcomeKey(taskId, conversationId.toString()))) {
       const receipt = outcome?.reconciliation;
       if (outcome?.task_id !== taskId || outcome.conversation_id !== conversationId.toString() ||
           outcome.entry_id === null || outcome.tool_call_id === null || receipt === undefined ||
@@ -180,10 +183,28 @@ export class SourceJournal {
     }
     return false;
   }
+  async recordChildResultIn(tx: Tx, outcome: TaskOutcome): Promise<void> {
+    await this.recordIn(tx, outcome, false);
+    const related = await tx.doc(Related, outcomeKey(outcome.task_id, outcome.conversation_id), null);
+    related.pendingParentResult = true;
+  }
+  async hasPendingResultIn(tx: Tx, taskId: string, conversationId: string): Promise<boolean> {
+    const related = await tx.doc(Related, outcomeKey(taskId, conversationId), null);
+    if (related.pendingParentResult !== undefined) return related.pendingParentResult;
+    // Before the separate handoff receipt, delivery saved this decision in the enqueue transaction.
+    const key = related.keys.at(-1);
+    if (key === undefined) return false;
+    const record = await this.records.valueIn(tx, key);
+    if (record === undefined) throw new TaskError("Source event index is incomplete");
+    if (record.outcome?.state.state !== "progress" && record.outcome?.state.state !== "failed") return false;
+    return record.decision?.type !== "dismissed" || record.decision.reason !== PARENT_DELIVERY_REASON;
+  }
   async deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void> {
-    const record = (await this.relatedIn(tx, "outcome:" + JSON.stringify([outcome.task_id, outcome.conversation_id]))).reverse().find((record) => record.decision === null && record.outcome !== undefined &&
+    const key = outcomeKey(outcome.task_id, outcome.conversation_id);
+    (await tx.doc(Related, key, null)).pendingParentResult = false;
+    const record = (await this.relatedIn(tx, key)).reverse().find((record) => record.decision === null && record.outcome !== undefined &&
       JSON.stringify(record.outcome) === JSON.stringify(outcome));
-    if (record !== undefined) await this.decideIn(tx, record, { type: "dismissed", reason: "Delivered to the parent task" });
+    if (record !== undefined) await this.decideIn(tx, record, { type: "dismissed", reason: PARENT_DELIVERY_REASON });
   }
   async assertSourceRemovalIn(tx: Tx, taskId: string, sources: readonly SourceRef[]): Promise<void> {
     for (const source of sources) for (const record of await this.relatedIn(tx, "source:" + sourceReference(source))) {
@@ -611,10 +632,20 @@ export class SourceJournal {
   }
   async notify(conversationId: string, callId: string, keys: readonly string[], taskId: string | null,
     text: string, emit?: (task: string | null, text: string) => void,
-    options?: { escalateToMain?: boolean }): Promise<{ publication: NoticePublication; destination: "main" | "sidechat" | "both" }> {
+    options?: { escalateToMain?: boolean }) {
     const records = await this.events({ keys, limit: 100 });
     if (new Set(keys).size !== records.length) throw new TaskError("Notification refers to unknown source events");
-    const task = taskId === null ? undefined : await this.tasks.get(taskId);
+    const linked: string[] = [];
+    for (const record of records) {
+      if (record.decision?.type === "task") linked.push(record.decision.task_id);
+      if (record.outcome !== undefined) linked.push(record.outcome.task_id);
+    }
+    return this.tasks.withTaskNotice(taskId, linked, task => this.publishNotice(conversationId, callId, records, task, text, emit, options));
+  }
+  private async publishNotice(conversationId: string, callId: string, records: readonly StoredEvent[], task: TaskRecord | undefined,
+    text: string, emit?: (task: string | null, text: string) => void,
+    options?: { escalateToMain?: boolean }): Promise<{ publication: NoticePublication; destination: "main" | "sidechat" | "both" }> {
+    const taskId = task?.id ?? null;
     const conversation = await this.tasks.conversation(conversationId);
     const origin = await this.tasks.origin(conversation, callId);
     const lineage = await this.tasks.noticeOrigin(conversation, origin.id);

@@ -43,10 +43,10 @@ const taskNames = ["search_tasks", "read_task", "revoke_allocation", "transfer_t
 const sourceDecisions = ["link_source_events", "dismiss_source_events", "notify"];
 const ADOPTED_SURFACES: Record<ToolRole, readonly string[]> = {
   main: ["exec", "read_attachment", "read_file", "write_file", "edit_file", "search_tasks", "read_task", "delegate_task", "record_task",
-    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat",
+    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat", "list_owner_waits", "dismiss_owner_waits",
     "list_jobs", "read_job", "run_job", "finish_without_reply", "tool_search", "browser_screenshot"],
   sidechat: ["exec", "read_attachment", "read_file", "write_file", "edit_file", "search_tasks", "read_task", "delegate_task", "record_task",
-    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat",
+    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat", "list_owner_waits", "dismiss_owner_waits",
     "list_jobs", "read_job", "run_job", "tool_search", "browser_screenshot"],
   triage: ["read_attachment", "read_file", "browser_screenshot", "record_task", "codemode"],
   worker: ["read_attachment", "read_file", "browser_screenshot", "record_task", "complete_goal", "codemode"],
@@ -77,6 +77,7 @@ function offered(app: App, input: Context, role: ToolRole): void {
   assert.equal(owned.includes("list_jobs"), role === "main" || role === "sidechat" || role === "triage");
   assert.equal(owned.includes("list_sidechats"), role === "main" || role === "sidechat" || role === "triage");
   assert.equal(owned.includes("complete_goal"), role === "worker");
+  assert.equal(owned.includes("dismiss_owner_waits"), role === "main" || role === "sidechat", "Only a conversation the owner talks in dismisses the owner's requests");
 }
 function callTools(input: Context, ...calls: [string, ToolArguments][]): AssistantMessage {
   const names = offeredNames(input);

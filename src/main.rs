@@ -34,10 +34,10 @@ use agent_cli::{
     models::{ModelProvider, ModelSelection, Reasoning},
     owner_floor::{OwnerFloor, OwnerLink, OwnerWatch},
     protocol::{
-        AuthStatus, ConversationChange, ConversationSettings, CoordinatorBootstrap,
+        ActiveWorkItem, AuthStatus, ConversationChange, ConversationSettings, CoordinatorBootstrap,
         CoordinatorSettings, HostDelivery, HostResult, ImportPhase, ImportProgress, InputMode,
-        MainInputContext, RuntimeCommand, RuntimeEventKind, SavedConversation, SearchMode,
-        SidechatNotificationPreference, SidechatSummary, TaskId, TranscriptAnnotation,
+        MainInputContext, OwnerWaitRef, RuntimeCommand, RuntimeEventKind, SavedConversation,
+        SearchMode, SidechatNotificationPreference, SidechatSummary, TaskId, TranscriptAnnotation,
         TranscriptClassification, WorkerLaunch, WorkerRef,
     },
     rex::{BlockId, RexClient, RexPane, SessionId},
@@ -392,6 +392,28 @@ enum TasksAction {
         allocation_id: String,
         #[arg(long)]
         agent_id: Option<String>,
+    },
+    /// List the requests that wait on you, shown under "Needs you": task ID, age and title.
+    Waits {
+        /// Only requests left unanswered for 7 days or more.
+        #[arg(long)]
+        stale: bool,
+    },
+    /// Close requests that wait on you without answering them. Each task resolves with the
+    /// dismissal on record, and a later message to it reopens it.
+    Dismiss {
+        #[arg(
+            value_name = "TASK_ID",
+            required_unless_present = "stale",
+            conflicts_with = "stale"
+        )]
+        task_ids: Vec<TaskId>,
+        /// Every request left unanswered for 7 days or more.
+        #[arg(long)]
+        stale: bool,
+        /// Why the requests no longer need you.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        reason: Option<String>,
     },
     /// Transfer an offline host's task to another online machine while preserving lineage.
     Transfer {
@@ -1417,6 +1439,58 @@ async fn run(
             },
             TasksAction::Transfer { task_id, host, cwd } => {
                 RuntimeCommand::TransferTask { task_id, host, cwd }
+            }
+            TasksAction::Waits { stale } => {
+                let waits = owner_waits(client, stale).await?;
+                if arguments.json {
+                    println!("{}", serde_json::to_string(&waits)?);
+                } else {
+                    println!(
+                        "{}",
+                        agent_cli::task_graph_view::format_owner_waits(&waits, SystemTime::now())
+                    );
+                }
+                return Ok(());
+            }
+            TasksAction::Dismiss {
+                task_ids,
+                stale,
+                reason,
+            } => {
+                let waits: Vec<OwnerWaitRef> = if stale {
+                    owner_waits(client, true)
+                        .await?
+                        .into_iter()
+                        .filter_map(|item| {
+                            Some(OwnerWaitRef {
+                                task_id: item.task_id?,
+                                since: Some(item.owner_wait?.since),
+                            })
+                        })
+                        .collect()
+                } else {
+                    task_ids
+                        .into_iter()
+                        .map(|task_id| OwnerWaitRef {
+                            task_id,
+                            since: None,
+                        })
+                        .collect()
+                };
+                if waits.is_empty() {
+                    return display(
+                        &RuntimeEventKind::OwnerWaitsDismissed {
+                            results: Vec::new(),
+                        },
+                        arguments.json,
+                    );
+                }
+                RuntimeCommand::DismissOwnerWaits {
+                    waits,
+                    reason,
+                    origin: cli_origin(),
+                    sender_conversation_id: task_message_sender()?,
+                }
             }
         },
         Action::Import { command } => match command {
@@ -4883,6 +4957,24 @@ async fn exchange(
     }
 }
 
+/// The Active work rows that wait on the owner, as the coordinator orders them.
+async fn owner_waits(client: ClientContext<'_>, stale_only: bool) -> Result<Vec<ActiveWorkItem>> {
+    let graph = exchange(
+        client,
+        RuntimeCommand::ReadTaskGraph {
+            graph_version: None,
+        },
+    )
+    .await?
+    .into_iter()
+    .find_map(|event| match event {
+        RuntimeEventKind::TaskGraph { graph } => Some(graph),
+        _ => None,
+    })
+    .context("Coordinator returned no Active work")?;
+    agent_cli::task_graph_view::owner_waits(graph, stale_only)
+}
+
 async fn environment(client: ClientContext<'_>) -> Result<CoordinatorSettings> {
     exchange(client, RuntimeCommand::Environment { telemetry: false })
         .await?
@@ -6288,6 +6380,9 @@ fn display(event: &RuntimeEventKind, json: bool) -> Result<()> {
         RuntimeEventKind::TaskGraph { graph } => {
             println!("{}", agent_cli::task_graph_view::format(graph));
         }
+        RuntimeEventKind::OwnerWaitsDismissed { results } => {
+            println!("{}", agent_cli::task_graph_view::format_dismissals(results));
+        }
         RuntimeEventKind::Goal { status } => println!("{}", agent_cli::goal_view::format(status)),
         RuntimeEventKind::Environment {
             nodes,
@@ -7261,6 +7356,57 @@ mod tests {
                 .unwrap()
                 .contains("transfer_task")
         );
+    }
+
+    #[test]
+    fn tasks_waits_and_dismiss_parse_and_reject_task_ids_with_stale() {
+        use crate::TasksAction;
+        let fee = "8f4bb2a1-55d3-4c56-9e0a-2b1c3d4e5f60";
+        let lease = "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5";
+        let parse = |arguments: &[&str]| {
+            Arguments::try_parse_from(["agent", "tasks"].iter().chain(arguments))
+                .map(|parsed| parsed.command)
+        };
+        assert!(matches!(
+            parse(&["waits"]).unwrap(),
+            Some(Action::Tasks {
+                command: TasksAction::Waits { stale: false }
+            })
+        ));
+        assert!(matches!(
+            parse(&["waits", "--stale"]).unwrap(),
+            Some(Action::Tasks {
+                command: TasksAction::Waits { stale: true }
+            })
+        ));
+        let Some(Action::Tasks {
+            command:
+                TasksAction::Dismiss {
+                    task_ids,
+                    stale,
+                    reason,
+                },
+        }) = parse(&["dismiss", fee, lease, "--reason", "Paid by hand"]).unwrap()
+        else {
+            panic!("Expected a dismissal of the named tasks")
+        };
+        assert_eq!(task_ids, [fee.parse().unwrap(), lease.parse().unwrap()]);
+        assert!(!stale);
+        assert_eq!(reason.as_deref(), Some("Paid by hand"));
+        assert!(matches!(
+            parse(&["dismiss", "--stale"]).unwrap(),
+            Some(Action::Tasks {
+                command: TasksAction::Dismiss { stale: true, reason: None, ref task_ids },
+            }) if task_ids.is_empty()
+        ));
+        for refused in [
+            &["dismiss", fee, "--stale"][..],
+            &["dismiss"],
+            &["dismiss", fee, "--reason", ""],
+            &["dismiss", "not-a-task"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?} must be a usage error");
+        }
     }
 
     #[test]

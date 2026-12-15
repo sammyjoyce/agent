@@ -192,42 +192,72 @@ extension ScreenshotTourTests {
     await peer.serveSidechats(sidechats)
   }
 
-  static let activeWork = TaskGraphSnapshot(
-    conversations: [], nodes: [], omitted: 3,
-    work: [
-      ActiveWorkItem(
-        children: [
-          ActiveWorkChild(
-            agentId: "review", conversationId: "c-12", detail: "read: migrations/0042.sql",
-            host: "build-01", status: .running, title: "Review migration 0042",
-            tools: ["read: migrations/0042.sql"]),
-          ActiveWorkChild(
-            agentId: "changelog", conversationId: "c-13", detail: "write: CHANGELOG.md",
-            host: "build-01", status: .running, title: "Changelog writer",
-            tools: ["write: CHANGELOG.md"]),
-        ],
-        conversationId: "c-10", detail: "exec: make smoke-test", host: "build-01", id: "task:1",
-        isJob: false, startedAt: now - 600_000, status: .running,
-        title: "Juniper 4.2 staging smoke tests", tools: ["exec: make smoke-test"]),
-      ActiveWorkItem(
-        conversationId: "c-20", detail: "exec: npm audit --omit=dev", id: "job:audit",
-        isJob: true, startedAt: now - 300_000, status: .running,
-        title: "Nightly dependency audit", tools: ["exec: npm audit --omit=dev"]),
-      ActiveWorkItem(
-        conversationId: "sc-garden", detail: "read: sensors/bed-3.csv", id: "sidechat:sc-garden",
-        isJob: false, sidechatSlug: "garden-irrigation", startedAt: now - 200_000,
-        status: .running, title: "Garden irrigation", tools: ["read: sensors/bed-3.csv"]),
-      ActiveWorkItem(
-        conversationId: "c-30", detail: "Confirm the Thursday 09:00 start", id: "task:2",
-        isJob: false, startedAt: now - 900_000, status: .waitingOwner,
-        title: "Approve canary window"),
-      ActiveWorkItem(
-        conversationId: "c-31", id: "task:3", isJob: false, startedAt: now - 1_200_000,
-        status: .waitingOwner, title: "Pick a vendor for log storage"),
-      ActiveWorkItem(
-        conversationId: "c-32", detail: "Waiting on CI", id: "task:4", isJob: false,
-        startedAt: now - 400_000, status: .waitingExternal, title: "Release branch checks"),
-    ])
+  /// Owner waits take their age from the real clock, since `now` is fixed and ages drift from it.
+  private static func ownerWait(
+    _ number: Int, _ title: String, detail: String? = nil, age: Int, stale: Bool
+  ) -> ActiveWorkItem {
+    let since = Int(Date().timeIntervalSince1970 * 1000) - age
+    return ActiveWorkItem(
+      conversationId: "c-wait-\(number)", detail: detail, id: "task:\(number)", isJob: false,
+      ownerWait: .init(since: since, stale: stale), startedAt: since, status: .waitingOwner,
+      taskId: "task-\(number)", title: title)
+  }
+
+  static var activeWork: TaskGraphSnapshot {
+    let minute = 60_000
+    let day = 86_400_000
+    return TaskGraphSnapshot(
+      conversations: [], nodes: [], omitted: 3,
+      work: [
+        ActiveWorkItem(
+          children: [
+            ActiveWorkChild(
+              agentId: "review", conversationId: "c-12", detail: "read: migrations/0042.sql",
+              host: "build-01", status: .running, title: "Review migration 0042",
+              tools: ["read: migrations/0042.sql"]),
+            ActiveWorkChild(
+              agentId: "changelog", conversationId: "c-13", detail: "write: CHANGELOG.md",
+              host: "build-01", status: .running, title: "Changelog writer",
+              tools: ["write: CHANGELOG.md"]),
+          ],
+          conversationId: "c-10", detail: "exec: make smoke-test", host: "build-01", id: "task:1",
+          isJob: false, startedAt: now - 600_000, status: .running,
+          title: "Juniper 4.2 staging smoke tests", tools: ["exec: make smoke-test"]),
+        ActiveWorkItem(
+          conversationId: "c-20", detail: "exec: npm audit --omit=dev", id: "job:audit",
+          isJob: true, startedAt: now - 300_000, status: .running,
+          title: "Nightly dependency audit", tools: ["exec: npm audit --omit=dev"]),
+        ActiveWorkItem(
+          conversationId: "sc-garden", detail: "read: sensors/bed-3.csv", id: "sidechat:sc-garden",
+          isJob: false, sidechatSlug: "garden-irrigation", startedAt: now - 200_000,
+          status: .running, title: "Garden irrigation", tools: ["read: sensors/bed-3.csv"]),
+        ownerWait(
+          2, "Approve canary window", detail: "Confirm the Thursday 09:00 start", age: 15 * minute,
+          stale: false),
+        ownerWait(3, "Pick a vendor for log storage", age: 20 * minute, stale: false),
+        ActiveWorkItem(
+          conversationId: "c-32", detail: "Waiting on CI", id: "task:4", isJob: false,
+          startedAt: now - 400_000, status: .waitingExternal, title: "Release branch checks"),
+        ownerWait(
+          5, "Assess router firmware 4.2 for the lab and attic",
+          detail:
+            "Impact review complete through 4.2.1. Pending your joint assessment of the rollback window.",
+          age: 20 * day, stale: true),
+        ownerWait(
+          6, "Greenhouse supplies invoice GH-1042",
+          detail:
+            "Nothing in the mailbox shows the November bill was paid or the order was cancelled.",
+          age: 20 * day, stale: true),
+        ownerWait(
+          7, "Address review on the failover patch",
+          detail: "The task still can't be closed. The reviewer's final result has now arrived.",
+          age: 17 * day, stale: true),
+        ownerWait(
+          8, "Port the sensor reader to the new toolchain",
+          detail: "That review arrived late. Its points were already handled.", age: 9 * day,
+          stale: true),
+      ])
+  }
 
   private static func sidechat(
     _ id: String, _ title: String, slug: String, charter: String? = nil, pinned: Bool = false,

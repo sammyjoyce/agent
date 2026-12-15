@@ -101,6 +101,31 @@ actor InteractionPeer {
   /// Advertises work inspection, and answers `jobs` and `retry_job` from these.
   func serve(jobs: [ScheduledJobStatus]) { servedJobs = jobs }
   func serveActiveWork(_ graph: TaskGraphSnapshot?) { activeWorkSnapshot = graph }
+  private var dismissalRequests: [NativeRequestDismissOwnerWaits] = []
+  private var dismissalFailure: String?
+  private var holdingDismissals = false
+  private var heldDismissals: [CheckedContinuation<Void, Never>] = []
+  func dismissals() -> [NativeRequestDismissOwnerWaits] { dismissalRequests }
+  func failDismissals(_ message: String?) { dismissalFailure = message }
+  func holdDismissals() { holdingDismissals = true }
+  func releaseDismissals() {
+    holdingDismissals = false
+    for continuation in heldDismissals { continuation.resume() }
+    heldDismissals = []
+  }
+  private func dismiss(_ request: NativeRequestDismissOwnerWaits) -> [OwnerWaitDismissalResult] {
+    request.waits.map { wait in
+      let open = activeWorkSnapshot?.work.first {
+        $0.taskId == wait.taskId && $0.ownerWait != nil
+      }
+      guard let open else { return .init(outcome: .notWaiting, taskId: wait.taskId) }
+      guard open.ownerWait?.since == wait.since else {
+        return .init(outcome: .changed, taskId: wait.taskId)
+      }
+      activeWorkSnapshot?.work.removeAll { $0.taskId == wait.taskId }
+      return .init(outcome: .dismissed, taskId: wait.taskId)
+    }
+  }
   func serveInspection(_ conversationId: String, messages: [HistoryMessage]) {
     inspectedConversations[conversationId] = messages
   }
@@ -187,6 +212,7 @@ actor InteractionPeer {
     releases = [:]
     releaseObservations()
     releaseSubmits()
+    releaseDismissals()
     listener?.cancel()
     listener = nil
     for socket in sockets.values { socket.cancel() }
@@ -324,6 +350,19 @@ actor InteractionPeer {
         retried.append(request.jobId)
         if let servedJobs { try await emit(jobStatus(request.jobId, in: servedJobs), to: socket) }
         try await emit(.done, to: socket)
+      case .dismissOwnerWaits(let request):
+        dismissalRequests.append(request)
+        if holdingDismissals { await withCheckedContinuation { heldDismissals.append($0) } }
+        if let dismissalFailure {
+          try await emit(.failure(.init(message: dismissalFailure)), to: socket)
+          try await emit(.done, to: socket)
+          break
+        }
+        try await emit(.ownerWaitsDismissed(.init(results: dismiss(request))), to: socket)
+        try await emit(.done, to: socket)
+        if let observer, let activeWorkSnapshot {
+          try await emit(.taskGraph(.init(graph: activeWorkSnapshot)), to: observer)
+        }
       case .submit(let request):
         submitCount += 1
         attempts.append(request)

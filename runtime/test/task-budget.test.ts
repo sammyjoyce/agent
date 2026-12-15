@@ -212,6 +212,31 @@ test("rejected autonomous dispatch does not poison an active run with ledger.pau
   }
 });
 
+test("a first-turn child budget pause leaves a dismissible request, not a pending child report", { timeout: 15_000 }, async () => {
+  const app = await openHarness({ max_turns_per_run: 1 });
+  try {
+    const task = await app.tasks.create({ title: "Review terms", outcome: "Confirm the date", model: SELECTION });
+    const child = await app.tasks.createAgent(task.id, { id: "terms", title: "Read terms", outcome: "Find the date",
+      input: "Check the renewal date.", inputId: "review-terms" });
+    await app.tasks.update(task.id, saved => {
+      const agent = saved.agents[0]; assert.ok(agent);
+      agent.worker = { state: "bound", allocation_id: "review", host: HOST,
+        binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+    });
+    app.faux.setResponses([fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" })]);
+    const started = await app.tasks.ensureActor({ task_id: task.id, agent_id: child.id });
+    assert.equal(started.state, "started");
+    await started.exit;
+    const paused = await app.tasks.get(task.id);
+    assert.ok(paused.state.state === "waiting" && paused.state.target === "owner");
+    assert.equal(paused.agents[0]?.state.state, "failed");
+    assert.match(paused.summary, /1 tool rounds/u);
+    const result = await app.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "owner" });
+    assert.deepEqual(result, [{ task_id: task.id, outcome: "dismissed" }]);
+    assert.equal(app.faux.state.callCount, 1);
+  } finally { await app.close(); }
+});
+
 test("max_turns_per_run pauses cleanly at turn_limit and clears AgentDoc.maxTurns when unset", { timeout: 15_000 }, async () => {
   const app = await openHarness({ max_turns_per_run: 1 });
   try {

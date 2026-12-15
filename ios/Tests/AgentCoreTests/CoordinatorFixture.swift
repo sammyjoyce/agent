@@ -99,6 +99,38 @@ actor FixtureCoordinator {
   }
   /// The job ID of every retry received, in arrival order.
   func retryRequests() -> [String] { retried }
+  private var activeWork: TaskGraphSnapshot?
+  func serveActiveWork(_ graph: TaskGraphSnapshot?) { activeWork = graph }
+  private var dismissals: [NativeRequestDismissOwnerWaits] = []
+  func dismissalRequests() -> [NativeRequestDismissOwnerWaits] { dismissals }
+  private var dismissalOutcomes: [TaskId: OwnerWaitDismissalOutcome] = [:]
+  func answerDismissals(_ outcomes: [TaskId: OwnerWaitDismissalOutcome]) {
+    dismissalOutcomes = outcomes
+  }
+  private var dismissalFailure: String?
+  func failDismissals(_ message: String?) { dismissalFailure = message }
+  private var holdsDismissalReply = false
+  private var dismissalReplyRelease: CheckedContinuation<Void, Never>?
+  func holdNextDismissalReply() { holdsDismissalReply = true }
+  func releaseDismissalReply() {
+    holdsDismissalReply = false
+    dismissalReplyRelease?.resume()
+    dismissalReplyRelease = nil
+  }
+  private func dismiss(_ request: NativeRequestDismissOwnerWaits) -> [OwnerWaitDismissalResult] {
+    request.waits.map { wait in
+      if let outcome = dismissalOutcomes[wait.taskId] {
+        return .init(outcome: outcome, taskId: wait.taskId)
+      }
+      let open = activeWork?.work.first { $0.taskId == wait.taskId && $0.ownerWait != nil }
+      guard let open else { return .init(outcome: .notWaiting, taskId: wait.taskId) }
+      guard open.ownerWait?.since == wait.since else {
+        return .init(outcome: .changed, taskId: wait.taskId)
+      }
+      activeWork?.work.removeAll { $0.taskId == wait.taskId }
+      return .init(outcome: .dismissed, taskId: wait.taskId)
+    }
+  }
   private var holdsJobsReply = false
   private var jobsReplyRelease: CheckedContinuation<Void, Never>?
   func holdNextJobsReply() { holdsJobsReply = true }
@@ -315,6 +347,7 @@ actor FixtureCoordinator {
     releaseSubmitReply()
     releaseRetryReply()
     releaseJobsReply()
+    releaseDismissalReply()
     for socket in sockets { socket.cancel() }
     sockets = []
   }
@@ -442,6 +475,7 @@ actor FixtureCoordinator {
           .ready(
             .init(
               acceptedInputOrigins: acceptedInputOrigins,
+              activeWork: activeWork == nil ? nil : true,
               conversationId: "fixture-root", conversationSettings: conversationSettings,
               dreams: dreamsSupported, inputOrigins: inputOrigins, model: "fixture/model",
               sidechats: sidechatsAdvertised,
@@ -465,6 +499,7 @@ actor FixtureCoordinator {
           .history(
             initialHistory ?? .init(messages: messages, nextCursor: nil, pageComplete: true)),
           on: socket)
+        if let activeWork { try await emit(.taskGraph(.init(graph: activeWork)), on: socket) }
         try await emit(.idle, on: socket)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
           socket.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
@@ -491,6 +526,23 @@ actor FixtureCoordinator {
         // The phone may have closed the socket while the answer was held.
         try? await emit(jobReply(request.jobId), on: socket)
         try? await emit(.done, on: socket)
+        return
+      case .dismissOwnerWaits(let request):
+        dismissals.append(request)
+        if holdsDismissalReply {
+          holdsDismissalReply = false
+          await withCheckedContinuation { dismissalReplyRelease = $0 }
+        }
+        if let dismissalFailure {
+          try? await emit(.failure(.init(message: dismissalFailure)), on: socket)
+          try? await emit(.done, on: socket)
+          return
+        }
+        try? await emit(.ownerWaitsDismissed(.init(results: dismiss(request))), on: socket)
+        try? await emit(.done, on: socket)
+        if let observer, let activeWork {
+          try? await emit(.taskGraph(.init(graph: activeWork)), on: observer)
+        }
         return
       case .conversations(let request):
         let matches = servedConversations.filter {

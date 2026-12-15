@@ -1,12 +1,54 @@
 import AgentCore
 import SwiftUI
 
+struct OwnerWaitKey: Hashable, Sendable {
+  let lane: ProfileID
+  let taskID: TaskId
+  let since: Int
+
+  init?(lane: ProfileID, item: ActiveWorkItem) {
+    guard item.status == .waitingOwner, let wait = item.ownerWait, let taskID = item.taskId else {
+      return nil
+    }
+    self.lane = lane
+    self.taskID = taskID
+    since = wait.since
+  }
+}
+
+enum ActiveWorkSection: CaseIterable, Sendable {
+  case needsYou, olderRequests, running, waiting
+
+  init(_ status: ActiveWorkStatus, stale: Bool = false) {
+    switch status {
+    case .waitingOwner: self = stale ? .olderRequests : .needsYou
+    case .running: self = .running
+    case .waitingExternal: self = .waiting
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .needsYou: "Needs you"
+    case .olderRequests: "Older requests"
+    case .running: "Running"
+    case .waiting: "Waiting"
+    }
+  }
+}
+
 struct ActiveWorkRow: Identifiable, Equatable, Sendable {
   let id: String
   let lane: ProfileID
   let laneEpoch: Int
   let laneName: String
   let item: ActiveWorkItem
+
+  var section: ActiveWorkSection {
+    ActiveWorkSection(item.status, stale: item.ownerWait?.stale == true)
+  }
+  var ownerWaitKey: OwnerWaitKey? { OwnerWaitKey(lane: lane, item: item) }
+  var since: Int? { item.ownerWait?.since ?? item.startedAt }
 
   var inspectionTarget: SavedConversation {
     SavedConversation(
@@ -32,39 +74,73 @@ struct ActiveWorkRow: Identifiable, Equatable, Sendable {
   }
 }
 
+struct ActiveWorkStripPart: Equatable {
+  let text: String
+  let spoken: String
+  let needsOwner: Bool
+}
+
 struct ActiveWorkSummary: Equatable, Sendable {
   let omittedCount: Int
   let items: [ActiveWorkRow]
+  var omittedWorkCount = 0
 
   static let empty = ActiveWorkSummary(omittedCount: 0, items: [])
 
-  var runningCount: Int { items.count { $0.item.status == .running } }
-  var waitingOwnerCount: Int { items.count { $0.item.status == .waitingOwner } }
-  var waitingExternalCount: Int { items.count { $0.item.status == .waitingExternal } }
-
   var isEmpty: Bool {
-    items.isEmpty && omittedCount == 0
+    items.isEmpty && omittedCount == 0 && omittedWorkCount == 0
   }
 
-  var stripParts: [(text: String, needsOwner: Bool)] {
-    var parts: [(text: String, needsOwner: Bool)] = []
-    if runningCount > 0 { parts.append(("\(runningCount) running", false)) }
-    let replies = waitingOwnerCount
-    if replies > 0 { parts.append((replies == 1 ? "1 needs you" : "\(replies) need you", true)) }
-    if waitingExternalCount > 0 { parts.append(("\(waitingExternalCount) waiting", false)) }
-    if omittedCount > 0 { parts.append(("+\(omittedCount) more", false)) }
+  func count(_ section: ActiveWorkSection) -> Int { items.count { $0.section == section } }
+
+  func rows(_ section: ActiveWorkSection) -> [ActiveWorkRow] {
+    let rows = items.filter { $0.section == section }
+    switch section {
+    case .needsYou, .olderRequests:
+      return rows.sorted { left, right in
+        if left.since == right.since { return left.id < right.id }
+        return (left.since ?? .min) > (right.since ?? .min)
+      }
+    case .running, .waiting:
+      return rows
+    }
+  }
+
+  var stripParts: [ActiveWorkStripPart] {
+    func plain(_ text: String) -> ActiveWorkStripPart {
+      ActiveWorkStripPart(text: text, spoken: text, needsOwner: false)
+    }
+    var parts: [ActiveWorkStripPart] = []
+    let running = count(.running)
+    if running > 0 { parts.append(plain("\(running) running")) }
+    let fresh = count(.needsYou)
+    if fresh > 0 {
+      let text = fresh == 1 ? "1 needs you" : "\(fresh) need you"
+      parts.append(ActiveWorkStripPart(text: text, spoken: text, needsOwner: true))
+    }
+    let older = count(.olderRequests)
+    if older > 0 {
+      parts.append(
+        ActiveWorkStripPart(
+          text: "\(older) older",
+          spoken: older == 1 ? "1 older request" : "\(older) older requests",
+          needsOwner: false))
+    }
+    let waiting = count(.waiting)
+    if waiting > 0 { parts.append(plain("\(waiting) waiting")) }
+    if omittedWorkCount > 0 {
+      parts.append(plain("Partial list"))
+    } else if omittedCount > 0 {
+      parts.append(plain("+\(omittedCount) more"))
+    }
     return parts
   }
 
   var stripText: String { stripParts.map(\.text).joined(separator: " · ") }
+  var stripAccessibilityLabel: String { stripParts.map(\.spoken).joined(separator: " · ") }
 
-  var leadingStatus: ActiveWorkStatus {
-    if waitingOwnerCount > 0 { return .waitingOwner }
-    return runningCount > 0 ? .running : .waitingExternal
-  }
-
-  func items(_ status: ActiveWorkStatus) -> [ActiveWorkRow] {
-    items.filter { $0.item.status == status }
+  var leadingSection: ActiveWorkSection {
+    [.needsYou, .running, .olderRequests].first { count($0) > 0 } ?? .waiting
   }
 }
 
@@ -82,12 +158,12 @@ struct ActiveWorkStrip: View {
   var body: some View {
     Button(action: action) {
       HStack(spacing: 10) {
-        ActiveWorkStatusGlyph(status: summary.leadingStatus)
+        ActiveWorkStatusGlyph(section: summary.leadingSection)
           .accessibilityHidden(true)
-          .animation(reduceMotion ? nil : ChatMotion.control, value: summary.leadingStatus)
+          .animation(reduceMotion ? nil : ChatMotion.control, value: summary.leadingSection)
         ViewThatFits(in: .vertical) {
           counts.fixedSize(horizontal: false, vertical: true)
-          if let first = summary.stripParts.first(where: { $0.needsOwner })
+          if let first = summary.stripParts.first(where: \.needsOwner)
             ?? summary.stripParts.first
           {
             Text(first.text).fontWeight(.semibold)
@@ -98,7 +174,7 @@ struct ActiveWorkStrip: View {
         .foregroundStyle(.primary).multilineTextAlignment(.leading)
         .contentTransition(reduceMotion ? .identity : .numericText())
         .animation(reduceMotion ? nil : ChatMotion.context, value: summary.stripText)
-        .accessibilityLabel(summary.stripText)
+        .accessibilityLabel(summary.stripAccessibilityLabel)
         Spacer(minLength: 4)
         Image(systemName: "chevron.right")
           .font(.caption.weight(.semibold))
@@ -122,39 +198,64 @@ struct ActiveWorkStrip: View {
   }
 }
 
-extension ActiveWorkStatus {
-  fileprivate var sectionTitle: String {
-    switch self {
-    case .waitingOwner: "Needs you"
-    case .running: "Running"
-    case .waitingExternal: "Waiting"
-    }
-  }
-}
-
 private struct ActiveWorkStatusGlyph: View {
-  let status: ActiveWorkStatus
+  let section: ActiveWorkSection
   var small = false
 
   var body: some View {
     Group {
-      switch status {
+      switch section {
       case .running:
         Image(systemName: "circle.fill").font(.caption2).imageScale(small ? .small : .medium)
           .foregroundStyle(.green)
-      case .waitingOwner:
+      case .needsYou:
         Image(systemName: "exclamationmark.bubble.fill").foregroundStyle(.attention)
-      case .waitingExternal:
+      case .olderRequests:
+        Image(systemName: "bubble.left").foregroundStyle(.secondary)
+      case .waiting:
         Image(systemName: "hourglass").foregroundStyle(.secondary)
       }
     }
     .controlGlyph(small ? .caption : .body)
     .frame(width: Self.width(small: small))
     .accessibilityElement()
-    .accessibilityLabel(status.sectionTitle)
+    .accessibilityLabel(section.title)
   }
 
   static func width(small: Bool) -> CGFloat { small ? 16 : 24 }
+}
+
+private enum PendingDismissal: Identifiable {
+  case request(ActiveWorkRow)
+  case older([ActiveWorkRow])
+
+  var id: [String] { rows.map(\.id) }
+  var rows: [ActiveWorkRow] {
+    switch self {
+    case .request(let row): [row]
+    case .older(let rows): rows
+    }
+  }
+  var title: String {
+    switch self {
+    case .request: "Dismiss this request?"
+    case .older(let rows):
+      rows.count == 1 ? "Dismiss 1 older request?" : "Dismiss \(rows.count) older requests?"
+    }
+  }
+  var confirmation: String {
+    switch self {
+    case .request: "Dismiss Request"
+    case .older(let rows): rows.count == 1 ? "Dismiss 1 Request" : "Dismiss \(rows.count) Requests"
+    }
+  }
+  var message: String {
+    switch self {
+    case .request(let row): "\u{201C}\(row.item.title)\u{201D} closes without a reply."
+    case .older(let rows):
+      rows.count == 1 ? "It closes without a reply." : "Each closes without a reply."
+    }
+  }
 }
 
 struct ActiveWorkSheet: View {
@@ -163,8 +264,10 @@ struct ActiveWorkSheet: View {
   let respond: (WorkResponseTarget) -> Void
   @Environment(\.dismiss) private var dismiss
   @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var inspection: ActiveWorkInspectionTarget?
   @State private var detent: PresentationDetent
+  @State private var pendingDismissal: PendingDismissal?
 
   private static let mostRowsAtHalfHeight = 3
 
@@ -183,6 +286,26 @@ struct ActiveWorkSheet: View {
     let summary = model.activeWorkSummary
     NavigationStack {
       List {
+        if let notice = model.dismissalNotice {
+          Section {
+            Label {
+              Text(notice)
+            } icon: {
+              Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.attention)
+            }
+            .font(.footnote)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("activeWorkDismissalNotice")
+          }
+        }
+        if summary.omittedWorkCount > 0 {
+          Section {
+            Text("Some active work isn't shown. You can dismiss requests individually.")
+              .font(.footnote)
+              .foregroundStyle(.supportingText)
+              .accessibilityIdentifier("activeWorkPartialList")
+          }
+        }
         if summary.isEmpty {
           ContentUnavailableView(
             "No active work",
@@ -190,12 +313,15 @@ struct ActiveWorkSheet: View {
             description: Text(
               "Running and waiting tasks across connected coordinators appear here."))
         } else {
-          ForEach([ActiveWorkStatus.waitingOwner, .running, .waitingExternal], id: \.self) {
-            status in
-            let rows = summary.items(status)
+          ForEach(ActiveWorkSection.allCases, id: \.self) { section in
+            let rows = summary.rows(section)
             if !rows.isEmpty {
-              Section(status.sectionTitle) {
-                ForEach(rows) { row in rowButtons(row) }
+              if section == .olderRequests {
+                olderRequests(rows, allowClearAll: summary.omittedWorkCount == 0)
+              } else {
+                Section(section.title) {
+                  ForEach(rows) { row in rowButtons(row) }
+                }
               }
             }
           }
@@ -210,6 +336,21 @@ struct ActiveWorkSheet: View {
           }
         }
       }
+      .animation(reduceMotion ? nil : ChatMotion.context, value: summary.items.map(\.id))
+      .onChange(of: summary.omittedWorkCount) { _, count in
+        if count > 0, case .older? = pendingDismissal { pendingDismissal = nil }
+      }
+      .confirmationDialog(
+        pendingDismissal?.title ?? "",
+        isPresented: Binding(
+          get: { pendingDismissal != nil }, set: { if !$0 { pendingDismissal = nil } }),
+        titleVisibility: .visible, presenting: pendingDismissal
+      ) { pending in
+        Button(pending.confirmation, role: .destructive) { dismissNow(pending.rows) }
+        Button("Cancel", role: .cancel) {}
+      } message: { pending in
+        Text(pending.message)
+      }
       .navigationTitle("Active work")
       #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -221,6 +362,7 @@ struct ActiveWorkSheet: View {
       }
       .accessibilityIdentifier("activeWorkSheet")
     }
+    .onDisappear { model.clearDismissalNotice() }
     .presentationDetents(
       typeSize.isAccessibilitySize ? [.large] : [.medium, .large],
       selection: typeSize.isAccessibilitySize ? .constant(.large) : $detent
@@ -231,12 +373,67 @@ struct ActiveWorkSheet: View {
     }
   }
 
+  private func olderRequests(_ rows: [ActiveWorkRow], allowClearAll: Bool) -> some View {
+    let dismissible = allowClearAll ? rows.filter { $0.ownerWaitKey != nil } : []
+    return Section {
+      ForEach(rows) { row in rowButtons(row) }
+    } header: {
+      ViewThatFits(in: .horizontal) {
+        HStack(alignment: .firstTextBaseline) {
+          Text(ActiveWorkSection.olderRequests.title)
+          Spacer(minLength: 8)
+          clearAll(dismissible)
+        }
+        VStack(alignment: .leading, spacing: 0) {
+          Text(ActiveWorkSection.olderRequests.title)
+          clearAll(dismissible)
+        }
+      }
+    } footer: {
+      Text("These requests have waited at least a week for your reply.")
+    }
+  }
+
+  @ViewBuilder
+  private func clearAll(_ rows: [ActiveWorkRow]) -> some View {
+    if !rows.isEmpty {
+      Button("Clear all") { pendingDismissal = .older(rows) }
+        .font(.subheadline.weight(.semibold))
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .buttonStyle(.borderless)
+        .accessibilityHint(
+          rows.count == 1 ? "Dismisses 1 older request" : "Dismisses \(rows.count) older requests"
+        )
+        .accessibilityIdentifier("activeWorkClearOlder")
+    }
+  }
+
   private func rowButtons(_ row: ActiveWorkRow) -> some View {
     ActiveWorkRowButtons(
       row: row, showLaneName: model.namesLanes, openSidechat: openSidechat,
       inspect: { lane, conversation in
         inspection = ActiveWorkInspectionTarget(lane: lane, conversation: conversation)
-      }, respond: respond, responseEnabled: model.canSelectWorkResponse)
+      }, respond: respond, responseEnabled: model.canSelectWorkResponse,
+      askToDismiss: askToDismiss, dismissNow: { dismissNow([$0]) })
+  }
+
+  private func askToDismiss(_ row: ActiveWorkRow) {
+    if row.section == .olderRequests {
+      dismissNow([row])
+    } else {
+      pendingDismissal = .request(row)
+    }
+  }
+
+  private func dismissNow(_ rows: [ActiveWorkRow]) {
+    Task {
+      let closed = await model.dismiss(rows)
+      let done =
+        closed == 0 ? nil : closed == 1 ? "Dismissed 1 request." : "Dismissed \(closed) requests."
+      let spoken = [done, model.dismissalNotice].compactMap { $0 }.joined(separator: " ")
+      if !spoken.isEmpty { AccessibilityNotification.Announcement(spoken).post() }
+    }
   }
 }
 
@@ -247,11 +444,16 @@ private struct ActiveWorkRowButtons: View {
   let inspect: (ProfileID, SavedConversation) -> Void
   let respond: (WorkResponseTarget) -> Void
   let responseEnabled: Bool
+  let askToDismiss: (ActiveWorkRow) -> Void
+  let dismissNow: (ActiveWorkRow) -> Void
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   private static let glyphGap: CGFloat = 10
   private static let childIndent: CGFloat = 24
 
   var body: some View {
+    let target = row.responseTarget()
+    let dismissible = row.ownerWaitKey != nil
     VStack(alignment: .leading, spacing: 8) {
       Button {
         if row.item.sidechatSlug != nil, let openSidechat {
@@ -269,13 +471,25 @@ private struct ActiveWorkRowButtons: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .accessibilityActions {
+        if let target, responseEnabled { Button("Respond") { respond(target) } }
+        if dismissible { Button("Dismiss") { askToDismiss(row) } }
+      }
       .accessibilityIdentifier("activeWorkRow:\(row.id)")
-      respondButton(row.responseTarget(), id: row.id)
+      actionRow(target, dismissible: dismissible)
         .padding(.leading, ActiveWorkStatusGlyph.width(small: false) + Self.glyphGap)
     }
-    .swipeActions(edge: .trailing) { respondAction(row.responseTarget()) }
+    .swipeActions(edge: .leading) { respondAction(target) }
+    .swipeActions(edge: .trailing, allowsFullSwipe: row.section == .olderRequests) {
+      if dismissible {
+        Button("Dismiss", systemImage: "xmark") { dismissNow(row) }
+          .tint(.gray)
+          .accessibilityIdentifier("activeWorkSwipeDismiss:\(row.id)")
+      }
+    }
     if let children = row.item.children, !children.isEmpty {
       ForEach(children, id: \.agentId) { child in
+        let childTarget = row.responseTarget(for: child)
         VStack(alignment: .leading, spacing: 8) {
           Button {
             inspect(row.lane, row.childInspectionTarget(child))
@@ -291,13 +505,30 @@ private struct ActiveWorkRowButtons: View {
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
+          .accessibilityActions {
+            if let childTarget, responseEnabled { Button("Respond") { respond(childTarget) } }
+          }
           .accessibilityIdentifier("activeWorkChild:\(row.id):\(child.agentId)")
-          respondButton(row.responseTarget(for: child), id: "\(row.id):\(child.agentId)")
+          respondButton(childTarget, id: "\(row.id):\(child.agentId)")
             .padding(
               .leading,
               Self.childIndent + ActiveWorkStatusGlyph.width(small: true) + Self.glyphGap)
         }
-        .swipeActions(edge: .trailing) { respondAction(row.responseTarget(for: child)) }
+        .swipeActions(edge: .leading) { respondAction(childTarget) }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func actionRow(_ target: WorkResponseTarget?, dismissible: Bool) -> some View {
+    let layout =
+      typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+      : AnyLayout(HStackLayout(spacing: 20))
+    if target != nil || dismissible {
+      layout {
+        respondButton(target, id: row.id)
+        if dismissible { dismissButton }
       }
     }
   }
@@ -326,6 +557,29 @@ private struct ActiveWorkRowButtons: View {
       )
       .accessibilityIdentifier("activeWorkRespond:\(id)")
     }
+  }
+
+  private var dismissButton: some View {
+    Button {
+      askToDismiss(row)
+    } label: {
+      Label {
+        Text("Dismiss").foregroundStyle(Color.primary)
+      } icon: {
+        Image(systemName: "xmark").foregroundStyle(Color.secondary)
+      }
+      .font(.subheadline.weight(.semibold))
+      .frame(minWidth: 48, minHeight: 48)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.borderless)
+    .help("Dismiss without a reply")
+    .accessibilityHint(
+      row.section == .olderRequests
+        ? "Closes \(row.item.title) without a reply"
+        : "Asks before it closes \(row.item.title) without a reply"
+    )
+    .accessibilityIdentifier("activeWorkDismiss:\(row.id)")
   }
 
   @ViewBuilder
@@ -367,7 +621,7 @@ private struct ActiveWorkRowContent: View {
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
-      ActiveWorkStatusGlyph(status: row.item.status)
+      ActiveWorkStatusGlyph(section: row.section)
       VStack(alignment: .leading, spacing: 3) {
         if typeSize.isAccessibilitySize {
           title
@@ -387,7 +641,7 @@ private struct ActiveWorkRowContent: View {
           Text(subtitle)
             .font(.footnote)
             .foregroundStyle(
-              row.item.status == .waitingOwner
+              row.section == .needsYou
                 ? AnyShapeStyle(.attention) : AnyShapeStyle(.supportingText)
             )
             .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
@@ -398,27 +652,36 @@ private struct ActiveWorkRowContent: View {
     .padding(.vertical, 2)
   }
 
-  private var title: Text { Text(row.item.title).font(.body.weight(.medium)) }
+  private var title: some View {
+    let older = row.section == .olderRequests
+    return Text(row.item.title)
+      .font(older ? .body : .body.weight(.medium))
+      .foregroundStyle(older ? AnyShapeStyle(.supportingText) : AnyShapeStyle(.primary))
+  }
 
   @ViewBuilder private var elapsed: some View {
-    if let startedAt = row.item.startedAt {
+    if let since = row.since {
       TimelineView(.periodic(from: .now, by: 15)) { context in
-        if let elapsed = Self.elapsedString(startedAtMs: startedAt, now: context.date) {
-          Text(elapsed)
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.supportingText)
-        }
+        let age = Self.age(sinceMs: since, now: context.date)
+        Text(age.short)
+          .font(.caption.monospacedDigit())
+          .foregroundStyle(.supportingText)
+          .accessibilityLabel(
+            row.item.status == .waitingOwner ? "waited \(age.spoken)" : "for \(age.spoken)")
       }
     }
   }
 
-  private static func elapsedString(startedAtMs: Int, now: Date) -> String? {
+  private static func age(sinceMs: Int, now: Date) -> (short: String, spoken: String) {
     let nowMs = Int(now.timeIntervalSince1970 * 1000)
-    let seconds = max(0, (nowMs - startedAtMs) / 1000)
-    if seconds < 60 { return "\(seconds)s" }
-    if seconds < 3600 { return "\(seconds / 60)m" }
-    if seconds < 86_400 { return "\(seconds / 3600)h" }
-    return "\(seconds / 86_400)d"
+    let seconds = max(0, (nowMs - sinceMs) / 1000)
+    let (count, short, unit) =
+      seconds < 60
+      ? (seconds, "s", "second")
+      : seconds < 3600
+        ? (seconds / 60, "m", "minute")
+        : seconds < 86_400 ? (seconds / 3600, "h", "hour") : (seconds / 86_400, "d", "day")
+    return ("\(count)\(short)", "\(count) \(unit)\(count == 1 ? "" : "s")")
   }
 }
 
@@ -428,7 +691,7 @@ private struct ActiveWorkChildRowContent: View {
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: gap) {
-      ActiveWorkStatusGlyph(status: child.status, small: true)
+      ActiveWorkStatusGlyph(section: ActiveWorkSection(child.status), small: true)
       VStack(alignment: .leading, spacing: 2) {
         Text(child.title)
           .font(.subheadline.weight(.medium))

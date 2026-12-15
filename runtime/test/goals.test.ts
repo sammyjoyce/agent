@@ -347,7 +347,7 @@ test("complete_goal refuses a task without a goal, a paused goal and unfinished 
       input: "Read the notes and report.", inputId: "agent-input" });
     app.script([call("complete_goal", { check: doneCheck, summary: "Done" }, "open-agent"), fauxAssistantMessage("Waiting for the agent.")]);
     await app.run(await app.command(parent.id));
-    assert.match(await app.toolText(await app.conversation(parent.id), "open-agent"), /unfinished task agents/);
+    assert.match(await app.toolText(await app.conversation(parent.id), "open-agent"), /unfinished agents\. Record state waiting with target external/);
 
     for (const task of [plain, paused, parent]) {
       assert.deepEqual(await app.verifications(task.id), []);
@@ -770,6 +770,28 @@ test("a task waiting on another actor is not continued until new input reopens i
     assert.match(app.prompts.at(-1) ?? "", /^Goal continuation 1 of 1 \(activation 1\): /);
     goal = goalOf(await app.goal(inTask(task.id), show));
     assert.deepEqual(goal.state, { state: "paused", reason: "budget_exhausted" });
+  });
+});
+
+test("dismissing a goal task's owner wait pauses the goal as requested and records a settled outcome triage never sees", async () => {
+  await scenario(0, async ({ app }) => {
+    const task = await app.task("Fee approval");
+    await app.goal(inTask(task.id), { type: "set", request_id: "set-fee", objective: "Pay the invented fee once the owner approves" });
+    app.script([
+      call("record_task", { summary: "Approve the invented fee?", state: { state: "waiting", actor: "Owner", next_check: null, target: "owner" } }, "ask-owner"),
+      fauxAssistantMessage("Waiting for the owner."),
+    ]);
+    await app.run(await app.command(task.id));
+    assert.equal((await app.tasks.get(task.id)).state.state, "waiting");
+
+    assert.deepEqual(await app.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "owner", origin: "cli" }, "Paid by hand"),
+      [{ task_id: task.id, outcome: "dismissed" }], "An unfinished goal does not block a dismissal");
+    assert.equal((await app.tasks.get(task.id)).state.state, "resolved");
+    assert.deepEqual(goalOf(await app.goal(inTask(task.id), show)).state, { state: "paused", reason: "requested" }, "The goal stays, paused, for the owner to resume or clear");
+    const outcomes = await app.resolvedOutcomes(task.id);
+    assert.equal(outcomes.length, 1);
+    assert.deepEqual(outcomes[0]?.outcome?.state, (await app.tasks.get(task.id)).state);
+    assert.deepEqual(outcomes[0]?.decision, { type: "dismissed", reason: "Already handled by the coordinator" });
   });
 });
 

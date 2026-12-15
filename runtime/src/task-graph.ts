@@ -9,7 +9,7 @@ import type { TaskGraphNode } from "./generated/TaskGraphNode.js";
 import type { TaskGraphSidechat } from "./generated/TaskGraphSidechat.js";
 import type { TaskGraphSnapshot } from "./generated/TaskGraphSnapshot.js";
 import type { TaskGraphState } from "./generated/TaskGraphState.js";
-import { buildActiveWork } from "./active-work.js";
+import { buildActiveWork, OWNER_WAIT_STALE_AFTER_MS } from "./active-work.js";
 import { codingKind } from "./coding/records.js";
 import { firstMeaningfulLine, piToolPresentation, toolPresentationSummary } from "./message-presentation.js";
 import type { SidechatStore } from "./sidechats.js";
@@ -204,7 +204,7 @@ function projectGraph(graph: TaskGraphSnapshot, version: number | undefined): Ta
   };
 }
 
-export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore, version?: number): Promise<TaskGraphSnapshot> {
+async function taskGraphFrame(tasks: TaskStore, sidechats?: SidechatStore) {
   const live = await liveFrame(tasks);
   const listed = shallowestFirst(live, TASK_GRAPH_NODE_LIMIT);
   const [liveDocs, inspected, { actors, sidechatActors }, records] = await Promise.all([
@@ -240,7 +240,21 @@ export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore,
     omitted: live.length - listed.length,
     work: buildActiveWork(nodes, records, actors, sidechatActors),
   };
+  return { snapshot, records };
+}
+
+export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore, version?: number): Promise<TaskGraphSnapshot> {
+  const { snapshot } = await taskGraphFrame(tasks, sidechats);
   return projectGraph(snapshot, version);
+}
+
+/** Pair each visible wait with the full summary from the same read, not a later task revision. */
+export async function readOwnerWaits(tasks: TaskStore) {
+  const { snapshot, records } = await taskGraphFrame(tasks);
+  const summaries = new Map(records.map((task) => [task.id, task.summary]));
+  return snapshot.work.flatMap((row) => row.owner_wait === undefined || row.task_id === undefined ? [] : [{
+    task_id: row.task_id, title: row.title, summary: summaries.get(row.task_id), ...row.owner_wait,
+  }]);
 }
 
 function shownToWatchers(graph: TaskGraphSnapshot): string {
@@ -255,10 +269,24 @@ export async function watchTaskGraph(
   sidechats?: SidechatStore,
   version?: number,
 ): Promise<() => Promise<void>> {
+  let expiry: NodeJS.Timeout | undefined;
+  let refresh: (() => void) | undefined;
   return watchDerived({
-    read: () => readTaskGraph(tasks, sidechats, version),
+    async read() {
+      const graph = await readTaskGraph(tasks, sidechats, version);
+      clearTimeout(expiry);
+      let next = Infinity;
+      for (const { owner_wait } of graph.work) {
+        if (owner_wait !== undefined && !owner_wait.stale) next = Math.min(next, owner_wait.since + OWNER_WAIT_STALE_AFTER_MS);
+      }
+      if (refresh !== undefined && Number.isFinite(next)) {
+        expiry = setTimeout(refresh, Math.min(OWNER_WAIT_STALE_AFTER_MS, Math.max(1, next - Date.now())));
+      }
+      return graph;
+    },
     identity: shownToWatchers,
     subscribe: async (schedule) => {
+      refresh = schedule;
       const graphObs = await tasks.session.observeTaskGraph({
         advance() { schedule(); },
         end() {},
@@ -282,6 +310,8 @@ export async function watchTaskGraph(
         end() {},
       });
       return () => {
+        refresh = undefined;
+        clearTimeout(expiry);
         commits.detach();
         graphObs.detach();
       };

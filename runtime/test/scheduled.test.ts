@@ -41,7 +41,7 @@ test("scheduled work uses the existing task actor, current guidance and exact na
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-for (const scenario of ["absent", "unknown", "wrong", "failed", "foreign"]) {
+for (const scenario of ["absent", "unknown", "wrong", "failed", "foreign", "dismissed"]) {
   test(`recovery with ${scenario} receipt cannot settle an unanswered scheduled input`, { timeout: 10_000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), "agent-scheduled-receipt-")), app = await openScheduled(directory);
     const controller = new AbortController();
@@ -58,8 +58,9 @@ for (const scenario of ["absent", "unknown", "wrong", "failed", "foreign"]) {
         fauxAssistantMessage(fauxToolCall("record_task", {
           summary: "Reviewed the earlier failure.",
           ...(scenario === "foreign" ? { task_id: task.id } : {}),
-          state: { state: "waiting", actor: "Upstream check", next_check: null, target: "external" },
-          ...(scenario === "absent" ? {} : { reconciles_input: scenario === "wrong" ? "other-unanswered"
+          state: scenario === "dismissed" ? { state: "waiting", actor: "Owner", next_check: null, target: "owner" }
+            : { state: "waiting", actor: "Upstream check", next_check: null, target: "external" },
+          ...(scenario === "absent" || scenario === "dismissed" ? {} : { reconciles_input: scenario === "wrong" ? "other-unanswered"
             : scenario === "unknown" ? "unknown-request" : scheduledOccurrence.id }),
         }), { stopReason: "toolUse" }),
         (context) => {
@@ -80,6 +81,10 @@ for (const scenario of ["absent", "unknown", "wrong", "failed", "foreign"]) {
         await app.tasks.enqueue(task.id, "Review the previous failure.", "recovery", undefined, "follow_up");
         if (scenario === "failed") await assert.rejects(runAdmitted(app.tasks, task.id), /did not complete/);
         else await runAdmitted(app.tasks, task.id);
+      }
+      if (scenario === "dismissed") {
+        const dismissed = await app.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "owner" }, "No reply needed");
+        assert.deepEqual(dismissed, [{ task_id: task.id, outcome: "dismissed" }]);
       }
       await assert.rejects(runScheduled(scheduledOccurrence, controller.signal, app, task.id), /scheduled turn/);
       const claimed = (await app.sources.events({ provider: "task_outcomes", thread_id: task.id, limit: 100 }))

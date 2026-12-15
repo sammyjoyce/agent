@@ -15,6 +15,7 @@ import type { LogEntry } from "../src/generated/LogEntry.js";
 import { HistoryStore, ImportedItemEntry } from "../src/history.js";
 import type { HistoryImportBatch } from "../src/generated/HistoryImportBatch.js";
 import { AuthorityUnreachable } from "../src/failover/authority-link.js";
+import { TaskStore } from "../src/tasks.js";
 import { authorities, enroll, follow, logBatches, logEntries, note, openOwner, openScoped, OWNER, replaceOwner, sessionPath, stage, stamp, STANDBY,
   stateDirectory, tables, unstampedDirectory } from "./fixtures/failover-state.js";
 
@@ -153,6 +154,35 @@ for (const [name, connect] of Object.entries(authorities)) {
 
     assert.equal(await follow(standby, link), (await link.record())?.state.head);
     assert.deepEqual(tables(standby), tables(directory));
+  });
+
+  test(`${name}: a dismissed owner wait replays to identical tables and a promoted standby reads who dismissed it`, async (t) => {
+    const link = await connect(), epoch = await enroll(link), root = await stateDirectory(t), standby = await stateDirectory(t);
+    const directory = join(root, "owner");
+    await mkdir(directory);
+    await stamp(directory);
+    const owner = await openOwner(directory, link, { epoch });
+    const tasks = new TaskStore(owner.harness);
+    const task = await tasks.create({ title: "Fee approval", outcome: "Pay the invented fee" });
+    const since = 1_700_000_000_000;
+    await tasks.update(task.id, (record) => {
+      record.summary = "Approve the invented fee?";
+      record.state = { state: "waiting", actor: "Owner", next_check: null, target: "owner", since };
+    });
+    assert.deepEqual(await tasks.dismissOwnerWaits([{ task_id: task.id, since }], { type: "owner", origin: "ios" }, "Paid by hand"),
+      [{ task_id: task.id, outcome: "dismissed" }]);
+    const dismissed = await tasks.get(task.id);
+    await owner.harness.close(context);
+
+    assert.equal(await follow(standby, link), (await link.record())?.state.head);
+    assert.deepEqual(tables(standby), tables(directory));
+    await rename(directory, join(root, "unavailable-owner"));
+    const promoted = await openOwner(standby, link, { holder: STANDBY, epoch: await replaceOwner(link, STANDBY, epoch) });
+    t.after(() => promoted.harness.close(context));
+    const read = await new TaskStore(promoted.harness).get(task.id);
+    assert.deepEqual(read, dismissed);
+    assert.ok(read.state.state === "resolved");
+    assert.deepEqual(read.state.dismissal?.actor, { type: "owner", origin: "ios" });
   });
 
   test(`${name}: two appliers that read the same next entry apply it once, skip nothing, and leave the newer file`, async (t) => {

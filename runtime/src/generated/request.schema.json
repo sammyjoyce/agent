@@ -2892,6 +2892,37 @@
           ]
         },
         {
+          "description": "Close owner waits from the Active work list without an answer. Each wait names the\n`since` its row showed.",
+          "type": "object",
+          "properties": {
+            "origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InputOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "dismiss_owner_waits"
+            },
+            "waits": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/OwnerWaitRef"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "waits"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "cursor": {
@@ -3614,6 +3645,26 @@
         "macos",
         "linux",
         "other"
+      ]
+    },
+    "OwnerWaitRef": {
+      "description": "One owner wait as its viewer saw it. `since` names the wait, so a dismissal cannot close a\nnewer request than the one on screen. Without it, the task's current owner wait is meant.",
+      "type": "object",
+      "properties": {
+        "since": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id"
       ]
     },
     "RateLimitBucket": {
@@ -5591,6 +5642,48 @@
             "type",
             "task_id",
             "allocation_id"
+          ]
+        },
+        {
+          "description": "Close owner waits without an answer. Each named task resolves with the dismissal on\nrecord. A task that no longer waits as named is reported and left unchanged.",
+          "type": "object",
+          "properties": {
+            "origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InputOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sender_conversation_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "dismiss_owner_waits"
+            },
+            "waits": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/OwnerWaitRef"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "waits"
           ]
         },
         {
