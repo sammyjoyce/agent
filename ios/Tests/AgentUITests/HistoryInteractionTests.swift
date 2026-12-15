@@ -1398,10 +1398,18 @@ final class HistoryInteractionTests: XCTestCase {
     ).firstMatch
     try await eventually(description: "initial live tail") { latest.isHittable }
     XCTAssertTrue(app.buttons["latest-messages"].waitForNonExistence(timeout: 3))
+    let composer = app.otherElements["messageComposer"]
     for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
       XCUIDevice.shared.orientation = orientation
       try await eventually(description: "live tail after rotation") {
-        latest.isHittable && !app.buttons["latest-messages"].exists
+        // During rotation XCTest can fail the test outright on an invalid activation point.
+        let screen = app.frame
+        guard (screen.width > screen.height) == orientation.isLandscape, latest.exists else {
+          return false
+        }
+        let row = latest.frame
+        return !row.isEmpty && screen.contains(row) && row.maxY <= composer.frame.minY
+          && latest.isHittable && !app.buttons["latest-messages"].exists
       }
     }
     transcript.swipeDown()
@@ -1409,8 +1417,7 @@ final class HistoryInteractionTests: XCTestCase {
     // A shorter landscape viewport cannot retain every portrait row. Preserve
     // the leading readable message rather than an arbitrary row near the bottom.
     let top = app.navigationBars.firstMatch.frame.maxY
-    let bottom = app.descendants(matching: .any).matching(identifier: "messageComposer")
-      .firstMatch.frame.minY
+    let bottom = composer.frame.minY
     let leading = try XCTUnwrap(
       app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Orchard section "))
         .allElementsBoundByIndex.first {
