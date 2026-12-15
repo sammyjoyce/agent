@@ -233,6 +233,56 @@ private let acceptedTexts = [
   }
 
   @Test(.timeLimit(.minutes(1)))
+  func aDiscardedSiriCopyPlacedLaterStillWarnsBeforeADuplicate() async throws {
+    try await withSiriPeer { session, fixture, directory, reopen in
+      await fixture.loseInputAcknowledgements()
+      await fixture.holdPlacements()
+      let message = try SiriMessage(parsing: build)
+      let id = UUID().uuidString
+      let result = await session.sendFromSiri(
+        message, confirmed: .none, newInputID: id, until: .now + .milliseconds(500))
+      #expect(result == .saved)
+      try await eventually("Work got the write") { await fixture.count() == 1 }
+      await session.disconnect()
+      await session.discard(id)
+      #expect(try await session.siriEarlier(message) == .none)
+      let waitingID = UUID().uuidString
+      let other = NativeRequestSubmit(
+        inputId: waitingID, mode: .steer, origin: .siri, text: message.text)
+      try saveOutbox([other], in: directory)
+      let next = reopen()
+      let waiting = try await next.siriEarlier(message)
+      guard case .waiting = waiting else {
+        Issue.record("Expected the second copy to be waiting")
+        return
+      }
+      try await connected(next)
+      let held = try await next.siriEarlier(message)
+      guard case .accepted = held else {
+        Issue.record("Expected late acceptance, got \(held)")
+        return
+      }
+      let again = await next.sendFromSiri(
+        message, confirmed: waiting, newInputID: UUID().uuidString, until: .now + .seconds(15))
+      #expect(isAlreadyDelivered(again))
+      await next.discard(waitingID)
+      await next.disconnect()
+      let path = directory.ledger.path
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: path)
+      let locked = reopen()
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+      #expect(try await locked.siriEarlier(message) == held)
+      await locked.disconnect()
+      try await fixture.finishTurn()
+      try await connected(next)
+      #expect(isDelivered(try await next.siriEarlier(message)))
+      await next.disconnect()
+      #expect(isDelivered(try await reopen().siriEarlier(message)))
+      #expect(await fixture.count() == 1)
+    }
+  }
+
+  @Test(.timeLimit(.minutes(1)))
   func aDeliveredCopyLeavesAReceiptThatTheNextSessionReads() async throws {
     try await withSiriPeer { session, fixture, directory, reopen in
       let message = try SiriMessage(parsing: build)
@@ -403,7 +453,7 @@ private let acceptedTexts = [
     }
     let receipt = SiriReceipt(text: build, inputID: "invented-placed", sentAt: at(3599))
     let find = { (pending: [OutboxItem], receipts: [SiriReceipt]) in
-      SiriEarlier.find(message, pending: pending, receipts: receipts, now: now)
+      SiriEarlier.find(message, pending: pending, ledger: Ledger(), receipts: receipts, now: now)
     }
     #expect(find([], []) == .none)
     #expect(find([], [receipt]) == .delivered(sentAt: Date(timeIntervalSince1970: at(3599))))

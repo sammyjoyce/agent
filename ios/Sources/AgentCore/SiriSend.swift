@@ -60,16 +60,21 @@ public enum SiriEarlier: Sendable, Equatable {
   case none
   /// In the outbox, with no acceptance from the coordinator (staged, unconfirmed or refused).
   case waiting(inputID: String, savedAt: Date)
-  /// In the outbox, accepted by the coordinator and not yet placed.
+  /// Accepted but not placed, including a discarded copy the coordinator still holds.
   case accepted(savedAt: Date)
   /// Placed within the last hour, from the outbox's Siri receipts.
   case delivered(sentAt: Date)
 
-  /// The newest Siri copy of `message` in `pending`, else the newest of `receipts` from the hour
-  /// before `now`.
   static func find(
-    _ message: SiriMessage, pending: [OutboxItem], receipts: [SiriReceipt], now: Date
+    _ message: SiriMessage, pending: [OutboxItem], ledger: Ledger, receipts: [SiriReceipt],
+    now: Date
   ) -> SiriEarlier {
+    let digest = SiriReceipt.digest(message.text)
+    if let held = ledger.sends.values.lazy.filter({ $0.held == true && $0.siriDigest == digest })
+      .compactMap(\.queuedAt).max()
+    {
+      return .accepted(savedAt: Date(timeIntervalSince1970: held))
+    }
     if let item = pending.last(where: {
       $0.request.origin == .siri && $0.request.text == message.text
     }) {
@@ -77,7 +82,6 @@ public enum SiriEarlier: Sendable, Equatable {
       return item.accepted == true
         ? .accepted(savedAt: savedAt) : .waiting(inputID: item.request.inputId, savedAt: savedAt)
     }
-    let digest = SiriReceipt.digest(message.text)
     let since = now.timeIntervalSince1970 - SiriReceipt.lifetime
     guard let receipt = receipts.last(where: { $0.digest == digest && $0.sentAt > since }) else {
       return .none
@@ -121,7 +125,11 @@ struct SiriReceipt: Codable, Equatable, Sendable {
   static let limit = 32
 
   init(text: String, inputID: String, sentAt: TimeInterval) {
-    digest = Self.digest(text)
+    self.init(digest: Self.digest(text), inputID: inputID, sentAt: sentAt)
+  }
+
+  init(digest: String, inputID: String, sentAt: TimeInterval) {
+    self.digest = digest
     self.inputID = inputID
     self.sentAt = sentAt
   }

@@ -4167,7 +4167,8 @@ func aRestoredOriginalIsWithdrawnOnlyWhenItsContentIsSentUnchanged(_ edit: Strin
 
 /// The user restores a refused original, replaces it with another note and sends that, so the
 /// original stays queued. Discard on its row then removes it and its files and records it
-/// withdrawn. It reads "Not sent", and nothing is left to restore.
+/// withdrawn. Its row leaves its coordinator's feed, a bubble another coordinator still shows reads
+/// "Not sent" for it, and nothing is left to restore.
 @MainActor @Test(.timeLimit(.minutes(1)), arguments: ["one coordinator", "two coordinators"])
 func discardRemovesARefusedOriginalAndRecordsItWithdrawn(_ setup: String) async throws {
   try await withTwoFixtures { coordinators, workFixture, personalFixture, root in
@@ -4211,8 +4212,12 @@ func discardRemovesARefusedOriginalAndRecordsItWithdrawn(_ setup: String) async 
       try queuedRequests(directory.outbox).contains { $0.inputId == source },
       "The original was replaced, not sent, so it stays")
     await chat.discard(source)
-    try await eventually("the original reads Not sent") {
-      chat.snapshots[lane]?.rows.first { $0.inputID == source }?.delivery == .withdrawn
+    try await eventually("the original's row left its coordinator's feed") {
+      chat.snapshots[lane]?.rows.contains { $0.inputID == source } == false
+    }
+    try await eventually("the discarded files were removed") {
+      let path = directory.outboxAttachments.path
+      return (try? FileManager.default.contentsOfDirectory(atPath: path))?.isEmpty != false
     }
     let files =
       (try? FileManager.default.contentsOfDirectory(atPath: directory.outboxAttachments.path)) ?? []
@@ -4235,7 +4240,7 @@ func discardRemovesARefusedOriginalAndRecordsItWithdrawn(_ setup: String) async 
 
 /// Work refuses a message. Its row reads "Needs attention", with Restore and Discard rather than
 /// Check / retry, while the app is in the background and once it comes back, since the refusal is
-/// still Work's latest word. Discard then withdraws it.
+/// still Work's latest word. Discard then withdraws it, and its row leaves the feed.
 @MainActor @Test(.timeLimit(.minutes(1)))
 func aRefusedOriginalStillNeedsAttentionOnceTheAppComesBack() async throws {
   try await withTwoFixtures { coordinators, workFixture, _, root in
@@ -4269,7 +4274,9 @@ func aRefusedOriginalStillNeedsAttentionOnceTheAppComesBack() async throws {
     #expect(away == .rejected, "In the background the refused original reads Delivery unconfirmed")
     #expect(row() == .rejected, "Back active the refused original reads Delivery unconfirmed")
     await chat.discard(original.inputId)
-    try await eventually("the original reads Not sent") { row() == .withdrawn }
+    try await eventually("the original left the feed") {
+      chat.snapshots[work]?.rows.contains { $0.inputID == original.inputId } == false
+    }
     #expect(try queuedItem(outbox, original.inputId) == nil)
   }
 }

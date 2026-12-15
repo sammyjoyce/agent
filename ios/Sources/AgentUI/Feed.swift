@@ -162,9 +162,8 @@ struct Receipt: Equatable {
   enum Status: Equatable {
     case placed
     case pending(Delivery, inputID: String?)
-    /// Its coordinator's record says its item was withdrawn when the user sent a restored copy
-    /// instead, and the coordinator refused it.
     case notSent
+    case discarded
     /// This phone holds no record of it there: the record was never written, was capped or could
     /// not be read, or the coordinator is no longer saved.
     case unknown
@@ -185,8 +184,46 @@ struct Receipt: Equatable {
     case .placed: "\(name) · Delivered"
     case .pending(let delivery, _): "\(name) · \(delivery.rawValue)"
     case .notSent: "Not sent to \(name)"
+    case .discarded: "\(name) · Discarded locally"
     case .unknown: "\(name) · Status unknown"
     }
+  }
+}
+
+struct UnsentCopy: Identifiable, Equatable {
+  let id: String
+  let unconfirmed: Bool
+  let name: String?
+
+  init?(delivery: Delivery?, inputID: String?, name: String? = nil) {
+    guard let inputID else { return nil }
+    switch delivery {
+    case .uncertain: unconfirmed = true
+    case .rejected: unconfirmed = false
+    case .sending, .saved, .withdrawn, nil: return nil
+    }
+    id = inputID
+    self.name = name
+  }
+
+  static func action(named name: String?) -> String {
+    name.map { "Discard \($0)'s copy" } ?? "Discard"
+  }
+  var action: String { Self.action(named: name) }
+  var question: String { name.map { "Discard \($0)'s copy?" } ?? "Discard this message?" }
+  var consequence: String {
+    let removed = "It is removed from this iPhone and not sent again."
+    guard unconfirmed else { return removed }
+    let holder = name ?? "the coordinator"
+    return "\(removed) If \(holder) already received it, it stays in the conversation."
+  }
+  var confirmation: String { name == nil ? "Discard message" : "Discard copy" }
+}
+
+extension Receipt {
+  func unsentCopy(named name: String) -> UnsentCopy? {
+    guard case .pending(let delivery, let inputID) = status else { return nil }
+    return UnsentCopy(delivery: delivery, inputID: inputID, name: name)
   }
 }
 
@@ -290,6 +327,7 @@ enum Feed {
       switch record.progress {
       case .placed: return Receipt(lane: id, status: .placed)
       case .withdrawn: return Receipt(lane: id, status: .notSent)
+      case .discarded: return Receipt(lane: id, status: .discarded)
       case .held: return Receipt(lane: id, status: .pending(.saved, inputID: nil))
       case .pending(let delivery):
         let row = lane.snapshot.rows.first { $0.sendID == send && $0.delivery != nil }

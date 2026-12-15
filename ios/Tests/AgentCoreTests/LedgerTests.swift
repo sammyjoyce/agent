@@ -32,7 +32,7 @@ private func outboxItems(_ outbox: URL) throws -> [OutboxItem] {
   try JSONDecoder().decode([OutboxItem].self, from: Data(contentsOf: outbox))
 }
 
-private func savedLedger(_ directory: ProfileDirectory) throws -> Ledger {
+func savedLedger(_ directory: ProfileDirectory) throws -> Ledger {
   try JSONDecoder().decode(Ledger.self, from: Data(contentsOf: directory.ledger))
 }
 
@@ -50,7 +50,7 @@ private actor Launched {
 
 /// One coordinator and one profile directory. `launch` builds a session over the directory,
 /// standing in for an app launch with its own stamp source.
-private func withProfile(
+func withProfile(
   _ body:
     @Sendable (
       FixtureCoordinator, ProfileDirectory, @Sendable () async throws -> CoordinatorSession
@@ -320,9 +320,9 @@ func theRowsShowTheSavedStampsAsSoonAsTheLedgerCanBeRead() async throws {
   }
 }
 
-/// A restored item, which its coordinator refused, is discarded once its copy was sent instead. The
-/// ledger keeps that the item was withdrawn, after the outbox lets it go and across a relaunch, so
-/// its Send reads not sent here.
+/// The user discards an item its coordinator refused. Its row leaves the feed, and the ledger keeps
+/// that the item was withdrawn, after the outbox lets it go and across a relaunch, so its Send
+/// reads not sent here.
 @Test(.timeLimit(.minutes(1)))
 func aDiscardedItemIsRecordedAsWithdrawnAcrossARelaunch() async throws {
   try await withProfile { fixture, directory, launch in
@@ -346,7 +346,8 @@ func aDiscardedItemIsRecordedAsWithdrawnAcrossARelaunch() async throws {
     }
     await first.discard(staged.inputID)
     let withdrawn = SendStatus(recipients: recipients, progress: .withdrawn)
-    _ = try await until(first) { $0.sends["send-7"] == withdrawn }
+    let discarded = try await until(first) { $0.sends["send-7"] == withdrawn }
+    #expect(!discarded.rows.contains { $0.inputID == staged.inputID })
     #expect(try queuedRequests(directory.outbox).isEmpty)
     #expect(try savedLedger(directory).sends["send-7"]?.withdrawn == true)
     await first.disconnect()
@@ -390,7 +391,10 @@ func aRefusalSavedWithTheQueuedItemStillWithdrawsItAfterARelaunch() async throws
     await second.retry(staged.inputID)
     _ = try await until(second) { $0.error == "Attachment storage is full" }
     #expect(await fixture.count() == 0, "The retry never wrote its submit")
-    await second.discard(staged.inputID)
+    await second.withdrawRestored(staged.inputID)
+    _ = try await until(second) {
+      $0.rows.contains { $0.inputID == staged.inputID && $0.delivery == .withdrawn }
+    }
     #expect(try outboxItems(directory.outbox).isEmpty)
     #expect(try savedLedger(directory).sends["send-11"]?.withdrawn == true)
     await fixture.acceptUploads()

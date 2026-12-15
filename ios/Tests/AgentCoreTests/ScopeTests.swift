@@ -79,6 +79,7 @@ private func oldRefreshRows(_ lanes: [(id: ProfileID, snapshot: ChatSnapshot)]) 
         switch record.progress {
         case .placed: return Receipt(lane: id, status: .placed)
         case .withdrawn: return Receipt(lane: id, status: .notSent)
+        case .discarded: return Receipt(lane: id, status: .discarded)
         case .held: return Receipt(lane: id, status: .pending(.saved, inputID: nil))
         case .pending(let delivery):
           let row = lane.snapshot.rows.first { $0.sendID == send && $0.delivery != nil }

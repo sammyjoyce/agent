@@ -198,8 +198,8 @@ actor FixtureCoordinator {
   private var requests: [NativeRequest] = []
   private var dropsIdentify = false
   private var holdsIdentity = false
-  /// Set once an `identify` arrived and its answer was held.
-  private(set) var identityHeld = false
+  private var heldIdentitySocket: NWConnection?
+  var identityHeld: Bool { heldIdentitySocket != nil }
   private var identityRelease: CheckedContinuation<Void, Never>?
   /// Holds the answer to the next `identify` until `releaseIdentity`, as a slow proof would.
   func holdNextIdentity() { holdsIdentity = true }
@@ -319,6 +319,7 @@ actor FixtureCoordinator {
     sockets = []
   }
   func accept(_ socket: NWConnection) async throws {
+    defer { if heldIdentitySocket === socket { heldIdentitySocket = nil } }
     sockets.append(socket)
     socket.start(queue: .global())
     var bytes = Data()
@@ -348,7 +349,7 @@ actor FixtureCoordinator {
       case .identify:
         if holdsIdentity {
           holdsIdentity = false
-          identityHeld = true
+          heldIdentitySocket = socket
           await withCheckedContinuation { identityRelease = $0 }
         }
         if dropsIdentify {
