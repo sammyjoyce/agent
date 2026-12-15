@@ -416,9 +416,8 @@ Task 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  Board review
             ]"#,
         )
         .unwrap();
-        let mut snapshot = graph(
-            r#"{"type":"task_graph","graph":{"omitted":0,"nodes":[],"conversations":[]}}"#,
-        );
+        let mut snapshot =
+            graph(r#"{"type":"task_graph","graph":{"omitted":0,"nodes":[],"conversations":[]}}"#);
         snapshot.work = work;
         let waits = super::owner_waits(snapshot.clone(), false).unwrap();
         assert_eq!(
