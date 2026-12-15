@@ -1,445 +1,202 @@
 import AgentCore
 import SwiftUI
 
-extension DreamsProposalStatus {
-  var displayLabel: String {
-    switch self {
-    case .pending: "Pending approval"
-    case .applied: "Applied"
-    case .stale: "Stale"
-    case .targetDirty: "Target dirty"
-    case .targetLocked: "Target locked"
-    case .patchChanged: "Patch changed"
-    case .policyChanged: "Policy changed"
-    }
+// Dreams motion storyboard
+// Chat: fade the line in or out and roll changed digits with ChatMotion.context.
+// Confirm: show progress in place. On success, lift and fade in the receipt.
+// Refusal: give error feedback and show the reason. Dismiss: pop to the list.
+// Reduce Motion skips the transitions, not the haptics.
+@MainActor enum DreamsMotion {
+  static let receipt = Animation.spring(duration: 0.32, bounce: 0.12)
+  static let receiptRise: CGFloat = 6
+  static var receiptEntrance: AnyTransition {
+    .offset(y: receiptRise).combined(with: .opacity)
   }
+}
 
-  var symbol: String {
-    switch self {
-    case .pending: "clock.badge.exclamationmark"
-    case .applied: "checkmark.circle.fill"
-    case .stale, .targetDirty, .targetLocked, .patchChanged, .policyChanged: "slash.circle"
+struct DreamsStrip: View {
+  let count: Int
+  let action: () -> Void
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 10) {
+        Image(systemName: DreamReviewState.toReview.symbol)
+          .controlGlyph(.body).foregroundStyle(.attention).frame(width: 24)
+          .accessibilityHidden(true)
+        Text(DreamsCopy.toReview(count)).fontWeight(.semibold).foregroundStyle(.attention)
+          .multilineTextAlignment(.leading)
+          .contentTransition(reduceMotion ? .identity : .numericText())
+          .animation(reduceMotion ? nil : ChatMotion.context, value: count)
+        Spacer(minLength: 4)
+        Image(systemName: "chevron.right")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.tertiary)
+          .accessibilityHidden(true)
+      }
+      .statusLine()
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint(count == 1 ? "Opens the proposal" : "Opens Dreams")
+    .accessibilityIdentifier("dreamsStrip")
+  }
+}
+
+struct DreamsLink: View {
+  let model: ChatModel
+
+  var body: some View {
+    if !model.dreamLanes.isEmpty {
+      let count = model.dreamsToReview.count
+      NavigationLink {
+        DreamsView(model: model)
+      } label: {
+        if count > 0 {
+          LabeledContent("Dreams") {
+            Text("\(count) to review")
+              .font(.subheadline.weight(.semibold).monospacedDigit())
+              .foregroundStyle(.attention)
+          }
+        } else {
+          Text("Dreams")
+        }
+      }
+      .accessibilityIdentifier("dreamsLink")
     }
   }
 }
 
-extension DreamsRunDetail {
-  var completenessLabel: String {
-    guard !coverageComplete else { return "Complete" }
-    return "Incomplete (\(gaps.count) gap\(gaps.count == 1 ? "" : "s"))"
-  }
+private struct DreamsReload: Equatable {
+  let refresh: UUID
+  let sessions: [DreamSession]
 }
 
 struct DreamsView: View {
   let model: ChatModel
-  let lane: ProfileID
-
-  @State private var runs: [DreamsRunSummary] = []
-  @State private var pendingCount = 0
-  @State private var loaded = false
-  @State private var busy = false
-  @State private var error: String?
-  @State private var reloadToken = UUID()
-
-  private var pendingRuns: [DreamsRunSummary] { runs.filter { $0.proposalStatus == .pending } }
-  private var otherRuns: [DreamsRunSummary] { runs.filter { $0.proposalStatus != .pending } }
+  @State private var refresh = UUID()
+  @State private var reading = false
 
   var body: some View {
+    let lanes = model.dreamLanes
+    let entries = model.dreamEntries
+    let waiting = entries.filter { $0.state == .toReview }
+    let earlier = entries.filter { $0.state != .toReview }
+    let complete = lanes.allSatisfy { model.dreams.load(of: $0) == .loaded }
     List {
-      if let error {
-        Section {
-          Text(error)
-            .font(.footnote)
-            .foregroundStyle(.red)
+      ForEach(lanes, id: \.self) { lane in
+        if case .failed(let message) = model.dreams.load(of: lane) {
+          WorkDiagnosticText(
+            model.multiple ? "\(model.name(lane)): \(message)" : message,
+            identifier: "dreamsReadError")
         }
       }
-      if !loaded && busy {
-        Section {
-          HStack(spacing: 10) {
-            ProgressView()
-            Text("Loading Dreams runs…").foregroundStyle(.secondary)
-          }
-        }
-      } else if loaded && runs.isEmpty && error == nil {
+      if lanes.isEmpty {
         ContentUnavailableView(
-          "No Dreams runs yet",
-          systemImage: "moon.stars",
-          description: Text("Nightly Dreams reviews and proposed edits appear here."))
-      } else {
-        if !pendingRuns.isEmpty {
-          runsSection("Pending approval (\(pendingCount))", items: pendingRuns)
+          "Dreams are not available", systemImage: "moon.zzz",
+          description: Text("This page reads again when a coordinator that runs Dreams connects."))
+      } else if !entries.isEmpty {
+        if waiting.isEmpty && complete {
+          DreamsCaughtUp()
+        } else if !waiting.isEmpty {
+          Section("To review (\(waiting.count))") { rows(waiting) }
         }
-        if !otherRuns.isEmpty {
-          runsSection(pendingRuns.isEmpty ? "Runs" : "History", items: otherRuns)
+        if !earlier.isEmpty {
+          Section("Earlier") { rows(earlier) }
         }
+      } else if lanes.contains(where: { model.dreams.load(of: $0) == .loading }) {
+        ProgressView("Reading dreams")
+      } else if complete {
+        ContentUnavailableView(
+          "No dreams yet", systemImage: "moon.stars",
+          description: Text(
+            "Each night your coordinator reviews the day's work. Anything it proposes to change "
+              + "appears here for you to approve."))
       }
     }
-    .navigationTitle(model.laneTitle("Dreams", for: lane))
+    .navigationTitle("Dreams")
     .toolbar {
-      ToolbarItem(placement: .automatic) {
-        Button {
-          reloadToken = UUID()
-        } label: {
-          Label("Refresh", systemImage: "arrow.clockwise")
-        }
-        .disabled(busy)
+      ToolbarItem(placement: .primaryAction) {
+        Button("Refresh", systemImage: "arrow.clockwise") { refresh = UUID() }
+          .disabled(reading).accessibilityIdentifier("refreshDreams")
       }
     }
-    .refreshable {
-      await load()
-    }
-    .task(id: reloadToken) {
-      await load()
-    }
-    .accessibilityIdentifier("dreamsList")
+    .task(id: DreamsReload(refresh: refresh, sessions: model.dreamSessions)) { await read() }
+    .refreshable { await read() }
   }
 
-  @ViewBuilder
-  private func runsSection(_ title: String, items: [DreamsRunSummary]) -> some View {
-    Section(title) {
-      ForEach(items, id: \.run) { item in
-        NavigationLink {
-          DreamsDetailView(model: model, lane: lane, runID: item.run) {
-            reloadToken = UUID()
-          }
-        } label: {
-          DreamsSummaryRow(item: item)
+  private func rows(_ entries: [DreamEntry]) -> some View {
+    let byDate = Dictionary(grouping: entries) {
+      DreamsCopy.night(endingAtMs: $0.summary.windowEndMs)
+    }
+    return ForEach(entries) { entry in
+      let end = entry.summary.windowEndMs
+      let date = DreamsCopy.night(endingAtMs: end)
+      NavigationLink {
+        LaneScreen(model: model, lane: entry.ref.lane) {
+          DreamReviewView(model: model, ref: entry.ref)
         }
-        .accessibilityIdentifier("dreamsRunRow:\(item.run)")
+      } label: {
+        DreamRow(
+          entry: entry, title: byDate[date]?.count == 1 ? date : DreamsCopy.moment(end),
+          coordinator: model.multiple ? model.name(entry.ref.lane) : nil)
       }
+      .accessibilityIdentifier(
+        model.multiple
+          ? "dreamsRunRow:\(entry.ref.lane):\(entry.ref.run)" : "dreamsRunRow:\(entry.ref.run)")
     }
   }
 
-  private func load() async {
-    busy = true
-    defer {
-      busy = false
-      loaded = true
-    }
-    do {
-      let reply = try await model.dreamsList(lane: lane)
-      runs = reply.runs
-      pendingCount = reply.pendingCount
-      error = nil
-    } catch is CancellationError {
-      return
-    } catch {
-      self.error = error.localizedDescription
+  private func read() async {
+    reading = true
+    defer { reading = false }
+    await model.refreshDreams()
+  }
+}
+
+private struct DreamsCaughtUp: View {
+  var body: some View {
+    Section {
+      HStack(alignment: .firstTextBaseline, spacing: 10) {
+        Image(systemName: "checkmark.circle")
+          .controlGlyph(.body).foregroundStyle(.secondary).frame(width: 24)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("All caught up").font(.headline)
+          Text("New proposals appear here after each nightly run.")
+            .font(.subheadline).foregroundStyle(.supportingText)
+        }
+      }
+      .padding(.vertical, 2)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("dreamsCaughtUp")
     }
   }
 }
 
-private struct DreamsSummaryRow: View {
-  let item: DreamsRunSummary
-
-  private var statusLabel: String {
-    if let status = item.proposalStatus {
-      return status.displayLabel
-    }
-    return item.outcomeLabel.replacingOccurrences(of: "_", with: " ").capitalized
-  }
+private struct DreamRow: View {
+  let entry: DreamEntry
+  let title: String
+  let coordinator: String?
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 4) {
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        statusSymbol.controlGlyph(.body).accessibilityHidden(true)
-        Text(statusLabel).font(.headline)
-      }
-      coverage
-        .font(.footnote)
-        .foregroundStyle(.supportingText)
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 6) {
-          Text(Self.formatEpoch(item.windowEndMs))
-          Text("·")
-          runIdentity
-        }
-        .lineLimit(1)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(Self.formatEpoch(item.windowEndMs))
-          runIdentity
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      Image(systemName: entry.state.symbol)
+        .controlGlyph(.body).foregroundStyle(entry.state.symbolStyle).frame(width: 24)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title).font(.headline)
+        Text([entry.state.title, coordinator].compactMap { $0 }.joined(separator: " · "))
+          .font(.subheadline)
+          .foregroundStyle(
+            entry.state == .toReview ? AnyShapeStyle(.attention) : AnyShapeStyle(.supportingText))
+        if !entry.summary.coverageComplete {
+          Text("Coverage has gaps").font(.footnote).foregroundStyle(.supportingText)
         }
       }
-      .font(.caption)
-      .foregroundStyle(.supportingText)
-      .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.vertical, 2)
-  }
-
-  @ViewBuilder private var statusSymbol: some View {
-    let symbol = Image(systemName: item.proposalStatus?.symbol ?? "circle.dashed")
-    if item.proposalStatus == .applied {
-      symbol.foregroundStyle(.green)
-    } else if item.proposalStatus == .pending {
-      symbol.foregroundStyle(.attention)
-    } else {
-      symbol.foregroundStyle(.secondary)
-    }
-  }
-
-  private var runIdentity: some View {
-    Text(verbatim: item.run).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
-      .truncationMode(.middle)
-  }
-
-  private var coverage: Text {
-    item.coverageComplete
-      ? Text("Coverage complete") : Text("Coverage incomplete").foregroundStyle(.attention)
-  }
-
-  static func formatEpoch(_ ms: Int) -> String {
-    let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
-    return date.formatted(date: .abbreviated, time: .shortened)
-  }
-}
-
-struct DreamsDetailView: View {
-  let model: ChatModel
-  let lane: ProfileID
-  let runID: String
-  var onApplied: () -> Void = {}
-
-  @State private var detail: DreamsRunDetail?
-  @State private var error: String?
-  @State private var busy = false
-  @State private var applying = false
-  @State private var confirmApply = false
-  @State private var applyNotice: String?
-
-  var body: some View {
-    List {
-      if let error {
-        Section {
-          Text(error)
-            .font(.footnote)
-            .foregroundStyle(.red)
-        }
-      }
-      if let applyNotice {
-        Section {
-          Label(applyNotice, systemImage: "checkmark.circle.fill")
-            .font(.footnote)
-            .foregroundStyle(.green)
-        }
-      }
-      if let detail {
-        Section("Status") {
-          LabeledContent("Run") {
-            Text(verbatim: detail.run).font(.caption.monospacedDigit())
-              .foregroundStyle(.supportingText)
-              .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-          }
-          LabeledContent("Outcome", value: detail.outcomeLabel)
-          if let status = detail.proposalStatus {
-            LabeledContent("Status", value: status.displayLabel)
-          }
-          if let statusDetail = detail.statusDetail {
-            Text(statusDetail)
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          }
-          LabeledContent("Base", value: String(detail.baseRevision.prefix(12)))
-          LabeledContent("Attempts", value: "\(detail.attemptsUsed)")
-          if let sha = detail.outcomeSha256 {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("Sealed outcome digest").font(.caption).foregroundStyle(.secondary)
-              Text(sha).font(.caption.monospaced()).textSelection(.enabled)
-            }
-          }
-        }
-
-        Section("Coverage") {
-          LabeledContent("Window start", value: DreamsSummaryRow.formatEpoch(detail.windowStartMs))
-          LabeledContent("Window end", value: DreamsSummaryRow.formatEpoch(detail.windowEndMs))
-          LabeledContent("Completeness", value: detail.completenessLabel)
-          LabeledContent("Receipts", value: "\(detail.receiptsCount)")
-          LabeledContent("Task summaries", value: "\(detail.summariesCount)")
-          if !detail.gaps.isEmpty {
-            ForEach(detail.gaps, id: \.self) { gap in
-              Text(gap)
-                .font(.caption.monospaced())
-                .foregroundStyle(.attention)
-            }
-          }
-        }
-
-        if let note = detail.rationaleOrNote, !note.isEmpty {
-          Section("Quoted rationale / note") {
-            VStack(alignment: .leading, spacing: 6) {
-              Text("Untrusted proposal text (control-escaped)")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-              HStack(alignment: .top, spacing: 8) {
-                Capsule()
-                  .fill(.orange)
-                  .frame(width: 3)
-                Text(note)
-                  .font(.footnote)
-                  .textSelection(.enabled)
-              }
-            }
-            .padding(.vertical, 2)
-          }
-        }
-
-        if !detail.checks.isEmpty {
-          Section("Checks") {
-            ForEach(Array(detail.checks.enumerated()), id: \.offset) { _, check in
-              VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                  Image(
-                    systemName: check.passed
-                      ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                  )
-                  .foregroundStyle(check.passed ? .green : .red)
-                  Text("\(check.phase.capitalized): \(check.name)")
-                    .font(.subheadline.weight(.medium))
-                  Spacer()
-                  Text(check.verdict)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                if !check.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                  Text(check.output)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                }
-              }
-              .padding(.vertical, 2)
-            }
-          }
-        }
-
-        if !detail.citedEvidence.isEmpty {
-          Section("Cited evidence") {
-            ForEach(detail.citedEvidence, id: \.id) { item in
-              VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                  TagLabel(item.kind.capitalized)
-                  Text(item.id)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                }
-                if let title = item.title, !title.isEmpty {
-                  Text(title).font(.footnote.weight(.medium))
-                }
-                Text(item.body)
-                  .font(.caption.monospaced())
-                  .foregroundStyle(.secondary)
-                  .textSelection(.enabled)
-              }
-              .padding(.vertical, 2)
-            }
-          }
-        }
-
-        if !detail.files.isEmpty || detail.patch != nil {
-          Section("Patch") {
-            if !detail.files.isEmpty {
-              ForEach(detail.files, id: \.self) { file in
-                Label(file, systemImage: "doc.text")
-                  .font(.footnote.monospaced())
-              }
-            }
-            if let patchSha = detail.patchSha256 {
-              LabeledContent("Patch SHA-256", value: String(patchSha.prefix(16)))
-            }
-            if let patch = detail.patch {
-              ScrollView(.horizontal) {
-                Text(patch)
-                  .font(.caption.monospaced())
-                  .textSelection(.enabled)
-              }
-            }
-          }
-        }
-
-        if detail.canApply, detail.outcomeSha256 != nil {
-          Section {
-            Button {
-              confirmApply = true
-            } label: {
-              HStack(spacing: 8) {
-                if applying { ProgressView() }
-                Text(applying ? "Applying…" : "Apply proposal").fontWeight(.semibold)
-              }
-              .frame(maxWidth: .infinity)
-            }
-            .mainActionButtonStyle().buttonBorderShape(.capsule).controlSize(.large)
-            .disabled(applying)
-            .accessibilityIdentifier("dreamsApplyButton")
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
-          }
-        }
-      } else if busy {
-        Section {
-          HStack(spacing: 10) {
-            ProgressView()
-            Text("Loading run details…").foregroundStyle(.secondary)
-          }
-        }
-      }
-    }
-    .navigationTitle(runID)
-    #if os(iOS)
-      .navigationBarTitleDisplayMode(.inline)
-    #endif
-    .confirmationDialog(
-      "Apply Dreams proposal?",
-      isPresented: $confirmApply,
-      titleVisibility: .visible
-    ) {
-      Button("Apply changes", role: .destructive) {
-        Task { await applyConfirmed() }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      if let detail {
-        let filesList = detail.files.joined(separator: ", ")
-        let digest = detail.outcomeSha256.map { String($0.prefix(16)) } ?? ""
-        Text("Commit \(filesList) from run \(detail.run) (digest \(digest)…)?")
-      }
-    }
-    .task {
-      await load()
-    }
-    .accessibilityIdentifier("dreamsDetailView")
-  }
-
-  private func load() async {
-    busy = true
-    defer { busy = false }
-    do {
-      detail = try await model.dreamsShow(runID, lane: lane)
-      error = nil
-    } catch is CancellationError {
-      return
-    } catch {
-      self.error = error.localizedDescription
-    }
-  }
-
-  private func applyConfirmed() async {
-    guard let detail, let approval = detail.outcomeSha256 else { return }
-    applying = true
-    defer { applying = false }
-    do {
-      let result = try await model.dreamsApply(run: detail.run, approve: approval, lane: lane)
-      let shortCommit = String(result.commit.prefix(12))
-      applyNotice =
-        result.alreadyApplied
-        ? "Already applied at commit \(shortCommit)."
-        : "Applied as commit \(shortCommit)."
-      error = nil
-      onApplied()
-      await load()
-    } catch is CancellationError {
-      return
-    } catch {
-      self.error = error.localizedDescription
-    }
+    .accessibilityElement(children: .combine)
   }
 }

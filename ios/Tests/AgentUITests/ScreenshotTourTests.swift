@@ -240,19 +240,58 @@ final class ScreenshotTourTests: XCTestCase {
         text: "Last night's dream run has a proposal waiting for review."))
     await peer.serveDreams(summaries: Self.dreamSummaries, details: [Self.dreamDetail])
     let app = try await launch([peer])
+    try await capture(
+      "19a-dreams-entry-chat",
+      after: [app.buttons["dreamsStrip"], text(beginning: "Last night's dream run", in: app)])
     app.buttons["Connection"].tap()
-    let link = app.buttons["dreamsControlsLink"]
+    let link = app.buttons["dreamsLink"]
     XCTAssertTrue(link.waitForExistence(timeout: 10), app.debugDescription)
+    try await capture("19b-dreams-entry-connection", after: [link])
     link.tap()
     let row = app.buttons["dreamsRunRow:2026-12-13T02-00-00Z"]
-    try await capture("19-dreams-list", after: [row, app.staticTexts["Coverage incomplete"]])
+    try await capture(
+      "19-dreams-list", after: [row, app.buttons["dreamsRunRow:2026-12-10T02-00-00Z"]])
 
     row.tap()
-    try await capture(
-      "20-dreams-detail-top", after: [app.staticTexts["ready for operator review"]])
     let apply = app.buttons["dreamsApplyButton"]
-    for _ in 0..<10 where !apply.isHittable { app.swipeUp() }
-    try await capture("21-dreams-detail-bottom", after: [apply])
+    try await capture("20-dreams-detail-top", after: [apply, app.staticTexts["Why"]])
+    let details = identified("dreamsTechnicalDetails", in: app)
+    app.swipeUp()
+    try await capture("20a-dreams-detail-middle", after: [apply])
+    for _ in 0..<10 where !details.exists { app.swipeUp() }
+    app.swipeUp()
+    try await capture("21-dreams-detail-bottom", after: [details, apply])
+
+    apply.tap()
+    let confirm = app.buttons.matching(
+      NSPredicate(format: "label == %@ AND identifier != %@", "Apply", "dreamsApplyButton")
+    ).firstMatch
+    try await capture("21a-dreams-apply-confirm", after: [confirm])
+    confirm.tap()
+    try await capture("21b-dreams-applied", after: [identified("dreamsApplyReceipt", in: app)])
+  }
+
+  func testDreamsCaughtUp() async throws {
+    let peer = InteractionPeer()
+    await peer.history(
+      .init(
+        continuation: false, entryId: "dr-2", finalChunk: true, role: .final,
+        text: "Nothing new from last night's dream run."))
+    await peer.serveDreams(
+      summaries: Self.dreamSummaries.filter { $0.proposalStatus != .pending },
+      details: [Self.dreamDetail])
+    let app = try await launch([peer])
+    app.buttons["Connection"].tap()
+    let link = app.buttons["dreamsLink"]
+    XCTAssertTrue(link.waitForExistence(timeout: 10), app.debugDescription)
+    try await capture("19d-dreams-entry-connection-caught-up", after: [link])
+    link.tap()
+    try await capture(
+      "19e-dreams-list-caught-up", after: [app.buttons["dreamsRunRow:2026-12-12T02-00-00Z"]])
+    back(from: "Dreams", app: app)
+    app.buttons["dismissConnection"].tap()
+    try await capture(
+      "19c-dreams-entry-chat-caught-up", after: [text(beginning: "Nothing new", in: app)])
   }
 
   func testJobsAndWork() async throws {
@@ -397,11 +436,14 @@ final class ScreenshotTourTests: XCTestCase {
     // A detail with no listed run advertises Dreams while the list stays empty.
     await peer.serveDreams(summaries: [], details: [Self.dreamDetail])
     let app = try await launch([peer])
+    try await capture(
+      "s05a-dreams-entry-chat-none", after: [app.textViews["Message the coordinator"]])
     app.buttons["Connection"].tap()
-    let link = app.buttons["dreamsControlsLink"]
+    let link = app.buttons["dreamsLink"]
     XCTAssertTrue(link.waitForExistence(timeout: 10), app.debugDescription)
+    try await capture("s05b-dreams-entry-connection-none", after: [link])
     link.tap()
-    try await capture("s05-dreams-empty", after: [app.staticTexts["No Dreams runs yet"]])
+    try await capture("s05-dreams-empty", after: [app.staticTexts["No dreams yet"]])
   }
 
   func testStressNoJobs() async throws {
@@ -520,6 +562,10 @@ final class ScreenshotTourTests: XCTestCase {
 
   private func text(beginning prefix: String, in app: XCUIApplication) -> XCUIElement {
     app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch
+  }
+
+  private func identified(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+    app.descendants(matching: .any).matching(identifier: identifier).firstMatch
   }
 
   private func text(containing part: String, in app: XCUIApplication) -> XCUIElement {
