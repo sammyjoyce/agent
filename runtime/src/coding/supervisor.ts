@@ -1,0 +1,180 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { defineTask, type ConversationId, type NextTaskState, type Registry, type RunningTask, type Tx } from "@earendil-works/pi-durable";
+import type { CodingAssignment } from "../generated/CodingAssignment.js";
+import type { CodingCheckpoint } from "../generated/CodingCheckpoint.js";
+import type { CodingParent } from "../generated/CodingParent.js";
+import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
+import type { TaskStore } from "../tasks.js";
+import { seedMember } from "./admission.js";
+import { codingChanged } from "./facts.js";
+import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
+
+const backstop = 600_000;
+const maxArms = 256;
+const memoBytes = 64 * 1024;
+const nextSignalMemoReserve = 256;
+const retired = { status: "terminal", outcome: { status: "completed", result: null } } as const;
+
+type Running = RunningTask<CodingSupervisorInput, CodingCheckpoint, null>;
+type Next = NextTaskState<CodingCheckpoint, null>;
+
+async function currentIn(tx: Tx, task: Running): Promise<CodingAssignment | undefined> {
+  const input = parseCoding("input", task.input);
+  parseCoding("checkpoint", task.state.checkpoint);
+  const assignment = await assignmentIn(tx, input.assignmentId);
+  return assignment.supervisorGeneration === input.supervisorGeneration && assignment.route.type === "current" &&
+    assignment.route.taskId === task.id ? assignment : undefined;
+}
+
+async function parentIn(tx: Tx, tasks: TaskStore, assignment: CodingAssignment, conversationId: ConversationId): Promise<CodingParent> {
+  const saved = await tasks.codingIn(tx, assignment.parentId);
+  if (!saved || saved.conversationId !== conversationId || !saved.parent.assignments.slice(0, saved.parent.seeded).some(item => item.id === assignment.id)) {
+    throw new CodingError("Missing coding membership");
+  }
+  return saved.parent;
+}
+
+async function parkingObservationDigest(tx: Tx, parent: CodingParent, assignment: CodingAssignment): Promise<string> {
+  const member = parent.assignments.find(item => item.id === assignment.id);
+  if (!member || codingDigest(member.claimKeys) !== codingDigest(assignment.claimKeys)) throw new CodingError("Missing coding claim links");
+  const operations = [];
+  for (const key of assignment.operationKeys) {
+    const operation = parseCoding("operation", await codingOperations.valueIn(tx, key));
+    if (operation.key !== key || key !== operationKey(operation) || operation.assignmentId !== assignment.id ||
+        operation.coordinator !== parent.cause.coordinator) throw new CodingError("Unrelated coding operation");
+    operations.push(codingDigest(operation));
+  }
+  const claims = [];
+  for (const key of assignment.claimKeys) {
+    const { claim } = await reservationIn(tx, assignment, key);
+    claims.push([key, claim.revision]);
+  }
+  const edges = [];
+  for (const edge of member.spec.prerequisites) {
+    const index = parent.assignments.findIndex(item => item.spec.slot === edge.producer);
+    const producer = parent.assignments[index];
+    if (!producer) throw new CodingError("Missing coding prerequisite");
+    if (index >= parent.seeded) continue;
+    const saved = await assignmentIn(tx, producer.id);
+    edges.push([producer.id, saved.revision, saved.factRev, saved.proofRefs, saved.desired]);
+  }
+  return codingDigest([parent.revision, parent.activation, parent.grantRef, parent.budgetRef, parent.stopped, parent.seeded,
+    assignment.revision, assignment.writerGeneration, assignment.desired, assignment.factRev, claims, edges, operations]);
+}
+
+async function replace(tx: Tx, task: ReconcileTask, conversationId: ConversationId, assignment: CodingAssignment): Promise<void> {
+  const supervisorGeneration = assignment.supervisorGeneration + 1;
+  const taskId = await tx.createTask(task, { assignmentId: assignment.id, supervisorGeneration }, {
+    ownership: { kind: "conversation" }, conversationId, background: true,
+  });
+  assignment.supervisorGeneration = supervisorGeneration;
+  assignment.route = { type: "current", taskId, ordinal: 0 };
+}
+
+/** Repair of a proved Pi abort retains drain intent, outstanding facts and all exclusions. */
+export async function recoverAborted(tasks: TaskStore, task: ReconcileTask, id: string, expectedGeneration: number): Promise<boolean> {
+  const recovered = await tasks.session.commit(async tx => {
+    const assignment = await assignmentIn(tx, id);
+    if (assignment.supervisorGeneration !== expectedGeneration || assignment.route.type !== "aborted") return false;
+    const previous = await tx.task(piTaskId(assignment.route.previousTaskId));
+    if (previous?.kind !== codingKind || previous.version !== 1 || previous.state.status !== "terminal" || previous.state.outcome.status !== "aborted") return false;
+    const input = parseCoding("input", previous.input);
+    if (input.assignmentId !== id || input.supervisorGeneration !== expectedGeneration) return false;
+    await parentIn(tx, tasks, assignment, previous.conversationId);
+    await replace(tx, task, previous.conversationId, assignment);
+    return true;
+  }, BACKGROUND_CONTEXT);
+  if (recovered) tasks.session.resume();
+  return recovered;
+}
+
+function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingParent, now: number): Next {
+  const route = assignment.route;
+  if (route.type !== "current") return retired;
+  const last = assignment.lastCompleteInspection;
+  const full = last === undefined || now < last || now >= last + backstop ? now : last;
+  assignment.lastCompleteInspection = full;
+  let until = full + backstop;
+  const deadline = parent.assignments.find(item => item.id === assignment.id)?.spec.deadline;
+  if (deadline !== undefined && deadline > now) until = Math.min(until, deadline);
+  for (const fact of assignment.facts) {
+    if (fact.deadline !== undefined && fact.deadline > now) until = Math.min(until, fact.deadline);
+  }
+  assignment.processedRev = assignment.factRev;
+  route.arm = assignment.supervisorGeneration + ":" + ++route.ordinal;
+  return { status: "sleeping", checkpoint: { phase: "inspect", seeded: parent.seeded }, signals: [codingChanged.key(route.arm)], until };
+}
+
+/** Install on the existing Harness registry, before notifications or any scheduling entry. */
+export function installCodingSupervisor(registry: Registry, tasks: TaskStore, ready?: (signal: AbortSignal) => Promise<void>): ReconcileTask {
+  const definition: ReconcileTask = defineTask<CodingSupervisorInput, CodingCheckpoint, null>({
+    name: codingKind, version: 1, initial: () => ({ phase: "inspect", seeded: 0 }),
+    phases: {
+      inspect: async (task, runtime, context) => {
+        await ready?.(runtime.signal);
+        runtime.signal.throwIfAborted();
+        const wake = task.state.wake;
+        if (wake?.reason === "signal") {
+          const hint = await runtime.readSignal(codingChanged, wake.key, context);
+          if (wake.signal !== codingChanged.name || hint?.kind !== "value" || !Number.isSafeInteger(hint.value.revision) || hint.value.revision < 1) {
+            throw new CodingError("Invalid coding supervisor wake");
+          }
+        }
+        await runtime.commit(async tx => {
+          const assignment = await currentIn(tx, task);
+          if (!assignment || assignment.route.type !== "current") return retired;
+          const parent = await parentIn(tx, tasks, assignment, task.conversationId);
+          const route = assignment.route;
+          if (route.arm !== undefined) {
+            if ((wake?.reason !== "expired" && (wake?.reason !== "signal" || wake.key !== route.arm)) ||
+                route.arm !== assignment.supervisorGeneration + ":" + route.ordinal) throw new CodingError("Stale coding supervisor wake");
+            delete route.arm;
+          }
+          const next = parent.assignments[parent.seeded];
+          if (next && parent.assignments[0]?.id === assignment.id && !parent.stopped && assignment.desired === "inspect") {
+            await seedMember(tx, definition, task.conversationId, parent, next);
+            parent.seeded++;
+            return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
+          }
+          const observed = await parkingObservationDigest(tx, parent, assignment);
+          return { status: "running", checkpoint: { phase: "park", observed } };
+        }, context);
+      },
+      park: async (task, runtime, context) => {
+        await ready?.(runtime.signal);
+        runtime.signal.throwIfAborted();
+        await runtime.commit(async tx => {
+          const assignment = await currentIn(tx, task);
+          if (!assignment || assignment.route.type !== "current") return retired;
+          const parent = await parentIn(tx, tasks, assignment, task.conversationId);
+          if (await parkingObservationDigest(tx, parent, assignment) !== task.state.checkpoint.observed) {
+            return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
+          }
+          if (assignment.route.ordinal >= maxArms || Buffer.byteLength(JSON.stringify(task.memos ?? {})) + nextSignalMemoReserve > memoBytes) {
+            await replace(tx, definition, task.conversationId, assignment);
+            return { status: "running", checkpoint: { phase: "retire" } };
+          }
+          return armAfterLocalInspection(assignment, parent, runtime.now());
+        }, context);
+      },
+      retire: async (task, runtime, context) => {
+        await runtime.commit(async tx => {
+          if (await currentIn(tx, task)) throw new CodingError("Cannot retire the current coding supervisor");
+          return retired;
+        }, context);
+      },
+    },
+    abort: async (task, runtime, context) => {
+      await runtime.commit(async tx => {
+        const assignment = await currentIn(tx, task);
+        if (assignment) {
+          assignment.route = { type: "aborted", previousTaskId: task.id };
+          assignment.desired = "drain";
+        }
+        return { status: "terminal", outcome: { status: "aborted" } };
+      }, context);
+    },
+  });
+  registry.install({ name: "coding", tasks: [definition] });
+  return definition;
+}

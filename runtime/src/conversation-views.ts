@@ -122,7 +122,7 @@ export class ConversationViews {
       return;
     }
     const imported = await app.histories.byConversation(command.conversation_id);
-    let task = summary.task_id === null ? undefined : await app.tasks.get(summary.task_id);
+    let task = summary.task_id === null ? undefined : await app.tasks.get(summary.task_id, "native");
     if (task === undefined && imported !== undefined) {
       task = await app.tasks.adopt(summary.conversation_id, { id: randomUUID(), outcome: "Continue this saved conversation",
         evidence: await app.tasks.readConversation(summary.conversation_id, 24_000), model: await app.inference.peek(conversation, await app.environment.model(null)) });

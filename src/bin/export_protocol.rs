@@ -36,6 +36,11 @@ fn main() -> Result<()> {
     agent_cli::background::BackgroundCheckpoint::export_all(&config)?;
     TaskOutcome::export_all(&config)?;
     protocol::GoalVerification::export_all(&config)?;
+    protocol::coding_storage::CodingStorage::export_all(&config)?;
+    fs::write(
+        output.join("coding-storage.schema.json"),
+        serde_json::to_string_pretty(&schema_for!(protocol::coding_storage::CodingStorage))?,
+    )?;
     DelegationDecision::export_all(&config)?;
     AllocationDecision::export_all(&config)?;
     HistoryImportBatch::export_all(&config)?;

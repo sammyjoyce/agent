@@ -49,7 +49,7 @@ export class ResourceStore {
     }, BACKGROUND_CONTEXT);
   }
   async allocate(request: WorktreeAllocation, call: HostCall): Promise<ResourceRecord> {
-    await this.tasks.get(request.task_id);
+    await this.tasks.get(request.task_id, "native");
     const created = await this.session.commit(async (tx) => {
       const resources = await tx.doc(Resources);
       const previous = resources.resources.find((item) => item.record.id === request.allocation_id);

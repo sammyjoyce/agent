@@ -18,9 +18,10 @@ import type { ModelQueue } from "./fixtures/coordinator-runtime.js";
 
 const FIXTURE_HOST_ID = "11111111-1111-4111-8111-111111111111";
 
-export async function openBridgeHarness(t: TestContext, queue: ModelQueue) {
+export async function openBridgeHarness(t: TestContext, queue: ModelQueue, seed?: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), "agent-bridge-"));
   await chmod(directory, 0o700);
+  await seed?.(directory);
   const queuePath = join(directory, "responses.json");
   await writeFile(queuePath, JSON.stringify(queue));
 

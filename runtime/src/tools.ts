@@ -453,7 +453,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
             ...(deliveryConversationId === undefined ? {} : { delivery_conversation_id: deliveryConversationId }),
           });
           action = "create";
-        } else task = await tasks.get(args.task_id);
+        } else task = await tasks.get(args.task_id, "native");
         if (task.model === null) { await tasks.selection(task.id, execution.model ?? DEFAULT_MODEL); task = await tasks.get(task.id); }
         const known = task.worker.state === "bound" || task.worker.state === "resuming" || task.worker.state === "resume_uncertain" ? task.worker : undefined;
         if (known !== undefined && args.cwd !== undefined && args.cwd !== known.host.cwd) {
@@ -485,7 +485,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
     async execute(args, api, context) {
       const execution = executions.get(api.conversationId.toString());
       const sender = await executions.sender(tasks, api.conversationId.toString());
-      const task = await tasks.get(args.task_id);
+      const task = await tasks.get(args.task_id, "native");
       if (sender.type === "task" && sender.task_id === task.id) throw new TaskError("Use this task's existing child-agent tools");
       if (execution.role === "triage" || execution.role === "worker") await tasks.admitAutonomousDispatch(task);
       else await tasks.resetBudgetSlice(task);

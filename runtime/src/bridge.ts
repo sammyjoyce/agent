@@ -18,6 +18,7 @@ import { ChatGptAuth } from "./auth.js";
 import { validRequest, validEvent, validApnsConfig, errorEvent, invalidHostReply, protocolLines, ModelTurnError } from "./protocol.js";
 import { nativeConversationId, TaskError, TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
 import { TaskBudgetController } from "./task_budget.js";
+import { installCodingSupervisor } from "./coding/supervisor.js";
 import { readTaskGraph, watchTaskGraph } from "./task-graph.js";
 import { HistoryStore } from "./history.js";
 import { HistoryImports } from "./importer.js";
@@ -217,6 +218,7 @@ async function openApplication(): Promise<Application> {
   const sidechats = new SidechatStore(harness);
   const notifications = new Notifications(harness, registry, notificationConfig(), undefined, effectGate(ownership), sidechats);
   const tasks = new TaskStore(harness, inference);
+  installCodingSupervisor(registry, tasks, waitForBackground);
   const taskBudget = new TaskBudgetController(harness, tasks);
   tasks.useTaskBudget(taskBudget);
   const taskBudgetExtension = taskBudget.extension();
@@ -990,7 +992,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "notifications": emit(id, { type: "notifications", status: await (await app()).notifications.request(command.request) }); break;
       case "task_input": {
         const application = await app();
-        const task = await application.tasks.get(command.task_id);
+        const task = await application.tasks.get(command.task_id, "native");
         await conversationViews.input({ type: "conversation_input", conversation_id: task.conversation_id,
           input_id: command.input_id, input: command.input, mode: command.mode, ...(command.origin === undefined ? {} : { origin: command.origin }) },
         (operation) => hostRequests.call(id, operation), (event) => emit(id, event),
@@ -1104,7 +1106,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "open_conversation": {
         const application = await app(); const { tasks, environment } = application;
         const imported = await tasks.saved(command.conversation_id);
-        let task = (await tasks.list()).find((task) => task.conversation_id === command.conversation_id);
+        let task = (await tasks.list("native")).find((task) => task.conversation_id === command.conversation_id);
         if (task === undefined && imported !== undefined) task = await tasks.adopt(command.conversation_id, {
           id: randomUUID(), outcome: "Continue this historical conversation", evidence: await tasks.readConversation(command.conversation_id, 24_000), model: await environment.model(null),
         });
