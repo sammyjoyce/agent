@@ -1,4 +1,5 @@
 //! Private session data. None of these types are part of a client task response.
+use super::coding::EffectTarget;
 use crate::jobs::UtcMillis;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -346,6 +347,19 @@ pub struct CodingDispatch {
     pub updated_at: UtcMillis,
     pub receipt_refs: Vec<String>,
     pub verification_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub counter: Option<CodingCounterBinding>,
+}
+
+/// The original receipt subject, including the issuing route. Never store a redeemable nonce.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingCounterBinding {
+    pub target: EffectTarget,
+    pub activation: u32,
+    pub receiver_boot: uuid::Uuid,
+    pub expires_at: UtcMillis,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -359,6 +373,7 @@ pub struct CodingSupervisorInput {
 #[serde(tag = "phase", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CodingCheckpoint {
     Inspect { seeded: u32 },
+    Act { key: String, observed: String },
     Park { observed: String },
     Retire,
 }

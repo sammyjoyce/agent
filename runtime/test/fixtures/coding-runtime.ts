@@ -8,6 +8,8 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { admitCoding } from "../../src/coding/admission.js";
 import { codingAssignments, codingKind, parseCoding, piTaskId } from "../../src/coding/records.js";
 import { CodingAuthority } from "../../src/coding/authority.js";
+import type { CounterAccess } from "../../src/coding/counter.js";
+import type { TaskStore } from "../../src/tasks.js";
 import type { CodingRequest } from "../../src/generated/CodingRequest.js";
 import type { CodingSpec } from "../../src/generated/CodingSpec.js";
 import { ConversationModels } from "../../src/models.js";
@@ -28,15 +30,17 @@ export function fact(assignmentId: string, sequence: number) {
   return { assignmentId, sequence, producer, evidenceRef: "evidence-" + sequence, writerGeneration: 1 };
 }
 
-export async function openCoding(directory: string, clock = new FakeClock(), ready?: (signal: AbortSignal) => Promise<void>, registry = createRegistry()) {
+export async function openCoding(directory: string, clock = new FakeClock(), ready?: (signal: AbortSignal) => Promise<void>, registry = createRegistry(),
+  counter?: (tasks: TaskStore) => CounterAccess, wrap?: (storage: SqliteStorage) => SqliteStorage) {
   const database = await openConversationDatabase(join(directory, "session.sqlite"));
   const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 });
   const models = createModels(); models.setProvider(faux.provider);
   const reports: unknown[] = [];
-  const { harness: session, tasks, authority } = await CodingAuthority.open(directory, await SqliteStorage.open(database), {
+  const storage = await SqliteStorage.open(database);
+  const { harness: session, tasks, authority } = await CodingAuthority.open(directory, wrap?.(storage) ?? storage, {
     models, registry, identity: { attribution: null }, now: clock.now, setTimer: clock.setTimer,
     onReport: ({ error }) => { reports.push(error); },
-  }, new ConversationModels(models), ready ?? (async () => {}));
+  }, new ConversationModels(models), ready ?? (async () => {}), counter);
   async function parent(id: string) {
     const value = await session.commit(async tx => JSON.stringify((await tasks.codingIn(tx, id))?.parent), context);
     assert.ok(value);

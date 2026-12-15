@@ -89,7 +89,7 @@ test("deployment roles filter inventory, probes, fallback and registered reads b
   const controller = new AbortController();
   const machine: MachineSnapshot = { observed_at_ms: 100, os: "linux", architecture: "x86_64", logical_cpus: 4,
     memory_total_bytes: 65536, memory_available_bytes: null, load_average: null, tailscale_ip: null };
-  const restricted = { ...laptop, machine, capabilities: { coding_version: 1, coding_endpoint: route.endpoint,
+  const restricted = { ...laptop, machine, capabilities: { counter_version: 1, coding_version: 1, coding_endpoint: route.endpoint,
     browser: false, browser_user_tabs: false, browser_screenshots: false, browser_profiles: false, resume_agent: false } };
   const forbidden = { ...restricted, name: "other", host_id: randomUUID() };
   const signals: string[] = [];
@@ -147,7 +147,11 @@ test("deployment roles filter inventory, probes, fallback and registered reads b
     const { environment: env } = reopened;
     env.setConnected([laptop.host_id], { general_host_ids: [laptop.host_id], coding: [route] });
     assert.equal(await env.coding.describe(laptop.host_id, "apple", attempts, controller.signal), undefined);
-    assert.equal((await env.environment()).nodes[0]?.capabilities?.coding_version, undefined);
+    const saved = (await env.environment()).nodes.find(node => node.host_id === laptop.host_id);
+    assert.ok(saved?.capabilities);
+    assert.equal(saved.capabilities.coding_version, undefined);
+    assert.equal(saved.capabilities.coding_endpoint, undefined);
+    assert.equal(saved.capabilities.counter_version, undefined);
   } finally { await reopened.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 

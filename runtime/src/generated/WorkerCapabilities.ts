@@ -6,4 +6,4 @@ export type WorkerCapabilities = { resume_agent: boolean, browser: boolean, brow
  * Selects named Chrome profiles. A worker without it would connect to
  * its default profile, which belongs to another account.
  */
-browser_profiles: boolean, coding_version?: number, coding_endpoint?: CodingEndpoint, };
+browser_profiles: boolean, coding_version?: number, coding_endpoint?: CodingEndpoint, counter_version?: number, };

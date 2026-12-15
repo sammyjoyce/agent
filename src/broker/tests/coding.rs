@@ -1,3 +1,5 @@
+mod counter;
+
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use tokio::{io::BufReader, sync::watch, time::timeout};

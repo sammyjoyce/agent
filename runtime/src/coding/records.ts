@@ -33,7 +33,8 @@ export function parseCoding<K extends keyof CodingStorage>(kind: K, value: unkno
   if (!validCoding(kind, value) || ("version" in value && value.version !== 1)) {
     throw new CodingError(`Unsupported or malformed coding ${kind}`);
   }
-  const json = JSON.stringify(value, (_key, field: unknown) => {
+  const json = JSON.stringify(value, (key, field: unknown) => {
+    if (kind === "operation" && key === "owner_epoch" && field === null) return null;
     if (field === null || field === undefined || (typeof field === "number" && (!Number.isSafeInteger(field) || field < 0)) ||
         (typeof field === "string" && (!field.trim() || field.includes("\0"))) || (Array.isArray(field) && field.length > 128)) {
       throw new CodingError(`Invalid coding ${kind} field`);

@@ -13,6 +13,7 @@ import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import { PartitionedRecords } from "../partitioned-records.js";
 import { nativeConversationId } from "../tasks.js";
 import { claimKey, codingTaskId } from "./admission.js";
+import { counterBindingMatches } from "./counter.js";
 import { codingChanged, codingRevision } from "./facts.js";
 import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, type ReconcileTask } from "./records.js";
 import { installCodingSupervisor } from "./supervisor.js";
@@ -192,7 +193,8 @@ function checkOperations({ assignments, operations, parents }: Inventory, hold: 
     if (!operation.ordinals.length) hold("pending_operation", "operation", key);
     const dispatches = new Set<string>();
     for (const [index, dispatch] of operation.ordinals.entries()) {
-      if (dispatch.ordinal !== index + 1 || dispatches.has(dispatch.dispatchId) || !dispatch.writerGeneration ||
+      if (((dispatch.counter || operation.slot === "counter") && !counterBindingMatches(operation, dispatch)) ||
+          dispatch.ordinal !== index + 1 || dispatches.has(dispatch.dispatchId) || !dispatch.writerGeneration ||
           (assignment && dispatch.writerGeneration > assignment.writerGeneration) || dispatch.updatedAt < dispatch.createdAt) {
         hold("incomplete_history", "operation", key);
       }
@@ -286,6 +288,7 @@ async function checkSupervisors(storage: Storage, { assignments, parents }: Inve
     if (!terminal) {
       checkSignals(task, generation, current ? assignment : undefined, hold);
       if ((checkpoint?.phase === "inspect" && owner && checkpoint.seeded > owner.parent.seeded) ||
+          (checkpoint?.phase === "act" && (!digest.test(checkpoint.key) || !digest.test(checkpoint.observed) || !assignment?.operationKeys.includes(checkpoint.key))) ||
           (checkpoint?.phase === "park" && !digest.test(checkpoint.observed)) ||
           (state.status === "sleeping" && checkpoint?.phase !== "inspect")) hold("incomplete_history", "checkpoint", task.id);
     }

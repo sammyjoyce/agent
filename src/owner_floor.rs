@@ -91,7 +91,19 @@ impl fmt::Display for BelowFloor {
 
 impl std::error::Error for BelowFloor {}
 
+impl crate::broker::counter::CounterFloor for OwnerFloor {
+    fn permits(&self, coordinator: CoordinatorId, epoch: Option<OwnerEpoch>) -> bool {
+        self.check(OwnerLink::Identified { coordinator, epoch })
+            .is_ok()
+    }
+}
+
 impl OwnerFloor {
+    #[cfg(test)]
+    pub(crate) fn isolated(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
     /// The floors under this user's local data directory.
     pub fn for_user() -> Result<Self> {
         let data = dirs::data_local_dir()

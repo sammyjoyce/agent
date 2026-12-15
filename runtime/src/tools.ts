@@ -123,13 +123,20 @@ export class HostRequests {
    */
   constructor(private readonly emit: (request: number, call: string, command: HostCommand) => void,
     private readonly cancel: (request: number, call: string) => void = () => {}, private readonly gate?: OwnerGate) {}
-  async call(request: number, command: HostCommand, signal?: AbortSignal): Promise<HostResult> {
+  async call(request: number, command: HostCommand, signal?: AbortSignal, beforeEmit?: () => void): Promise<HostResult> {
     this.admit(request, signal);
+    let operation = command;
+    while (operation.type === "on_node") operation = operation.command;
+    if ((operation.type === "prepare" || operation.type === "apply" || operation.type === "inspect_effect") &&
+        (!beforeEmit || command.type !== "on_node" || command.command !== operation)) {
+      throw new TaskError("Counter dispatch requires a supervisor and one registered node");
+    }
     if (this.gate !== undefined) {
       await this.approved(this.gate, request, signal);
       this.admit(request, signal);
     }
-    return this.dispatch(request, command, signal);
+    beforeEmit?.();
+    return this.dispatch(request, command, operation, signal);
   }
   private admit(request: number, signal: AbortSignal | undefined): void {
     if (signal?.aborted) throw new TaskError("This actor stopped before the host operation started");
@@ -150,13 +157,11 @@ export class HostRequests {
     for (const [ended, owner] of this.gateWaitAbortsByRequest) if (owner === request) ended.abort(reason);
   }
   /** The timeout and the pending entry start here, when the frame is emitted, and not while the call waits at the gate. */
-  private dispatch(request: number, command: HostCommand, signal: AbortSignal | undefined): Promise<HostResult> {
+  private dispatch(request: number, command: HostCommand, operation: HostCommand, signal: AbortSignal | undefined): Promise<HostResult> {
     const call = randomUUID();
     return new Promise<HostResult>((resolve, reject) => {
       const aborted = () => this.cancelCall(call);
       const dispose = () => signal?.removeEventListener("abort", aborted);
-      let operation = command;
-      while (operation.type === "on_node") operation = operation.command;
       const timeout = operation.type === "exec" ? operation.timeout_seconds * 1000 + 10_000
         : operation.type === "observe" && operation.cursor !== null ? 610_000
         : operation.type === "browser" ? 170_000
@@ -168,7 +173,8 @@ export class HostRequests {
         this.pending.delete(call); dispose();
         reject(new TaskError("The execution client did not confirm the operation; inspect its state before retrying"));
       }, timeout);
-      const cancelReason = operation.type === "observe" || operation.type === "describe" ? "Coding observation was interrupted"
+      const cancelReason = operation.type === "observe" || operation.type === "describe" || operation.type === "prepare" ||
+        operation.type === "inspect_effect" ? "Coding observation was interrupted"
         : operation.type === "embed" ? "History embedding was interrupted"
         : operation.type === "read_file" ? "File read was interrupted" : undefined;
       this.pending.set(call, { request, resolve, reject, timer, cancelled: false, ...(cancelReason === undefined ? {} : { cancelReason }), dispose });

@@ -19,8 +19,8 @@ use crate::{
     config::NodePolicy,
     host::until_cancelled,
     protocol::coding::{
-        CodingRoute, Invalidation, ObservationSubscription, ObservationUpdate, VERSION,
-        WorkerObservation,
+        CodingRoute, EffectTarget, Invalidation, ObservationSubscription, ObservationUpdate,
+        VERSION, WorkerObservation,
     },
     protocol::{AgentNode, HostCommand, HostResult, RuntimeEventKind},
     runtime::FrameReader,
@@ -155,6 +155,17 @@ impl Reader {
             capacity: Arc::new(Semaphore::new(PER_NODE)),
             closed: watch::channel(()).0,
         }))
+    }
+
+    pub(crate) fn bind_counter(
+        &self,
+        grant: &EffectTarget,
+        connection_id: Uuid,
+    ) -> Option<EffectTarget> {
+        if self.route.connection_id != connection_id {
+            return None;
+        }
+        grant.bound_to(&self.route)
     }
 
     pub fn cancel(&self, subscription: ObservationSubscription) {

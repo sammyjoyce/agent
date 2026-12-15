@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub const VERSION: u16 = 1;
+pub const COUNTER_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +46,73 @@ pub struct CodingRoute {
     pub coordinator_id: CoordinatorId,
     #[schemars(with = "Option<u64>")]
     pub owner_epoch: Option<OwnerEpoch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectAction {
+    Counter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct EffectTarget {
+    pub route: CodingRoute,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub assignment_id: Sha256Hex,
+    pub writer_generation: u32,
+    pub attempt_id: Uuid,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub key: Sha256Hex,
+    pub ordinal: u32,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub grant_digest: Sha256Hex,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub payload_digest: Sha256Hex,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub preconditions_digest: Sha256Hex,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub target_digest: Sha256Hex,
+    pub expected_revision: u32,
+    pub action: EffectAction,
+}
+
+impl EffectTarget {
+    pub(crate) fn bound_to(&self, route: &CodingRoute) -> Option<Self> {
+        let mut bound = self.clone();
+        bound.route.connection_id = route.connection_id;
+        (bound.route == *route
+            && self.writer_generation != 0
+            && !self.attempt_id.is_nil()
+            && self.ordinal != 0
+            && self.expected_revision != 0)
+            .then_some(bound)
+    }
+
+    pub(crate) fn same_dispatch(&self, other: &Self) -> bool {
+        self.bound_to(&other.route).as_ref() == Some(other)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct EffectChallenge {
+    pub target: EffectTarget,
+    pub nonce: Uuid,
+    pub receiver_boot: Uuid,
+    #[ts(type = "number")]
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct EffectReceipt {
+    pub target: EffectTarget,
+    pub receiver_boot: Uuid,
+    /// SHA-256 of the canonical lowercase hyphenated nonce, in UTF-8.
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub challenge_digest: Sha256Hex,
+    pub receipt_id: Uuid,
 }
 
 /// An in-memory projection from trusted policy, never from the stored registry.
