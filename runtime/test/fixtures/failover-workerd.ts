@@ -1,8 +1,8 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,22 +29,12 @@ const MISSING_WRANGLER = "wrangler is not on PATH. Run the failover tests inside
  * Runs wrangler as the leader of its own process group, beside a watcher that
  * kills the group when this test process's end of stdin closes. A runner that
  * kills the test process with a signal then leaves no workerd behind.
+ * File descriptor 3 carries Wrangler's IPC messages.
  */
 const GROUP_WITH_WATCHER = `command -v wrangler >/dev/null || exit 127
-exec 3<&0
-{ read -r _ <&3; kill -KILL -- -$$; } &
-exec wrangler "$@" </dev/null 3<&-`;
-
-async function freePort(): Promise<number> {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  server.close();
-  await once(server, "close");
-  if (address === null || typeof address === "string") throw new Error("A loopback listener reported no port");
-  return address.port;
-}
+exec 4<&0
+{ read -r _ <&4; kill -KILL -- -$$; } &
+exec wrangler "$@" </dev/null 4<&-`;
 
 /**
  * Signals a process group and says whether any member was still there. macOS
@@ -93,47 +83,60 @@ export async function startAuthority(options: {
   const credentials = options.grants.map((grant) => ({ ...grant, token: randomBytes(32).toString("hex") }));
   const secret = JSON.stringify(credentials.map(({ coordinator, holder, token }) =>
     ({ coordinator, holder, token_sha256: createHash("sha256").update(token).digest("hex") })));
-  const port = await freePort();
-  const url = `http://127.0.0.1:${port}`;
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("CLOUDFLARE_") && !name.startsWith("CF_")));
   Object.assign(env, { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), WRANGLER_SEND_METRICS: "false",
     WRANGLER_HIDE_BANNER: "true", CLOUDFLARE_CF_FETCH_ENABLED: "false" });
 
   let group: number | undefined;
+  let boundUrl: string;
 
-  async function launch(): Promise<void> {
+  async function launch(): Promise<string> {
     const vars = [`AUTHORITY_CREDENTIALS:${secret}`];
     if (options.maxDatabaseBytes !== undefined) vars.push(`AUTHORITY_MAX_DATABASE_BYTES:${options.maxDatabaseBytes}`);
     if (options.trimBatchRows !== undefined) vars.push(`AUTHORITY_TRIM_BATCH_ROWS:${options.trimBatchRows}`);
     const started = spawn("bash", ["-c", GROUP_WITH_WATCHER, "wrangler", "dev", "--local", "--config", join(directory, "wrangler.json"),
-      "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()),
+      "--ip", "127.0.0.1", "--port", "0", "--inspector-port", "0",
       "--persist-to", join(directory, "state"), "--show-interactive-dev-session=false", "--log-level", "warn",
-      ...vars.flatMap((entry) => ["--var", entry])], { cwd: directory, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+      ...vars.flatMap((entry) => ["--var", entry])], { cwd: directory, env, detached: true, stdio: ["pipe", "pipe", "pipe", "ipc"] });
     group = started.pid;
     let output = "";
     const collect = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-20_000); };
     started.stdout?.on("data", collect);
     started.stderr?.on("data", collect);
-    const failed = new Promise<Error>((resolve) => {
-      started.once("error", resolve);
-      started.once("exit", (code, signal) =>
-        resolve(new Error(code === 127 ? MISSING_WRANGLER : `wrangler dev exited (${code ?? signal}) before it answered:\n${output}`)));
-    });
-    const settled = new AbortController();
-    const answered = (async (): Promise<Error | undefined> => {
-      const deadline = Date.now() + 90_000;
-      while (!settled.signal.aborted) {
-        if (await fetch(url, { signal: AbortSignal.any([settled.signal, AbortSignal.timeout(1_000)]) }).then(() => true, () => false)) return undefined;
-        if (Date.now() > deadline) return new Error(`wrangler dev did not answer on ${url} within 90 s:\n${output}`);
+    const startup = new AbortController();
+    const timer = setTimeout(() => startup.abort(new Error(`wrangler dev did not answer within 90 s:\n${output}`)), 90_000);
+    started.once("error", (error) => startup.abort(error));
+    started.once("exit", (code, signal) => startup.abort(new Error(code === 127 ? MISSING_WRANGLER :
+      `wrangler dev exited (${code ?? signal}) before it answered:\n${output}`)));
+    try {
+      // Wrangler reports the port its proxy actually bound.
+      const [message] = await once(started, "message", { signal: startup.signal });
+      const ready = JSON.parse(message);
+      assert.equal(ready.event, "DEV_SERVER_READY");
+      assert.equal(ready.ip, "127.0.0.1");
+      assert.ok(Number.isInteger(ready.port) && ready.port > 0 && ready.port <= 65535);
+      const url = `http://127.0.0.1:${ready.port}`;
+      for (;;) {
+        startup.signal.throwIfAborted();
+        const signal = AbortSignal.any([startup.signal, AbortSignal.timeout(1_000)]);
+        const response = await fetch(url, { signal, redirect: "manual" }).catch(() => undefined);
+        if (response !== undefined) {
+          assert.equal(response.status, 400, `Unexpected response from ${url}`);
+          try {
+            assert.deepEqual(await response.json(), { error: "The path is not one the authority serves." });
+            return url;
+          } catch (error) {
+            if (error !== signal.reason) throw error;
+          }
+        }
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
-      return undefined;
-    })();
-    const failure = await Promise.race([answered, failed]);
-    settled.abort();
-    if (failure !== undefined) {
+    } catch (error) {
+      const failure = startup.signal.reason ?? error;
       await halt();
       throw failure;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -143,7 +146,7 @@ export async function startAuthority(options: {
 
   let stopped = false;
   const authority: LocalAuthority = {
-    url,
+    get url() { return boundUrl; },
     credentials,
     async stop() {
       if (stopped) return;
@@ -153,10 +156,10 @@ export async function startAuthority(options: {
     },
     async restart() {
       await halt();
-      await launch();
+      boundUrl = await launch();
     },
   };
   options.context.after(() => authority.stop());
-  await launch();
+  boundUrl = await launch();
   return authority;
 }
