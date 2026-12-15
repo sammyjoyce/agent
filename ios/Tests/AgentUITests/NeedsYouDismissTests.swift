@@ -202,6 +202,18 @@ final class NeedsYouDismissTests: XCTestCase {
     XCTAssertEqual(sent.map(\.waits), [[since(fresh)]])
   }
 
+  func testPartialListOffersIndividualDismissalButNotClearAll() async throws {
+    let older = Self.request("o1", "Review the lease", age: 9 * Self.day, stale: true)
+    let (app, _) = try await launch([older]) { peer in
+      await peer.serveActiveWork(
+        .init(conversations: [], nodes: [], omitted: 0, omittedWork: 1, work: [older]))
+    }
+    openSheet(app)
+    XCTAssertTrue(app.staticTexts["activeWorkPartialList"].waitForExistence(timeout: 5))
+    XCTAssertTrue(element("activeWorkDismiss", "o1", in: app).exists)
+    XCTAssertFalse(app.buttons["activeWorkClearOlder"].exists)
+  }
+
   func testClearAllDismissesExactlyTheOlderRequests() async throws {
     let fresh = [
       Self.request("f1", "Approve canary window", age: 15 * Self.minute, stale: false),

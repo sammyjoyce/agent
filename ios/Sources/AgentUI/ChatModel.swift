@@ -323,6 +323,7 @@ final class ChatModel {
   var activeWorkSummary: ActiveWorkSummary {
     guard inspectedConversation == nil else { return .empty }
     var omitted = 0
+    var omittedWork = 0
     var shownLanes = 0
     var rows: [ActiveWorkRow] = []
     for lane in lanes where scope.shows(lane.id) {
@@ -331,6 +332,7 @@ final class ChatModel {
       else { continue }
       shownLanes += 1
       omitted += graph.omitted
+      omittedWork += graph.omittedWork ?? 0
       for item in graph.work
       where !isCurrentlyViewedWorkItem(item, snapshot: snapshot)
         && !(OwnerWaitKey(lane: lane.id, item: item).map(dismissing.contains) ?? false)
@@ -360,7 +362,7 @@ final class ChatModel {
         return left.id < right.id
       }
     }
-    return ActiveWorkSummary(omittedCount: omitted, items: rows)
+    return ActiveWorkSummary(omittedCount: omitted, items: rows, omittedWorkCount: omittedWork)
   }
   // Keep successful dismissals hidden until their lane pushes a graph without that wait.
   private var dismissing: Set<OwnerWaitKey> = []

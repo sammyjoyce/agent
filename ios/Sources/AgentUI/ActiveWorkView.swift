@@ -83,11 +83,12 @@ struct ActiveWorkStripPart: Equatable {
 struct ActiveWorkSummary: Equatable, Sendable {
   let omittedCount: Int
   let items: [ActiveWorkRow]
+  var omittedWorkCount = 0
 
   static let empty = ActiveWorkSummary(omittedCount: 0, items: [])
 
   var isEmpty: Bool {
-    items.isEmpty && omittedCount == 0
+    items.isEmpty && omittedCount == 0 && omittedWorkCount == 0
   }
 
   func count(_ section: ActiveWorkSection) -> Int { items.count { $0.section == section } }
@@ -127,7 +128,11 @@ struct ActiveWorkSummary: Equatable, Sendable {
     }
     let waiting = count(.waiting)
     if waiting > 0 { parts.append(plain("\(waiting) waiting")) }
-    if omittedCount > 0 { parts.append(plain("+\(omittedCount) more")) }
+    if omittedWorkCount > 0 {
+      parts.append(plain("Partial list"))
+    } else if omittedCount > 0 {
+      parts.append(plain("+\(omittedCount) more"))
+    }
     return parts
   }
 
@@ -293,6 +298,14 @@ struct ActiveWorkSheet: View {
             .accessibilityIdentifier("activeWorkDismissalNotice")
           }
         }
+        if summary.omittedWorkCount > 0 {
+          Section {
+            Text("Some active work isn't shown. You can dismiss requests individually.")
+              .font(.footnote)
+              .foregroundStyle(.supportingText)
+              .accessibilityIdentifier("activeWorkPartialList")
+          }
+        }
         if summary.isEmpty {
           ContentUnavailableView(
             "No active work",
@@ -304,7 +317,7 @@ struct ActiveWorkSheet: View {
             let rows = summary.rows(section)
             if !rows.isEmpty {
               if section == .olderRequests {
-                olderRequests(rows)
+                olderRequests(rows, allowClearAll: summary.omittedWorkCount == 0)
               } else {
                 Section(section.title) {
                   ForEach(rows) { row in rowButtons(row) }
@@ -324,6 +337,9 @@ struct ActiveWorkSheet: View {
         }
       }
       .animation(reduceMotion ? nil : ChatMotion.context, value: summary.items.map(\.id))
+      .onChange(of: summary.omittedWorkCount) { _, count in
+        if count > 0, case .older? = pendingDismissal { pendingDismissal = nil }
+      }
       .confirmationDialog(
         pendingDismissal?.title ?? "",
         isPresented: Binding(
@@ -357,8 +373,8 @@ struct ActiveWorkSheet: View {
     }
   }
 
-  private func olderRequests(_ rows: [ActiveWorkRow]) -> some View {
-    let dismissible = rows.filter { $0.ownerWaitKey != nil }
+  private func olderRequests(_ rows: [ActiveWorkRow], allowClearAll: Bool) -> some View {
+    let dismissible = allowClearAll ? rows.filter { $0.ownerWaitKey != nil } : []
     return Section {
       ForEach(rows) { row in rowButtons(row) }
     } header: {

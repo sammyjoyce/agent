@@ -197,6 +197,25 @@ func dismissingHidesTheWaitAtTheTapAndForgetsItOnceTheGraphDropsIt() async throw
 }
 
 @MainActor @Test(.timeLimit(.minutes(1)))
+func workRowsOmittedByTheCoordinatorMakeTheListPartialEvenWithoutOmittedNodes() async throws {
+  let older = request("older", age: 9 * day, stale: true)
+  try await withActiveWork([older]) { model, fixture, _ in
+    var partial = graph([older])
+    partial.omittedWork = 1
+    try await fixture.emitOnObserver(.taskGraph(.init(graph: partial)))
+    try await eventually("the strip reports a partial list") {
+      model.activeWorkSummary.omittedWorkCount == 1
+    }
+    #expect(model.activeWorkSummary.omittedCount == 0)
+    #expect(model.activeWorkSummary.stripAccessibilityLabel == "1 older request · Partial list")
+    partial.work = []
+    try await fixture.emitOnObserver(.taskGraph(.init(graph: partial)))
+    try await eventually("only the omission remains") { model.activeWorkSummary.items.isEmpty }
+    #expect(!model.activeWorkSummary.isEmpty)
+  }
+}
+
+@MainActor @Test(.timeLimit(.minutes(1)))
 func aFailedDismissalBringsTheRowsBackAndSaysWhy() async throws {
   let older = [request("o1", age: 20 * day, stale: true), request("o2", age: 9 * day, stale: true)]
   try await withActiveWork(older) { model, fixture, _ in
