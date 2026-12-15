@@ -552,6 +552,35 @@ test("prose alone cannot consume source work; explicit no-action judgments remai
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("triage cannot publish an owner question dismissed between record_task and notify", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-source-")); const app = await open(directory);
+  try {
+    await app.sources.admit(batch([event("lease")], "a1"), null);
+    const keys = (await app.sources.events({ pending: true })).map(record => record.key);
+    const task = await app.tasks.create({ title: "Renew the lab lease", outcome: "Confirm renewal" });
+    const question = "Renew the lab lease?";
+    app.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("link_source_events", { keys, task_id: task.id }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("record_task", { task_id: task.id, summary: question,
+        state: { state: "waiting", actor: "user", next_check: null, target: "owner" } }), { stopReason: "toolUse" }),
+      async () => {
+        const { state } = await app.tasks.get(task.id);
+        assert.ok(state.state === "waiting" && state.since !== undefined);
+        assert.deepEqual(await app.tasks.dismissOwnerWaits([{ task_id: task.id, since: state.since }], { type: "owner", origin: "ios" }),
+          [{ task_id: task.id, outcome: "dismissed" }]);
+        return fauxAssistantMessage(fauxToolCall("notify", { keys, task_id: task.id, text: question }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage("No further action."),
+    ]);
+    await app.triage();
+    assert.deepEqual(app.notices, []);
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    assert.equal((await root.context(BACKGROUND_CONTEXT)).messages.some(message => message.role === "assistant"), false);
+    assert.equal((await app.tasks.get(task.id)).state.state, "resolved");
+    assert.equal(await app.sources.hasWork(), false);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("actionable source decisions reach main with exact originals so a later yes has context", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-source-")); const app = await open(directory);
   let releaseMain: (() => void) | undefined;

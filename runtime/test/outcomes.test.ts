@@ -212,9 +212,7 @@ test("an empty final stays silent live and after reopening while preserving its 
     assert.equal((await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.filter((entry) => entry.kind === "agent.notice").length, 0);
     const saved = await app.tasks.get(command.task_id);
     assert.equal(saved.summary, summary);
-    assert.ok(saved.state.state === "waiting" && saved.state.since !== undefined);
-    assert.ok(saved.state.since <= saved.updated_at);
-    assert.deepEqual(saved.state, { ...state, since: saved.state.since });
+    assert.deepEqual(saved.state, state);
     const outcomes = await app.sources.events({ provider: "task_outcomes", thread_id: command.task_id });
     assert.equal(outcomes.at(-1)?.outcome?.summary, summary);
     assert.equal(outcomes.find((record) => record.outcome?.tool_call_id === null)?.decision, null,

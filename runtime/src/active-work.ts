@@ -11,7 +11,7 @@ import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskState } from "./generated/TaskState.js";
 import type { WorkerState } from "./generated/WorkerState.js";
 import { excerpt, firstMeaningfulLine } from "./message-presentation.js";
-import { isJobTask, waitSince } from "./tasks.js";
+import { isJobTask, ownerWaitSince } from "./tasks.js";
 
 /** An owner wait this old or older is stale. */
 export const OWNER_WAIT_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
@@ -192,7 +192,7 @@ function taskRow(
   const startedAt = earliestStartedAt([...taskNodes, ...childNodes]) ?? task.started_at ?? task.updated_at;
   const host = workerHostName(task.worker);
   const isJob = isJobTask(task) || task.scheduled_run !== undefined;
-  const ownerWaitSince = status === "waiting_owner" ? waitSince(task, "owner") : undefined;
+  const since = status === "waiting_owner" ? ownerWaitSince(task) : undefined;
   return {
     id: `task:${task.id}`,
     task_id: task.id,
@@ -205,7 +205,7 @@ function taskRow(
     ...(startedAt === undefined ? {} : { started_at: startedAt }),
     ...(tools.length === 0 ? {} : { tools }),
     ...(children.length === 0 ? {} : { children }),
-    ...(ownerWaitSince === undefined ? {} : { owner_wait: { since: ownerWaitSince, stale: now - ownerWaitSince >= OWNER_WAIT_STALE_AFTER_MS } }),
+    ...(since === undefined ? {} : { owner_wait: { since, stale: now - since >= OWNER_WAIT_STALE_AFTER_MS } }),
   };
 }
 

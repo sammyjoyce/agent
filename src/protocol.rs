@@ -1036,8 +1036,8 @@ pub enum TaskState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         target: Option<TaskWaitTarget>,
-        /// When the task began waiting on this target, in UTC milliseconds. A wait saved before
-        /// the runtime recorded it has none, and readers use the task's `updated_at`.
+        /// When the current owner request began, in UTC milliseconds. For older owner
+        /// requests, readers use the task's `updated_at`. External waits omit this field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         since: Option<u64>,

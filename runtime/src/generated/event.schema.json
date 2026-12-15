@@ -8111,7 +8111,7 @@
               ]
             },
             "since": {
-              "description": "When the task began waiting on this target, in UTC milliseconds. A wait saved before\nthe runtime recorded it has none, and readers use the task's `updated_at`.",
+              "description": "When the current owner request began, in UTC milliseconds. For older owner\nrequests, readers use the task's `updated_at`. External waits omit this field.",
               "type": [
                 "integer",
                 "null"

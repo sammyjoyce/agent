@@ -22,7 +22,6 @@ import type { TaskState } from "./generated/TaskState.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { CodingParent } from "./generated/CodingParent.js";
 import { parseCoding } from "./coding/records.js";
-import type { TaskWaitTarget } from "./generated/TaskWaitTarget.js";
 import type { TaskDismissal } from "./generated/TaskDismissal.js";
 import type { TaskDismissalActor } from "./generated/TaskDismissalActor.js";
 import type { OwnerWaitRef } from "./generated/OwnerWaitRef.js";
@@ -138,25 +137,24 @@ function finishedWork(actor: TaskRecord | TaskAgentRecord): boolean {
     default: { const unknown: never = actor.state; throw new TaskError(`Unknown actor state ${JSON.stringify(unknown)}`); }
   }
 }
-/** When the task's current wait on `target` began, or undefined when it does not wait on that target. A wait saved
- * before the runtime recorded its start began at the task's last update. */
-export function waitSince(task: Pick<TaskRecord, "state" | "updated_at">, target: TaskWaitTarget | undefined): number | undefined {
-  return task.state.state === "waiting" && task.state.target === target ? task.state.since ?? task.updated_at : undefined;
+/** Older records identify the current owner request by the last task update. */
+export function ownerWaitSince(task: Pick<TaskRecord, "state" | "updated_at">): number | undefined {
+  return task.state.state === "waiting" && task.state.target === "owner" ? task.state.since ?? task.updated_at : undefined;
 }
 function markTaskUpdated(task: TaskRecord, before: TaskState = task.state): void {
-  if (before.state === "waiting" && task.state.state === "waiting" && before.target === task.state.target) {
+  if (before.state === "waiting" && before.target === "owner" && task.state.state === "waiting" && task.state.target === "owner") {
     task.state.since ??= before.since ?? task.updated_at;
   }
   task.updated_at = Date.now();
 }
-/** The state a write records over `previous`, read before the write changes `updated_at`. A wait that continues one on
- * the same target keeps its start, and any other wait starts `now`. Only a dismissal records a dismissal. */
+/** Only the coordinator supplies an owner request's start time or records a dismissal. */
 function recordedState(previous: Pick<TaskRecord, "state" | "updated_at">, next: TaskState, now: number): TaskState {
   switch (next.state) {
     case "open": return { state: "open" };
     case "resolved": return { state: "resolved", evidence: next.evidence };
     case "waiting": return { state: "waiting", actor: next.actor, next_check: next.next_check,
-      ...(next.target === undefined ? {} : { target: next.target }), since: waitSince(previous, next.target) ?? now };
+      ...(next.target === undefined ? {} : { target: next.target }),
+      ...(next.target === "owner" ? { since: ownerWaitSince(previous) ?? now } : {}) };
     default: { const unknown: never = next; throw new TaskError(`Unknown task state ${JSON.stringify(unknown)}`); }
   }
 }
@@ -915,6 +913,16 @@ export class TaskStore {
     finally {
       for (const id of ids) if (this.ownerWaitTurns.get(id) === done) this.ownerWaitTurns.delete(id);
     }
+  }
+  async withTaskNotice<T>(taskId: string | null, publish: (task: TaskRecord | undefined) => Promise<T>): Promise<T> {
+    if (taskId === null) return publish(undefined);
+    return this.ownerWaitTurn([taskId], async () => {
+      const task = await this.get(taskId);
+      if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
+        throw new TaskError("This request was dismissed. No notification was sent. Do not repeat the question.");
+      }
+      return publish(task);
+    });
   }
   async flushOwnerWait(taskId: string): Promise<void> {
     return this.ownerWaitTurn([taskId], () => this.publishOwnerWait(taskId));
@@ -1778,7 +1786,7 @@ export class TaskStore {
     return results;
   }
   private async dismissOwnerWaitIn(tx: Tx, task: TaskRecord, since: number | undefined, dismissal: TaskDismissal): Promise<OwnerWaitDismissalOutcome> {
-    const current = waitSince(task, "owner");
+    const current = ownerWaitSince(task);
     if (current === undefined) return "not_waiting";
     if (since !== undefined && since !== current) return "changed";
     if (this.isConfined(task) || await this.hasLiveWorkIn(tx, task)) return "busy";
@@ -1788,7 +1796,7 @@ export class TaskStore {
     await this.goals?.pauseIn(tx, task.id);
     task.state = dismissedState(dismissal); task.updated_at = dismissal.at;
     await this.resetOwnerWaitIn(tx, task);
-    await this.outcomes?.recordIn(tx, { ...this.outcome(task, task.conversation_id, null, null), state: dismissedState(dismissal) }, true);
+    await this.outcomes?.recordIn(tx, this.outcome(task, task.conversation_id, null, null), true);
     return "dismissed";
   }
   /** Revoke admission before replacement; this never deletes a native session or retries input. */

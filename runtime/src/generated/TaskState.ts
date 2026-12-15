@@ -4,8 +4,8 @@ import type { TaskWaitTarget } from "./TaskWaitTarget.js";
 
 export type TaskState = { "state": "open" } | { "state": "waiting", actor: string, next_check: string | null, target?: TaskWaitTarget,
 /**
- * When the task began waiting on this target, in UTC milliseconds. A wait saved before
- * the runtime recorded it has none, and readers use the task's `updated_at`.
+ * When the current owner request began, in UTC milliseconds. For older owner
+ * requests, readers use the task's `updated_at`. External waits omit this field.
  */
 since?: number, } | { "state": "resolved", evidence: string,
 /**

@@ -12,6 +12,7 @@ import type { SourceRef } from "./generated/SourceRef.js";
 import type { SourceState } from "./generated/SourceState.js";
 import type { ModelSelection } from "./generated/ModelSelection.js";
 import type { TaskOutcome } from "./generated/TaskOutcome.js";
+import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
 import { NoticeContextPlacement } from "./notice_context.js";
 import { nativeConversationId, publishConversationNotice, sourceReference, TaskError, TaskStore, type NoticePublication } from "./tasks.js";
@@ -611,10 +612,15 @@ export class SourceJournal {
   }
   async notify(conversationId: string, callId: string, keys: readonly string[], taskId: string | null,
     text: string, emit?: (task: string | null, text: string) => void,
-    options?: { escalateToMain?: boolean }): Promise<{ publication: NoticePublication; destination: "main" | "sidechat" | "both" }> {
+    options?: { escalateToMain?: boolean }) {
     const records = await this.events({ keys, limit: 100 });
     if (new Set(keys).size !== records.length) throw new TaskError("Notification refers to unknown source events");
-    const task = taskId === null ? undefined : await this.tasks.get(taskId);
+    return this.tasks.withTaskNotice(taskId, task => this.publishNotice(conversationId, callId, records, task, text, emit, options));
+  }
+  private async publishNotice(conversationId: string, callId: string, records: readonly StoredEvent[], task: TaskRecord | undefined,
+    text: string, emit?: (task: string | null, text: string) => void,
+    options?: { escalateToMain?: boolean }): Promise<{ publication: NoticePublication; destination: "main" | "sidechat" | "both" }> {
+    const taskId = task?.id ?? null;
     const conversation = await this.tasks.conversation(conversationId);
     const origin = await this.tasks.origin(conversation, callId);
     const lineage = await this.tasks.noticeOrigin(conversation, origin.id);
