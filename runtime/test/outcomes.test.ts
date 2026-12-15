@@ -62,6 +62,32 @@ async function open(directory: string) {
   return { session, tasks, executions, sources, tools, sourceTools, faux, prepare, run };
 }
 
+test("reattaching a dismissed worker does not publish its old answer for triage or overwrite its summary", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-dismiss-reattach-"));
+  const app = await open(directory);
+  try {
+    const command = await app.prepare("Review a lease");
+    app.faux.setResponses([fauxAssistantMessage("Waiting to hear about the lease.")]);
+    await app.run(command);
+    await app.tasks.update(command.task_id, (task) => {
+      task.summary = "Is the corrected lease approved?";
+      task.state = { state: "waiting", actor: "Owner", target: "owner", next_check: null };
+    });
+    const results = await app.tasks.dismissOwnerWaits([{ task_id: command.task_id }], { type: "owner" }, "Superseded");
+    assert.equal(results[0]?.outcome, "dismissed");
+    const outcomes = () => app.sources.events({ provider: "task_outcomes", thread_id: command.task_id });
+    const settled = await outcomes();
+    assert.ok(settled.length > 0 && settled.every((event) => event.decision !== null));
+    await app.run(command);
+    assert.equal((await app.tasks.get(command.task_id)).summary, "Is the corrected lease approved?");
+    assert.deepEqual(await outcomes(), settled);
+    assert.equal(await app.sources.hasWork(), false);
+  } finally {
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("bookkeeping finals stay internal until outcome triage selects one useful notification", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-outcome-publication-")); let app = await open(directory);
   let stop = () => {};
@@ -184,15 +210,20 @@ test("an empty final stays silent live and after reopening while preserving its 
     await app.run(command);
     const root = await app.session.root(BACKGROUND_CONTEXT);
     assert.equal((await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.filter((entry) => entry.kind === "agent.notice").length, 0);
-    assert.equal((await app.tasks.get(command.task_id)).summary, summary);
-    assert.deepEqual((await app.tasks.get(command.task_id)).state, state);
+    const saved = await app.tasks.get(command.task_id);
+    assert.equal(saved.summary, summary);
+    assert.ok(saved.state.state === "waiting" && saved.state.since !== undefined);
+    assert.ok(saved.state.since <= saved.updated_at);
+    assert.deepEqual(saved.state, { ...state, since: saved.state.since });
     const outcomes = await app.sources.events({ provider: "task_outcomes", thread_id: command.task_id });
     assert.equal(outcomes.at(-1)?.outcome?.summary, summary);
     assert.equal(outcomes.find((record) => record.outcome?.tool_call_id === null)?.decision, null,
       "A quiet final still needs coordinator outcome judgment");
     assert.equal(await app.sources.hasWork(), true);
     await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
-    assert.equal((await app.tasks.get(command.task_id)).summary, summary);
+    const reopened = await app.tasks.get(command.task_id);
+    assert.equal(reopened.summary, summary);
+    assert.deepEqual(reopened.state, saved.state);
     assert.equal(await app.sources.hasWork(), true);
     await app.run(command);
     assert.equal((await app.tasks.get(command.task_id)).summary, summary);

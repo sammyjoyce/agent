@@ -23,7 +23,7 @@ test("only task workers and their agents select the Rex tools", () => {
   const rexTools = empty("rex-tools");
   // Placeholder extensions: only which toolset selects rexTools is under test.
   const toolsets = createToolsets({ guidance: empty("guidance"),
-    tools: { host: empty("host"), main: empty("main"), worker: empty("worker"), agent: empty("agent"), legacy: empty("legacy") },
+    tools: { host: empty("host"), main: empty("main"), ownerWaits: empty("owner-waits"), worker: empty("worker"), agent: empty("agent"), legacy: empty("legacy") },
     sourceTools: { main: empty("source-main"), worker: empty("source-worker") },
     resourceTools: { main: empty("resource-main"), worker: empty("resource-worker") },
     browserTools: empty("browser"), jobTools: empty("jobs"), goalTools: empty("goals"), rexTools } as unknown as Parameters<typeof createToolsets>[0]);

@@ -33,7 +33,7 @@ export async function open(directory: string) {
   const tasks = new TaskStore(session, new ConversationModels(models));
   const executions = new Executions();
   const tools = createAppTools(tasks, executions);
-  registry.install(tools.host); registry.install(tools.main); registry.install(tools.worker); registry.install(tools.agent); registry.install(tools.legacy);
+  registry.install(tools.host); registry.install(tools.main); registry.install(tools.ownerWaits); registry.install(tools.worker); registry.install(tools.agent); registry.install(tools.legacy);
   return { session, registry, tasks, executions, tools, faux };
 }
 export type App = Awaited<ReturnType<typeof open>>;

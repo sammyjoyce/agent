@@ -43,10 +43,10 @@ const taskNames = ["search_tasks", "read_task", "revoke_allocation", "transfer_t
 const sourceDecisions = ["link_source_events", "dismiss_source_events", "notify"];
 const ADOPTED_SURFACES: Record<ToolRole, readonly string[]> = {
   main: ["exec", "read_attachment", "read_file", "write_file", "edit_file", "search_tasks", "read_task", "delegate_task", "record_task",
-    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat",
+    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat", "list_owner_waits", "dismiss_owner_waits",
     "list_jobs", "read_job", "run_job", "finish_without_reply", "tool_search", "browser_screenshot"],
   sidechat: ["exec", "read_attachment", "read_file", "write_file", "edit_file", "search_tasks", "read_task", "delegate_task", "record_task",
-    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat",
+    "list_sidechats", "create_sidechat", "update_sidechat", "post_to_sidechat", "list_owner_waits", "dismiss_owner_waits",
     "list_jobs", "read_job", "run_job", "tool_search", "browser_screenshot"],
   triage: ["read_attachment", "read_file", "browser_screenshot", "record_task", "codemode"],
   worker: ["read_attachment", "read_file", "browser_screenshot", "record_task", "complete_goal", "codemode"],
@@ -77,6 +77,7 @@ function offered(app: App, input: Context, role: ToolRole): void {
   assert.equal(owned.includes("list_jobs"), role === "main" || role === "sidechat" || role === "triage");
   assert.equal(owned.includes("list_sidechats"), role === "main" || role === "sidechat" || role === "triage");
   assert.equal(owned.includes("complete_goal"), role === "worker");
+  assert.equal(owned.includes("dismiss_owner_waits"), role === "main" || role === "sidechat", "Only a conversation the owner talks in dismisses the owner's requests");
 }
 function callTools(input: Context, ...calls: [string, ToolArguments][]): AssistantMessage {
   const names = offeredNames(input);
@@ -221,8 +222,9 @@ test("record_task confirms the saved state without replaying retained child evid
     assert.equal((await (await root.submit({ type: "input", content: "Record verified progress, then read the original review." }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
     assert.ok(confirmation !== undefined && recorded !== undefined);
     assert.ok(Buffer.byteLength(confirmation) < 512, `record_task replayed ${Buffer.byteLength(confirmation)} bytes of task evidence`);
+    const saved = { ...state, since: recorded.updated_at };
     const expected: Pick<TaskRecord, "id" | "conversation_id" | "state" | "updated_at"> = {
-      id: recorded.id, conversation_id: recorded.conversation_id, state, updated_at: recorded.updated_at,
+      id: recorded.id, conversation_id: recorded.conversation_id, state: saved, updated_at: recorded.updated_at,
     };
     const receipt: unknown = JSON.parse(confirmation); assert.deepEqual(receipt, expected);
     assert.equal(recorded.summary, "Waiting for the verified reply."); assert.deepEqual(recorded.sources, [source]);
@@ -230,7 +232,7 @@ test("record_task confirms the saved state without replaying retained child evid
     assert.ok(object(read)); assert.deepEqual(read.task, recorded); assert.equal(read.history, childHistory);
     release(); release = () => {}; await app.close(); app = await open(directory);
     const reopened = await app.tasks.get(command.task_id);
-    assert.deepEqual(reopened.state, state); assert.deepEqual(reopened.sources, [source]); assert.deepEqual(reopened.agents, before.agents);
+    assert.deepEqual(reopened.state, saved); assert.deepEqual(reopened.sources, [source]); assert.deepEqual(reopened.agents, before.agents);
     assert.equal(reopened.outcome, before.outcome); assert.deepEqual(reopened.pending, before.pending);
     assert.deepEqual((await (await app.tasks.conversation(child.conversation_id)).entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT)).items, childEntries);
     assert.equal(await app.tasks.history(command.task_id, 120_000, child.id), childHistory);

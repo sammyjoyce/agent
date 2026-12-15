@@ -11,8 +11,10 @@ import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskState } from "./generated/TaskState.js";
 import type { WorkerState } from "./generated/WorkerState.js";
 import { excerpt, firstMeaningfulLine } from "./message-presentation.js";
-import { isJobTask } from "./tasks.js";
+import { isJobTask, waitSince } from "./tasks.js";
 
+/** An owner wait this old or older is stale. */
+export const OWNER_WAIT_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const DETAIL_SUMMARY_LIMIT = 120;
 const TOOLS_PER_ITEM_LIMIT = 6;
 
@@ -147,6 +149,7 @@ function taskRow(
   task: TaskRecord,
   nodesByConv: ReadonlyMap<string, readonly TaskGraphNode[]>,
   handledConversations: Set<string>,
+  now: number,
 ): ActiveWorkItem | undefined {
   const taskNodes = nodesByConv.get(task.conversation_id) ?? [];
   handledConversations.add(task.conversation_id);
@@ -189,6 +192,7 @@ function taskRow(
   const startedAt = earliestStartedAt([...taskNodes, ...childNodes]) ?? task.started_at ?? task.updated_at;
   const host = workerHostName(task.worker);
   const isJob = isJobTask(task) || task.scheduled_run !== undefined;
+  const ownerWaitSince = status === "waiting_owner" ? waitSince(task, "owner") : undefined;
   return {
     id: `task:${task.id}`,
     task_id: task.id,
@@ -201,6 +205,7 @@ function taskRow(
     ...(startedAt === undefined ? {} : { started_at: startedAt }),
     ...(tools.length === 0 ? {} : { tools }),
     ...(children.length === 0 ? {} : { children }),
+    ...(ownerWaitSince === undefined ? {} : { owner_wait: { since: ownerWaitSince, stale: now - ownerWaitSince >= OWNER_WAIT_STALE_AFTER_MS } }),
   };
 }
 
@@ -209,6 +214,7 @@ export function buildActiveWork(
   records: readonly TaskRecord[],
   actors: ReadonlyMap<string, TaskGraphActor>,
   sidechats?: ReadonlyMap<string, TaskGraphSidechat>,
+  now = Date.now(),
 ): ActiveWorkItem[] {
   const visibleNodes = nodes.filter((node) => !node.background);
   const nodesByConv = new Map<string, TaskGraphNode[]>();
@@ -228,7 +234,7 @@ export function buildActiveWork(
   }
 
   for (const task of records) {
-    const row = taskRow(task, nodesByConv, handledConversations);
+    const row = taskRow(task, nodesByConv, handledConversations, now);
     if (row !== undefined) items.push(row);
   }
 
@@ -251,6 +257,10 @@ export function buildActiveWork(
   items.sort((left, right) => {
     const byStatus = rank(left.status) - rank(right.status);
     if (byStatus !== 0) return byStatus;
+    if (left.owner_wait !== undefined && right.owner_wait !== undefined) {
+      return Number(left.owner_wait.stale) - Number(right.owner_wait.stale) ||
+        right.owner_wait.since - left.owner_wait.since || left.id.localeCompare(right.id);
+    }
     if (left.id === "main" && right.id !== "main") return -1;
     if (right.id === "main" && left.id !== "main") return 1;
     const byStart = (left.started_at ?? Number.MAX_SAFE_INTEGER) - (right.started_at ?? Number.MAX_SAFE_INTEGER);

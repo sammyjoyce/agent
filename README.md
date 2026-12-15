@@ -114,6 +114,7 @@ beep-boop chat
 beep-boop nodes
 beep-boop tasks list
 beep-boop tasks graph
+beep-boop tasks waits
 beep-boop sources
 beep-boop usage
 beep-boop import codex

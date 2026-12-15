@@ -563,8 +563,6 @@ pub fn commands() -> Vec<SlashCommand> {
         .collect()
 }
 
-/// The most owner waits one native request may close. The Active work graph is bounded, so a
-/// list longer than this is not one a client read from it.
 const MAX_DISMISSED_OWNER_WAITS: usize = 64;
 
 pub fn prepare(request: NativeRequest) -> Result<Operation> {
@@ -2375,6 +2373,117 @@ mod tests {
                 conversation_id,
                 ..
             }) if *projected == summary && conversation_id == "7"
+        ));
+    }
+
+    #[test]
+    fn dismiss_owner_waits_names_each_request_and_its_answer_reaches_the_app() {
+        use crate::protocol::{
+            InputOrigin, OwnerWaitDismissalOutcome, OwnerWaitDismissalResult, OwnerWaitRef,
+        };
+        let fee = "8f4bb2a1-55d3-4c56-9e0a-2b1c3d4e5f60";
+        let lease = "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5";
+        let request = |waits: String| {
+            serde_json::from_str::<NativeRequest>(&format!(
+                r#"{{"type":"dismiss_owner_waits","origin":"ios","waits":[{waits}]}}"#
+            ))
+            .unwrap()
+        };
+        let named =
+            |task_id: &str, since: u64| format!(r#"{{"task_id":"{task_id}","since":{since}}}"#);
+        let Operation::Runtime(command) = prepare(request(format!(
+            "{},{}",
+            named(fee, 1_765_000_000_000),
+            named(lease, 1_765_100_000_000)
+        )))
+        .unwrap() else {
+            panic!("A dismissal goes to the coordinator")
+        };
+        let RuntimeCommand::DismissOwnerWaits {
+            waits,
+            reason,
+            origin,
+            sender_conversation_id,
+        } = *command
+        else {
+            panic!("Expected a dismissal")
+        };
+        assert_eq!(
+            waits,
+            [
+                OwnerWaitRef {
+                    task_id: fee.parse().unwrap(),
+                    since: Some(1_765_000_000_000)
+                },
+                OwnerWaitRef {
+                    task_id: lease.parse().unwrap(),
+                    since: Some(1_765_100_000_000)
+                },
+            ]
+        );
+        assert_eq!(origin, Some(InputOrigin::Ios));
+        assert!(
+            reason.is_none() && sender_conversation_id.is_none(),
+            "The app dismisses as the owner, without a reason"
+        );
+
+        let refused = |waits: String| prepare(request(waits)).err().map(|error| error.to_string());
+        let many = vec![named(fee, 1); 65].join(",");
+        assert_eq!(
+            refused(String::new()).as_deref(),
+            Some("Choose between 1 and 64 requests to dismiss")
+        );
+        assert_eq!(
+            refused(many).as_deref(),
+            Some("Choose between 1 and 64 requests to dismiss")
+        );
+        assert!(
+            refused(vec![named(fee, 1); 64].join(",")).is_none(),
+            "64 requests is the limit, not past it"
+        );
+        assert_eq!(
+            refused(format!(r#"{},{{"task_id":"{lease}"}}"#, named(fee, 1))).as_deref(),
+            Some("Name the request each row showed")
+        );
+
+        let results = vec![
+            OwnerWaitDismissalResult {
+                task_id: fee.parse().unwrap(),
+                outcome: OwnerWaitDismissalOutcome::Dismissed,
+            },
+            OwnerWaitDismissalResult {
+                task_id: lease.parse().unwrap(),
+                outcome: OwnerWaitDismissalOutcome::Changed,
+            },
+        ];
+        let answered = crate::native::project(&RuntimeEventKind::OwnerWaitsDismissed {
+            results: results.clone(),
+        });
+        assert!(
+            matches!(answered, Some(NativeEvent::OwnerWaitsDismissed { results: projected }) if projected == results)
+        );
+    }
+
+    #[test]
+    fn a_task_saved_before_owner_waits_recorded_their_start_still_reads() {
+        use crate::protocol::{TaskRecord, TaskState};
+        let task = |state: &str| {
+            serde_json::from_str::<TaskRecord>(&format!(
+                r#"{{"id":"8f4bb2a1-55d3-4c56-9e0a-2b1c3d4e5f60","conversation_id":"12","title":"Fee approval","outcome":"Pay the invented fee",
+                "summary":"Approve the invented fee?","state":{state},"worker":{{"state":"unassigned"}},"sources":[],"pending":[],"agents":[],"updated_at":1765000000000}}"#
+            ))
+            .unwrap()
+        };
+        assert!(matches!(
+            task(r#"{"state":"waiting","actor":"Owner","next_check":null,"target":"owner"}"#).state,
+            TaskState::Waiting { since: None, .. }
+        ));
+        assert!(matches!(
+            task(r#"{"state":"resolved","evidence":"Paid"}"#).state,
+            TaskState::Resolved {
+                dismissal: None,
+                ..
+            }
         ));
     }
 }

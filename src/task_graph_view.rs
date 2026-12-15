@@ -1,6 +1,9 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::protocol::{
-    TaskGraphActor, TaskGraphBlocked, TaskGraphConversation, TaskGraphJoinPolicy, TaskGraphKind,
-    TaskGraphNode, TaskGraphOutcome, TaskGraphSnapshot, TaskGraphState,
+    ActiveWorkItem, OwnerWaitDismissalOutcome, OwnerWaitDismissalResult, TaskGraphActor,
+    TaskGraphBlocked, TaskGraphConversation, TaskGraphJoinPolicy, TaskGraphKind, TaskGraphNode,
+    TaskGraphOutcome, TaskGraphSnapshot, TaskGraphState,
 };
 
 pub(crate) fn label(text: &str) -> String {
@@ -181,6 +184,72 @@ pub fn format(graph: &TaskGraphSnapshot) -> String {
     actors.join("\n\n")
 }
 
+/// The Active work rows that wait on the owner, in the coordinator's order. With `stale_only`,
+/// only the requests left unanswered past the coordinator's stale threshold.
+pub fn owner_waits(work: Vec<ActiveWorkItem>, stale_only: bool) -> Vec<ActiveWorkItem> {
+    work.into_iter()
+        .filter(|item| {
+            item.task_id.is_some()
+                && item
+                    .owner_wait
+                    .is_some_and(|wait| wait.stale || !stale_only)
+        })
+        .collect()
+}
+
+fn wait_age(milliseconds: u64) -> String {
+    let minutes = milliseconds / 60_000;
+    match minutes {
+        0..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    }
+}
+
+/// One line for each owner wait: task ID, age, a stale marker, and title.
+pub fn format_owner_waits(waits: &[ActiveWorkItem], now: SystemTime) -> String {
+    let now = now.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    });
+    let lines: Vec<String> = waits
+        .iter()
+        .filter_map(|item| {
+            let (task_id, wait) = (item.task_id.as_ref()?, item.owner_wait?);
+            let marker = if wait.stale { "stale" } else { "" };
+            Some(format!(
+                "{task_id}  {:>4}  {marker:<5}  {}",
+                wait_age(now.saturating_sub(wait.since)),
+                label(&item.title)
+            ))
+        })
+        .collect();
+    if lines.is_empty() {
+        "Nothing waits on you.".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// One line for each dismissal result, in request order.
+pub fn format_dismissals(results: &[OwnerWaitDismissalResult]) -> String {
+    if results.is_empty() {
+        return "No requests to dismiss.".into();
+    }
+    results
+        .iter()
+        .map(|result| {
+            let outcome = match result.outcome {
+                OwnerWaitDismissalOutcome::Dismissed => "dismissed",
+                OwnerWaitDismissalOutcome::NotWaiting => "not waiting on you",
+                OwnerWaitDismissalOutcome::Changed => "kept: a newer request is waiting",
+                OwnerWaitDismissalOutcome::Busy => "kept: the task is working",
+            };
+            format!("{}  {outcome}", result.task_id)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use crate::protocol::{RuntimeEventKind, TaskGraphSnapshot};
@@ -309,6 +378,66 @@ Task 6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  Board review
             graph.conversations[0].actor,
             crate::protocol::TaskGraphActor::Other
         ));
+    }
+
+    #[test]
+    fn owner_waits_list_each_request_with_its_age_and_stale_marker_and_dismissals_print_one_line_each()
+     {
+        use crate::protocol::{
+            ActiveWorkItem, OwnerWaitDismissalOutcome, OwnerWaitDismissalResult,
+        };
+        use std::time::{Duration, UNIX_EPOCH};
+        let now = UNIX_EPOCH + Duration::from_millis(1_765_800_000_000);
+        let work: Vec<ActiveWorkItem> = serde_json::from_str(
+            r#"[
+            {"id":"task:a","task_id":"8f4bb2a1-55d3-4c56-9e0a-2b1c3d4e5f60","conversation_id":"12","title":"Board review","status":"running","is_job":false},
+            {"id":"task:b","task_id":"1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5","conversation_id":"13","title":"Fee\napproval","status":"waiting_owner","is_job":false,
+             "owner_wait":{"since":1765799100000,"stale":false}},
+            {"id":"task:c","task_id":"6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f","conversation_id":"14","title":"Plant order","status":"waiting_owner","is_job":false,
+             "owner_wait":{"since":1765789200000,"stale":false}},
+            {"id":"task:d","task_id":"2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091","conversation_id":"15","title":"Lease renewal","status":"waiting_owner","is_job":false,
+             "owner_wait":{"since":1764849600000,"stale":true}}
+            ]"#,
+        )
+        .unwrap();
+        let waits = super::owner_waits(work.clone(), false);
+        assert_eq!(
+            super::format_owner_waits(&waits, now),
+            "\
+1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5   15m         Fee approval
+6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f    3h         Plant order
+2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091   11d  stale  Lease renewal"
+        );
+        let stale = super::owner_waits(work, true);
+        assert_eq!(
+            stale
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Lease renewal"]
+        );
+        assert_eq!(super::format_owner_waits(&[], now), "Nothing waits on you.");
+
+        let task_id = |item: usize| waits[item].task_id.clone().unwrap();
+        let results = [
+            (OwnerWaitDismissalOutcome::Dismissed, 0),
+            (OwnerWaitDismissalOutcome::NotWaiting, 1),
+            (OwnerWaitDismissalOutcome::Changed, 2),
+            (OwnerWaitDismissalOutcome::Busy, 0),
+        ]
+        .map(|(outcome, item)| OwnerWaitDismissalResult {
+            task_id: task_id(item),
+            outcome,
+        });
+        assert_eq!(
+            super::format_dismissals(&results),
+            "\
+1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5  dismissed
+6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f  not waiting on you
+2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091  kept: a newer request is waiting
+1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5  kept: the task is working"
+        );
+        assert_eq!(super::format_dismissals(&[]), "No requests to dismiss.");
     }
 
     #[test]

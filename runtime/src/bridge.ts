@@ -12,6 +12,7 @@ import type { AttachmentRef } from "./generated/AttachmentRef.js";
 import type { InputMode } from "./generated/InputMode.js";
 import type { InputOrigin } from "./generated/InputOrigin.js";
 import type { ReplyReference } from "./generated/ReplyReference.js";
+import type { TaskDismissalActor } from "./generated/TaskDismissalActor.js";
 import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError, modelFailureMessage } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
@@ -251,6 +252,7 @@ async function openApplication(): Promise<Application> {
   const browserTools = createBrowserTools(new BrowserStore(harness), executions, attachments);
   registry.install(tools.host);
   registry.install(tools.main);
+  registry.install(tools.ownerWaits);
   registry.install(tools.legacy);
   registry.install(tools.worker);
   registry.install(tools.agent);
@@ -1183,6 +1185,16 @@ async function handle(request: RuntimeRequest): Promise<void> {
         const { tasks } = await app();
         const task = await tasks.transferTask(command.task_id, command.host, (operation) => hostRequests.call(id, operation), command.cwd);
         emit(id, { type: "task", task, history: await tasks.history(command.task_id) });
+        break;
+      }
+      case "dismiss_owner_waits": {
+        const { tasks, executions } = await app();
+        const sender = command.sender_conversation_id;
+        if (sender !== undefined) executions.assertOwnerChat(sender);
+        const actor: TaskDismissalActor = sender === undefined
+          ? { type: "owner", ...(command.origin === undefined ? {} : { origin: command.origin }) }
+          : { type: "agent", conversation_id: sender };
+        emit(id, { type: "owner_waits_dismissed", results: await tasks.dismissOwnerWaits(command.waits, actor, command.reason) });
         break;
       }
       case "source_states": emit(id, { type: "sources", sources: await (await app()).sources.states() }); break;

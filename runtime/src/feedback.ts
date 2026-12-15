@@ -12,7 +12,7 @@ import { AllocationDecisionEntry } from "./allocation.js";
 import type { RetainedFiles } from "./failover/retained-files.js";
 import { TaskStore } from "./tasks.js";
 
-const SAFE_DECISIONS = new Set(["search_tasks", "delegate_task", "spawn_agent", "continue_agent", "record_task", "report_result", "read_agents", "wait_agents"]);
+const SAFE_DECISIONS = new Set(["search_tasks", "delegate_task", "spawn_agent", "continue_agent", "record_task", "report_result", "read_agents", "wait_agents", "list_owner_waits", "dismiss_owner_waits"]);
 const OMITTED_TOOL = "Payload omitted: execution, files, provider/auth and unknown tool output may contain credentials. Follow the canonical entry/call ID when needed.";
 
 function object(value: unknown): value is Record<string, unknown> {

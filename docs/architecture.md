@@ -523,8 +523,30 @@ Pi does not own delegate or agent conversations. An actor appears only while
 it has live work, or while it is the task of a working agent, so `tasks list`
 and `tasks read` remain the record of what exists. A snapshot holds at most
 500 tasks, shallow work first, and reports how many it left out. A snapshot
-larger than 1 MiB fails that request. `--json` prints the typed event. A live
-watch, the TUI and the phone do not show the graph yet.
+larger than 1 MiB fails that request. `--json` prints the typed event. The phone watches
+Active work, a projection of the graph and saved tasks.
+
+A task in `waiting` with `target: "owner"` needs a reply or decision. The
+coordinator records when the wait began in `since`. It uses `updated_at` for
+older records. Repeating the wait or editing task metadata preserves its age.
+A new wait after a reply gets a new start time.
+
+Each idle `waiting_owner` row carries `owner_wait: { since, stale }`. After
+seven days, the phone moves the row to **Older requests**. Both sections show
+the newest request first. Age alone never closes a request. Coordinators that
+omit `owner_wait` still support **Respond** but do not offer **Dismiss**.
+
+`beep-boop tasks waits` lists requests. `beep-boop tasks dismiss TASK_ID` closes
+the current request without a reply. Add `--reason "Lease replaced"` to record
+why. Use `tasks waits --stale` to preview the older requests before running
+`tasks dismiss --stale`. Main and side chats can use `list_owner_waits` and
+`dismiss_owner_waits`. The tool requires a reason and each wait's `since`.
+
+A dismissal returns `dismissed`, `not_waiting`, `changed` for a different wait,
+or `busy` for live work. The coordinator keeps the summary and records
+`dismissal: { actor, reason, at }` on the resolved task. It marks idle open
+agents as failed, pauses an unfinished goal, and records a settled outcome.
+Dismissal is not proof that the work succeeded. A later input reopens the task.
 
 A goal binds one objective to one task. It lives in the Pi document family
 `agent.goal`, keyed by task, and main keeps a pointer to its goal. Every goal

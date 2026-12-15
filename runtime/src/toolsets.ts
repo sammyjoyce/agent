@@ -29,8 +29,8 @@ export function createToolsets({ guidance, tools, sourceTools, resourceTools, br
   const sidechats = sidechatTools === undefined ? [] : [sidechatTools];
   const rex = rexTools === undefined ? [] : [rexTools];
   return {
-    main: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools],
-    sidechat: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools],
+    main: [guidance, tools.host, tools.main, tools.ownerWaits, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools],
+    sidechat: [guidance, tools.host, tools.main, tools.ownerWaits, ...sidechats, sourceTools.main, resourceTools.main, browserTools, jobTools],
     triage: [guidance, tools.host, tools.main, ...sidechats, sourceTools.main, browserTools, jobTools],
     worker: [guidance, tools.host, tools.worker, sourceTools.worker, resourceTools.worker, browserTools, goalTools, ...rex],
     agent: [guidance, tools.host, tools.agent, sourceTools.worker, resourceTools.worker, browserTools, ...rex],
