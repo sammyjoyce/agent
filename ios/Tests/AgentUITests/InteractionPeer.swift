@@ -76,8 +76,9 @@ actor InteractionPeer {
     for continuation in heldSubmits { continuation.resume() }
     heldSubmits = []
   }
-  /// Answers each submit with this `failure` while set, as a coordinator whose host is offline does.
   func failSubmits(_ message: String?) { submitFailure = message }
+  private var sidechatAttempts = 0
+  func sidechatInputAttempts() -> Int { sidechatAttempts }
 
   func history(
     initial: NativeEventHistory, pages: [String: NativeEventHistory], latest: NativeEventHistory
@@ -460,6 +461,12 @@ actor InteractionPeer {
           to: socket)
         try await emit(.idle, to: socket)
       case .sidechatInput(let request):
+        sidechatAttempts += 1
+        if let submitFailure {
+          try await emit(.failure(.init(message: submitFailure)), to: socket)
+          try await emit(.done, to: socket)
+          break
+        }
         receivedSidechatInputs.append(request)
         try await emit(.accepted(.init(inputId: request.inputId)), to: socket)
         try await emit(

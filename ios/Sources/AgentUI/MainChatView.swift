@@ -1789,7 +1789,7 @@ private struct HeldMessageRow: View {
         systemImage: "tray"
       )
       .font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-      RestoreAndDiscard(restore: message.item.accepted ? nil : restore, discard: discard)
+      UnsentActions(recovery: message.item.accepted ? nil : .restore(restore), discard: discard)
     }
     .padding(.leading, 32)
     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1797,12 +1797,14 @@ private struct HeldMessageRow: View {
   }
 }
 
-/// Restore and Discard for a message that did not reach its coordinator. They share a line when
-/// they fit and stack otherwise, so neither is cut off at large text sizes.
-private struct RestoreAndDiscard: View {
+private struct UnsentActions: View {
+  enum Recovery {
+    case retry(() -> Void)
+    case restore(() -> Void)
+  }
   /// nil for a held message its coordinator already saved, since a restored copy would send it
   /// twice.
-  let restore: (() -> Void)?
+  let recovery: Recovery?
   let discard: () -> Void
   /// The coordinator whose copy the buttons act on, named for VoiceOver with two or more.
   var name: String?
@@ -1815,18 +1817,32 @@ private struct RestoreAndDiscard: View {
     .font(.callout).buttonStyle(.plain)
   }
   @ViewBuilder private var buttons: some View {
-    if let restore {
+    switch recovery {
+    case .retry(let retry):
+      Button(action: retry) {
+        Label("Check / retry", systemImage: "arrow.clockwise")
+          .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+          .frame(minHeight: 44).contentShape(Rectangle())
+      }
+      .accessibilityLabel(name.map { "Check / retry \($0)" } ?? "Check / retry")
+      .accessibilityHint(
+        "Checks the original message ID and retries without creating another message.")
+    case .restore(let restore):
       Button(action: restore) {
         Label("Restore to composer", systemImage: "arrow.uturn.backward")
-          .lineLimit(nil).fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
+          .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+          .frame(minHeight: 44).contentShape(Rectangle())
       }
       .accessibilityLabel(
         name.map { "Restore \($0)'s copy to composer" } ?? "Restore to composer")
+    case nil: EmptyView()
     }
     Button(role: .destructive, action: discard) {
-      Label("Discard", systemImage: "trash").frame(minHeight: 44)
+      Label("Discard", systemImage: "trash")
+        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 44).contentShape(Rectangle())
     }
-    .accessibilityLabel(name.map { "Discard \($0)'s copy" } ?? "Discard")
+    .accessibilityLabel(UnsentCopy.action(named: name))
   }
 }
 
@@ -1873,6 +1889,7 @@ struct MessageRow: View {
   let implied: ProfileID?
   @State private var expanded = false
   @State private var showingNoticeDetails = false
+  @State private var discarding: UnsentCopy?
   @Environment(\.dynamicTypeSize) private var typeSize
 
   init(
@@ -1904,25 +1921,45 @@ struct MessageRow: View {
       if isUser, let provenance = model.row.provenanceLabel {
         Text(provenance).font(.caption).foregroundStyle(.supportingText)
       }
-      if isUser, !badges.isEmpty, !model.receipts.isEmpty,
-        model.receipts.map(\.lane) != implied.map({ [$0] })
-      {
-        receipt
-      } else {
-        delivery
-      }
+      if namesRecipients { receipt } else { delivery }
     }
     .padding(.leading, isUser && !typeSize.isAccessibilitySize ? 32 : 0)
     .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     .accessibilityElement(children: .contain).accessibilityLabel(title)
-    .messageTextActions(model.row.text, onReply: onReply, onStartSidechat: onStartSidechat)
+    .messageTextActions(
+      model.row.text, onReply: onReply, onStartSidechat: onStartSidechat,
+      discarding: unsentCopies, onDiscard: { discarding = $0 }
+    )
+    .confirmationDialog(
+      discarding?.question ?? "",
+      isPresented: Binding(get: { discarding != nil }, set: { if !$0 { discarding = nil } }),
+      titleVisibility: .visible, presenting: discarding
+    ) { copy in
+      Button(copy.confirmation, role: .destructive) { discard(copy.id) }
+    } message: { copy in
+      Text(copy.consequence)
+    }
   }
-  /// Who a Send went to once every recipient placed it, else each recipient's own state with its
-  /// own Check, or Restore and Discard. A recipient that is no longer saved reads as a removed
-  /// coordinator.
+  private var namesRecipients: Bool {
+    isUser && !badges.isEmpty && !model.receipts.isEmpty
+      && model.receipts.map(\.lane) != implied.map { [$0] }
+  }
+  private func name(_ receipt: Receipt) -> String {
+    badges[receipt.lane]?.name ?? "a removed coordinator"
+  }
+  private var unsentCopies: [UnsentCopy] {
+    if namesRecipients { return model.receipts.compactMap { $0.unsentCopy(named: name($0)) } }
+    return [UnsentCopy(delivery: model.row.delivery, inputID: model.row.inputID)].compactMap { $0 }
+  }
+  @ViewBuilder private func actions(for copy: UnsentCopy?) -> some View {
+    if let copy {
+      UnsentActions(
+        recovery: copy.unconfirmed ? .retry { retry(copy.id) } : .restore { restore(copy.id) },
+        discard: { discarding = copy }, name: copy.name)
+    }
+  }
   @ViewBuilder private var receipt: some View {
-    let names = model.receipts.map { badges[$0.lane]?.name ?? "a removed coordinator" }
-    if let summary = Receipt.summary(model.receipts, names: names) {
+    if let summary = Receipt.summary(model.receipts, names: model.receipts.map(name)) {
       Text(summary).font(.caption.weight(.medium)).foregroundStyle(.supportingText)
     } else {
       ForEach(model.receipts, id: \.lane) { receipt in
@@ -1933,21 +1970,7 @@ struct MessageRow: View {
           + Text(" " + receipt.line(badge.name)))
           .font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
         if let work = receipt.work { workLabel(work) }
-        switch receipt.status {
-        case .pending(.uncertain, let id?):
-          Button {
-            retry(id)
-          } label: {
-            Label("Check / retry", systemImage: "arrow.clockwise").frame(minHeight: 44)
-          }
-          .font(.callout).buttonStyle(.plain)
-          .accessibilityLabel("Check / retry \(badge.name)")
-          .accessibilityHint(
-            "Checks the original message ID and retries without creating another message.")
-        case .pending(.rejected, let id?):
-          RestoreAndDiscard(restore: { restore(id) }, discard: { discard(id) }, name: badge.name)
-        default: EmptyView()
-        }
+        actions(for: receipt.unsentCopy(named: name(receipt)))
       }
     }
   }
@@ -1958,20 +1981,7 @@ struct MessageRow: View {
         .fixedSize(horizontal: false, vertical: true)
     }
     if let work = model.row.work { workLabel(work) }
-    if model.row.delivery == .uncertain, let id = model.row.inputID {
-      Button {
-        retry(id)
-      } label: {
-        Label("Check / retry", systemImage: "arrow.clockwise")
-          .lineLimit(nil).fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
-      }
-      .font(.callout).buttonStyle(.plain)
-      .accessibilityHint(
-        "Checks the original message ID and retries without creating another message.")
-    }
-    if model.row.delivery == .rejected, let id = model.row.inputID {
-      RestoreAndDiscard(restore: { restore(id) }, discard: { discard(id) })
-    }
+    actions(for: unsentCopies.first)
   }
   /// What the coordinator reports about processing an input it accepted, apart from its delivery.
   private func workLabel(_ work: InputWorkState) -> some View {

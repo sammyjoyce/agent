@@ -251,13 +251,13 @@ the phone by cable. To allow that, list the app's bundle ID under `usbApps` in
   **Check / retry** already sent. That copy stays queued, since its
   coordinator may have it. The message's bubble reads "To Work
   and Personal" once every recipient has it. Otherwise it shows each
-  coordinator's delivery with its own **Check / retry**, or **Restore** and
-  **Discard**. A
-  coordinator with no record of it on this phone reads "Status unknown". The
-  bubble reads "Not sent to Personal" only after you discard Personal's copy, or
-  restore it and send it unchanged, which withdraws the original from Personal's
-  queue. If Personal later reports that it kept the original after all, the bubble reads
-  "Personal · Sent", then "Personal · Delivered" once it is placed.
+  coordinator's delivery with its own **Check / retry** or **Restore**, and
+  **Discard** beside either. A coordinator with no record on this phone reads
+  "Status unknown". Discarding Personal's unconfirmed copy leaves the bubble
+  for Work and shows "Personal · Discarded locally". If Personal refused the
+  original, discarding it or sending its restored copy unchanged shows
+  "Not sent to Personal". If Personal later reports that it kept the original,
+  the bubble reads "Personal · Sent", then "Personal · Delivered" once placed.
   Commands are never queued, so one a coordinator did not get because its
   connection dropped, or because you removed it meanwhile, is named under the
   feed ("Work did not get /status. It was removed."). If no coordinator got it,
@@ -316,7 +316,14 @@ the phone by cable. To allow that, list the app's bundle ID under `usbApps` in
   Once you clear the composer, the original stays even if you type or paste
   the same text again and send it. If
   you send something else instead, the original stays and still needs
-  attention, and **Discard** removes it. The refusal is saved with the queued
+  attention. To remove a refused or unconfirmed message, tap **Discard**
+  beside **Restore to composer** or **Check / retry**, or in the message's
+  menu. Confirm once to remove that local copy and its queued files. The
+  bubble disappears unless another recipient still has a copy. This works
+  in Main and in side chats. The phone won't retry the message. Discard
+  can't recall a copy the coordinator already received, so the message may
+  still appear in delivered history. Accepted messages have no **Discard**.
+  The refusal is saved with the queued
   message until it is sent again, so after a reconnect, an address edit or a
   relaunch the message still needs attention, with **Restore** and **Discard**
   rather than **Check / retry**, until its coordinator reports it accepted or
