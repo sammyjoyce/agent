@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { FeedbackStore } from "../feedback.js";
 import type { FeedbackBundle } from "../generated/FeedbackBundle.js";
 import type { CodingCaller } from "../generated/CodingCaller.js";
+import type { CodingDecisionOffer } from "../generated/CodingDecisionOffer.js";
 import type { CodingCommand } from "../generated/CodingCommand.js";
 import type { CodingAdmissionPlan } from "../generated/CodingAdmissionPlan.js";
 import type { CodingResult } from "../generated/CodingResult.js";
@@ -9,9 +10,12 @@ import type { ScheduledOccurrence } from "../generated/ScheduledOccurrence.js";
 import type { SourceKey } from "../generated/SourceKey.js";
 import type { TaskStore } from "../tasks.js";
 import { admitChangeIn, afterChangeCommit, changeScopes, codingTaskId } from "./admission.js";
+import type { AnswerAccess, NativeReceiver } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
 import { controlCoding, readCodingWork, respondCodingDecision, type CodingAccess } from "./decisions.js";
-import { codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
+import { signalCodingChangeIn } from "./facts.js";
+import { offerCodingNotice, resumeCodingNotices } from "./notices.js";
+import { assignmentIn, codingAssignments, codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
 import type { JobDecision } from "./job-intake.js";
 import { legacyOwner, nativeResolver } from "./legacy.js";
 import type { CodingSourceIntake } from "./source-intake.js";
@@ -43,6 +47,7 @@ export class CodingIntake {
   private readonly lane: Lane | undefined;
   private readonly plans = new Map<string, CodingAdmissionPlan>();
   private readonly holds = new Set<string>();
+  private native?: AnswerAccess;
 
   static async open(tasks: TaskStore, authority: CodingAuthority, startup: unknown, feedback?: FeedbackStore) {
     const intake = new CodingIntake(tasks, authority, startup, feedback);
@@ -84,6 +89,44 @@ export class CodingIntake {
     tasks.useLegacyPolicy(authority, nativeResolver(rules, authority));
   }
 
+  async connectNative(receiver: NativeReceiver) {
+    const { authority, tasks, lane } = this;
+    if (!lane) throw new CodingError("No native decision lane");
+    const access: AnswerAccess = {
+      authority, tasks, closed: receiver.closed, timeoutMs: receiver.timeoutMs,
+      current: id => {
+        const plan = this.plans.get(id);
+        if (!plan || !plan.responders.length || receiver.closed.aborted || authority.now() >= plan.expiresAt) return;
+        const { cause, isolation, destination } = plan.request;
+        return { ...lane, principal: cause.principal, isolation, destination };
+      },
+      grantRef: (id, fingerprint) => this.grant(id, fingerprint),
+      currentOffer: key => {
+        const offer = receiver.currentOffer(key);
+        const plan = offer && this.plans.get(offer.parentId);
+        if (plan && offer.head === plan.change.head && this.fresh(plan) && !receiver.closed.aborted) return offer;
+      },
+      currentTarget: key => receiver.currentTarget(key),
+      prepare: (subject, signal) => receiver.prepare(subject, signal),
+      apply: (take, signal) => receiver.apply(take, signal),
+      inspect: (key, signal) => receiver.inspect(key, signal),
+    };
+    authority.connectAnswers(access);
+    this.native = access;
+    await resumeCodingNotices(tasks, access);
+    const open = await tasks.session.snapshot(codingOpen, BACKGROUND_CONTEXT);
+    for (const id of open?.assignments ?? []) {
+      const saved = await codingAssignments.get(tasks.session, id);
+      if (!saved || !access.current(saved.parentId) || !saved.decisions?.some(d => d.answer && d.answer.delivery.type !== "resolved")) continue;
+      await tasks.session.commit(async tx => {
+        const assignment = await assignmentIn(tx, id);
+        await signalCodingChangeIn(tx, assignment);
+      }, BACKGROUND_CONTEXT);
+    }
+    tasks.session.resume();
+    return (offer: CodingDecisionOffer) => offerCodingNotice(tasks, access, offer);
+  }
+
   get hasHolds() { return this.holds.size > 0; }
 
   reservedInput(id: string) {
@@ -99,6 +142,11 @@ export class CodingIntake {
     return plan.observedAt <= now && now - plan.observedAt <= 60_000 && now < plan.expiresAt;
   }
 
+  private grant(id: string, fingerprint: string) {
+    const plan = this.plans.get(id);
+    if (plan && this.fresh(plan) && codingDigest([plan.request, plan.change]) === fingerprint) return plan.request.grantRef;
+  }
+
   private access(caller: CodingCaller): CodingAccess {
     const lane = this.lane;
     if (!lane || !sameLane(caller, lane)) throw new CodingError("Unknown coding lane");
@@ -112,9 +160,11 @@ export class CodingIntake {
         const { isolation, destination, cause } = plan.request;
         return { ...lane, principal: cause.principal, isolation, destination };
       },
-      grantRef: id => {
-        const plan = this.plans.get(id);
-        return plan && allowed(plan) && this.fresh(plan) ? plan.request.grantRef : undefined;
+      grantRef: (id, fingerprint) => this.grant(id, fingerprint),
+      currentQuestion: (parent, offer) => {
+        const { assignmentId, producer, turnId, nativeRequestId } = offer;
+        const live = this.native?.currentOffer({ assignmentId, producer: { ...producer }, turnId, nativeRequestId });
+        return !!live && codingDigest(live) === codingDigest(offer) && this.grant(parent.objectiveId, parent.fingerprint) === parent.grantRef;
       },
     };
   }

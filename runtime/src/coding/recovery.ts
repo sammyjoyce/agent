@@ -17,7 +17,7 @@ import { nativeConversationId } from "../tasks.js";
 import { codingTaskId } from "./admission.js";
 import { checkIntake, claimLink, holderFor, leadIndex } from "./changes.js";
 import { counterBindingMatches } from "./counter.js";
-import { answerOperation, answerReceipt, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
+import { answerBindingMatches, answerOperation, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
 import { codingChanged, codingRevision } from "./facts.js";
 import { linkedHandoff } from "./handoff.js";
 import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, type ReconcileTask } from "./records.js";
@@ -270,12 +270,8 @@ async function checkDecisions(storage: Storage, { parents, assignments, operatio
         }
         if (answer ? answer.delivery.type !== "resolved" : !decision.closed) hold("pending_decision", id, decision.id);
         if (!answer) continue;
-        const { coordinator, lane, epoch } = audience;
-        const receipt = answerReceipt({ coordinator, lane, epoch, parentId, assignmentId: id, decisionId: decision.id,
-          requestId: answer.requestId, expectedRevision: offer.revision, expectedVersion: offer.version, digest: offer.digest, choice: answer.choice });
         const expected = answerOperation(decision, answer.choice), operation = operations.get(expected.key);
-        if (receipt !== answer.receiptId || requests.has(answer.requestId) || !offer.choices.includes(answer.choice) ||
-            !operation || codingDigest({ ...operation, ordinals: [] }) !== codingDigest(expected)) hold("missing_link", "answer", decision.id);
+        if (requests.has(answer.requestId) || !operation || !answerBindingMatches(decision, operation)) hold("missing_link", "answer", decision.id);
         requests.add(answer.requestId);
         if (answer.delivery.type === "resolved") settled.add(expected.key);
         if (answer.delivery.type === "unknown") hold("uncertain_operation", "operation", expected.key);
@@ -290,6 +286,8 @@ function checkOperations({ assignments, operations, parents }: Inventory, hold: 
     const assignment = assignments.get(operation.assignmentId), parent = assignment && parents.get(assignment.parentId)?.parent;
     if (operation.key !== key || operationKey(operation) !== key || !assignment?.operationKeys.includes(key) ||
         !parent || parent.cause.coordinator !== operation.coordinator || parent.seeded !== parent.assignments.length) hold("missing_link", "operation", key);
+    if (operation.slot === "answer" && !assignment?.decisions?.some(item => item.answer && item.id === operation.cause &&
+        answerOperation(item, item.answer.choice).key === key)) hold("missing_link", "answer", key);
     if (!operation.ordinals.length && !settled.has(key)) hold("pending_operation", "operation", key);
     const dispatches = new Set<string>();
     for (const [index, dispatch] of operation.ordinals.entries()) {

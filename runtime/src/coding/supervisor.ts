@@ -6,6 +6,7 @@ import type { CodingParent } from "../generated/CodingParent.js";
 import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
 import type { TaskStore } from "../tasks.js";
 import { seedMember } from "./admission.js";
+import { actAnswer, nextAnswer, type AnswerAccess } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
 import { actCounter, nextCounterIn, settleCounterIn, type CounterAccess } from "./counter.js";
 import { reconcileDecisions } from "./decision-state.js";
@@ -116,6 +117,7 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
 export function installCodingSupervisor(registry: Registry, binding?: {
   requireTasks(): TaskStore;
   counter(): CounterAccess | undefined;
+  answers(): AnswerAccess | undefined;
   ready(signal: AbortSignal): Promise<void>;
 }) {
   function bound() {
@@ -152,7 +154,8 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             parent.seeded++;
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
-          const key = await nextCounterIn(tx, { tasks, parent, assignment }, bound().counter(), runtime.now());
+          const key = nextAnswer(assignment, bound().answers(), runtime.now()) ??
+            await nextCounterIn(tx, { tasks, parent, assignment }, bound().counter(), runtime.now());
           const observed = await parkingObservationDigest(tx, parent, assignment);
           if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
           return { status: "running", checkpoint: { phase: "park", observed } };
@@ -169,8 +172,12 @@ export function installCodingSupervisor(registry: Registry, binding?: {
           const parent = await parentIn(tx, tasks, assignment, task.conversationId);
           return { tasks, parent, assignment, observed: await parkingObservationDigest(tx, parent, assignment) };
         };
-        const evidence = await actCounter(runtime, context, task.state.checkpoint, owner.counter(), owner.requireTasks, read);
+        const { checkpoint } = task.state;
+        const operation = parseCoding("operation", await codingOperations.get(owner.requireTasks().session, checkpoint.key));
+        const settle = operation.slot === "answer" ? await actAnswer(runtime, context, checkpoint, owner.answers(), read) : undefined;
+        const evidence = operation.slot === "answer" ? undefined : await actCounter(runtime, context, checkpoint, owner.counter(), owner.requireTasks, read);
         await runtime.commit(async tx => {
+          await settle?.(tx);
           const subject = await read(tx);
           if (evidence) await settleCounterIn(tx, evidence, subject, runtime.now());
           if (!subject) return retired;

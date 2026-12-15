@@ -16,14 +16,15 @@ import { codingTaskId } from "./admission.js";
 import type { CodingAuthority } from "./authority.js";
 import { actionable, answerOperation, answerReceipt, episodeId, matchesBinding, nativeQuestion, noticeRequest, ownsParent, reconcileDecisions } from "./decision-state.js";
 import { markChanged, signalCodingChangeIn } from "./facts.js";
-import { assignmentIn, codingAssignments, codingDigest, CodingError, codingKind, codingOpen, codingSupervisorVersion,
+import { assignmentIn, codingAssignments, codingDigest, CodingError, codingKind, codingOpen, codingOperations, codingSupervisorVersion,
   parseCoding, piTaskId, reservationIn, retainOperationIn } from "./records.js";
 
 /** Server-owned callbacks, sampled inside the Session commit. Never deserialize these from a request. */
 export type CodingAccess = {
   authority: CodingAuthority;
   current(parentId: string): CodingAudience | undefined;
-  grantRef?(parentId: string): string | undefined;
+  grantRef?(parentId: string, fingerprint: string): string | undefined;
+  currentQuestion?(parent: CodingParent, offer: CodingDecisionOffer): boolean;
 };
 
 type Member = { assignment: CodingAssignment; live: boolean };
@@ -39,7 +40,7 @@ function current(tasks: TaskStore, access: CodingAccess, parent: CodingParent, e
   return audience;
 }
 
-async function liveIn(tx: Tx, assignment: CodingAssignment, conversationId: ConversationId): Promise<boolean> {
+export async function liveDecisionIn(tx: Tx, assignment: CodingAssignment, conversationId: ConversationId): Promise<boolean> {
   const { route } = assignment;
   if (route.type !== "current" || assignment.incomplete ||
       assignment.cursors.reduce((count, cursor) => count + cursor.through, 0) !== assignment.facts.length) return false;
@@ -70,7 +71,7 @@ async function ownerIn(tx: Tx, tasks: TaskStore, access: CodingAccess, parentId:
       if (reservation.holder.type !== "assignment" || reservation.holder.role !== member.spec.role || reservation.releaseEvidence.length ||
           codingDigest(reservation.scope) !== codingDigest(member.spec.scopes[index])) throw new CodingError("Coding reservation changed");
     }
-    members.push({ assignment, live: await liveIn(tx, assignment, conversationId) });
+    members.push({ assignment, live: await liveDecisionIn(tx, assignment, conversationId) });
   }
   current(tasks, access, parent, audience);
   return { parent, conversationId, audience, members };
@@ -148,7 +149,8 @@ export async function respondCodingDecision(tasks: TaskStore, access: CodingAcce
     const receiptId = answerReceipt(reply);
     if (decision.answer?.receiptId === receiptId) return { receiptId, status: decision.answer.delivery.type };
     checkRequest(owner, reply.requestId);
-    if (!available(owner, member) || !actionable(owner.parent, assignment, decision, access.authority.now())) {
+    if (!available(owner, member) || !actionable(owner.parent, assignment, decision, access.authority.now()) ||
+        access.currentQuestion?.(owner.parent, offer) === false) {
       throw new CodingError("Coding decision is not actionable");
     }
     await retainOperationIn(tx, tasks, answerOperation(decision, reply.choice));
@@ -178,8 +180,7 @@ export async function withdrawCodingDecision(tasks: TaskStore, authority: Coding
   tasks.session.resume();
 }
 
-/** Record correlated native evidence, including late evidence after a stop. Never recreate a send permit. */
-export async function recordCodingResolution(tasks: TaskStore, authority: CodingAuthority,
+export async function recordLegacyResolution(tasks: TaskStore, authority: CodingAuthority,
   input: Address & { decisionId: string; receiptId: string }, delivery: Exclude<CodingAnswerDelivery, { type: "pending" }>) {
   const address = structuredClone(input), evidence = structuredClone(delivery);
   await tasks.session.commit(async tx => {
@@ -190,6 +191,10 @@ export async function recordCodingResolution(tasks: TaskStore, authority: Coding
         (evidence.type !== "unknown" && evidence.type !== "resolved")) throw new CodingError("Unmatched coding receipt");
     if (codingDigest(answer.delivery) === codingDigest(evidence)) return;
     if (answer.delivery.type === "resolved") throw new CodingError("Coding receipt already resolved");
+    const owner = await tasks.codingIn(tx, address.parentId);
+    const key = answerOperation(decision, answer.choice).key;
+    const operation = parseCoding("operation", await codingOperations.valueIn(tx, key));
+    if (!owner || owner.parent.intake || operation.ordinals.length) throw new CodingError("Missing native answer evidence");
     answer.delivery = evidence;
     markChanged(assignment);
     await signalCodingChangeIn(tx, assignment);
@@ -230,7 +235,7 @@ function controls(owner: Owner, access: CodingAccess): CodingControlAction[] {
   if ((parent.controls?.length ?? 0) >= 127 || !members.length) return choices;
   if (members.every(item => item.assignment.desired === "inspect")) choices.unshift("pause");
   if (members.every(({ live, assignment }) => live && assignment.desired === "pause" && assignment.processedRev === assignment.factRev) &&
-      access.grantRef?.(parent.objectiveId) === parent.grantRef) choices.unshift("resume");
+      access.grantRef?.(parent.objectiveId, parent.fingerprint) === parent.grantRef) choices.unshift("resume");
   return choices;
 }
 
@@ -277,7 +282,7 @@ function project(owner: Owner, member: Member, access: CodingAccess): CodingWork
   const episodes = assignment.decisions ?? [];
   const now = access.authority.now();
   const questions = !available(owner, member) ? [] : episodes.filter(item =>
-    item.id === episodeId(audience, item.offer) && actionable(parent, assignment, item, now))
+    item.id === episodeId(audience, item.offer) && actionable(parent, assignment, item, now) && access.currentQuestion?.(parent, item.offer) !== false)
     .map(({ id: decisionId, offer: { version, action, choices, digest, expiresAt } }) => ({ decisionId, version, action, choices: [...choices], digest, expiresAt }));
   const pendingAnswers = episodes.filter(item => item.answer?.delivery.type === "pending").length;
   const unknownAnswers = episodes.filter(item => item.answer?.delivery.type === "unknown").length;

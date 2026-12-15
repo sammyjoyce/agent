@@ -4,11 +4,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { BackgroundScheduler } from "../src/background.js";
 import { changeScopes } from "../src/coding/admission.js";
 import { CodingIntake } from "../src/coding/intake.js";
-import { codingDigest, CodingError } from "../src/coding/records.js";
+import { assignmentIn, codingDigest, CodingError } from "../src/coding/records.js";
 import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { CoordinatorEnvironment } from "../src/environment.js";
 import { LocalFiles } from "../src/failover/retained-files.js";
@@ -18,11 +19,12 @@ import type { SourceBatch } from "../src/generated/SourceBatch.js";
 import { SourceJournal } from "../src/sources.js";
 import { TaskError, type HostCall } from "../src/tasks.js";
 import { binding, host as fixtureHost } from "./delegation.js";
+import type { CodingDecisionOffer } from "../src/generated/CodingDecisionOffer.js";
 import type { CodingCaller } from "../src/generated/CodingCaller.js";
 import type { CodingAdmissionPlan } from "../src/generated/CodingAdmissionPlan.js";
 import type { CodingStartup } from "../src/generated/CodingStartup.js";
 import { DAY, START, exampleJob, planned, pump } from "./fixtures/background-runtime.js";
-import { openCoding, request } from "./fixtures/coding-runtime.js";
+import { openCoding, producer, request } from "./fixtures/coding-runtime.js";
 
 const lane = { coordinator: "fixture", lane: "boot-a", epoch: "41" };
 const owner: CodingCaller = { ...lane, identity: { type: "unixOwner" } };
@@ -40,6 +42,7 @@ async function fixture(t: TestContext) {
   };
   t.after(async () => { await app.close(); await rm(directory, { recursive: true, force: true }); });
   const input = request("original", "base");
+  input.destination = (await app.session.root(context)).id.toString();
   input.cause.origin = "chat";
   const plan: CodingAdmissionPlan = { origin: { type: "chat", project: "demo" }, request: input,
     change: { forge: "example.invalid", baseRepositoryId: "base", headRepositoryId: "base", baseRef: "main", branch: "feature",
@@ -53,6 +56,49 @@ async function fixture(t: TestContext) {
   const open = () => CodingIntake.open(app.tasks, app.authority, startup);
   return { ...app, registry, directory, plan, startup, command, open, reopen };
 }
+
+test("the authenticated lane offers only the live native question and holds the winning receipt without a grant", async t => {
+  const app = await fixture(t), service = await app.open();
+  const first = await service.run(owner, app.command);
+  assert.ok(first.type === "request" && first.match.type === "created");
+  const { parentId, assignmentId } = first.match;
+  await app.parked(assignmentId);
+  await app.session.commit(async tx => { (await assignmentIn(tx, assignmentId)).activeAttemptRefs.push(producer.attempt); }, context);
+  const offer: CodingDecisionOffer = { parentId, assignmentId, revision: 1, activation: 1, writerGeneration: 1, producer,
+    turnId: "private-turn", nativeRequestId: "private-question", head, digest: "a".repeat(64), action: "runChecks",
+    choices: ["approveOnce", "decline"], expiresAt: app.clock.now() + 20_000, version: 1 };
+  let live: CodingDecisionOffer | undefined = offer;
+  const calls: string[] = [];
+  const publish = await service.connectNative({ closed: t.signal, timeoutMs: 5_000,
+    currentOffer: () => live, currentTarget: () => undefined,
+    async prepare() { calls.push("prepare"); return undefined; }, async apply() { calls.push("apply"); },
+    async inspect() { calls.push("inspect"); return undefined; },
+  });
+  await assert.rejects(publish({ ...offer, digest: "b".repeat(64) }), CodingError);
+  const id = await publish(offer);
+  assert.equal(await publish(offer), id);
+  const inspect = async () => {
+    const view = await service.run(peer, { type: "inspect" });
+    assert.ok(view.type === "inspect" && view.work[0]);
+    assert.doesNotMatch(JSON.stringify(view), /private-turn|private-question|private-grant/);
+    return view.work[0];
+  };
+  const input = { ...lane, parentId, assignmentId, decisionId: id, requestId: "desktop", expectedRevision: 1,
+    expectedVersion: 1, digest: offer.digest, choice: "approveOnce" } as const;
+  assert.deepEqual((await inspect()).questions.map(q => q.decisionId), [id]);
+  live = undefined;
+  assert.deepEqual((await inspect()).questions, []);
+  await assert.rejects(service.run(owner, { type: "respondDecision", input }), CodingError);
+  live = offer;
+  const other = { ...input, requestId: "phone", choice: "decline" } as const;
+  const both = await Promise.allSettled([service.run(owner, { type: "respondDecision", input }),
+    service.run(peer, { type: "respondDecision", input: other })]);
+  assert.equal(both.filter(result => result.status === "fulfilled").length, 1);
+  assert.equal((await inspect()).pendingAnswers, 1);
+  assert.deepEqual((await inspect()).questions, []);
+  assert.equal((await app.assignment(assignmentId)).operationKeys.length, 1);
+  assert.deepEqual(calls, []);
+});
 
 test("the owner and a named device admit one authorized plan, inspect the same lead and pause it once", async t => {
   const app = await fixture(t), service = await app.open();

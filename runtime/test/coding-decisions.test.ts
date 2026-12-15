@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import { controlCoding, offerCodingDecision, publishCodingNotice, readCodingWork, recordCodingResolution,
+import { controlCoding, offerCodingDecision, publishCodingNotice, readCodingWork, recordLegacyResolution,
   respondCodingDecision, withdrawCodingDecision, type CodingAccess } from "../src/coding/decisions.js";
 import { recordCodingFact } from "../src/coding/facts.js";
 import { assignmentIn, codingClaims, codingOperations, CodingError } from "../src/coding/records.js";
@@ -174,7 +174,7 @@ test("a replacement owner hides the old prompt but retains the outstanding answe
   assert.equal((await row())?.pendingAnswers, 1);
   assert.deepEqual((await row())?.questions, []);
   await assert.rejects(respondCodingDecision(next.tasks, successor, reply(decisionId)), CodingError);
-  await recordCodingResolution(next.tasks, next.authority, { assignmentId, parentId, decisionId, receiptId: answer.receiptId },
+  await recordLegacyResolution(next.tasks, next.authority, { assignmentId, parentId, decisionId, receiptId: answer.receiptId },
     { type: "unknown" });
   assert.equal((await row())?.unknownAnswers, 1);
   assert.deepEqual(await readCodingWork(next.tasks, access(next, { ...audience, principal: "different" })), []);
@@ -277,14 +277,14 @@ test("supersession keeps answer uncertainty protected until matching resolution;
   const decisionId = await offerCodingDecision(app.tasks, access(app), offer);
   const { receiptId } = await respondCodingDecision(app.tasks, access(app), reply(decisionId));
   const address = { decisionId, assignmentId, parentId, receiptId };
-  await recordCodingResolution(app.tasks, app.authority, address, { type: "unknown" });
+  await recordLegacyResolution(app.tasks, app.authority, address, { type: "unknown" });
   const nextId = await offerCodingDecision(app.tasks, access(app), { ...offer, version: 2, digest: "b".repeat(64) });
   const { app: next, reasons } = await reopen();
   assert.ok(reasons.includes("uncertain_operation"));
   assert.equal((await readCodingWork(next.tasks, access(next)))[0]?.state, "answerUnknown");
   await assert.rejects(respondCodingDecision(next.tasks, access(next), { ...reply(nextId, "next"), expectedVersion: 2, digest: "b".repeat(64) }), CodingError);
-  await assert.rejects(recordCodingResolution(next.tasks, next.authority, { ...address, receiptId: "not-this-answer" }, { type: "resolved", resolutionRef: "proof" }), CodingError);
-  await recordCodingResolution(next.tasks, next.authority, address, { type: "resolved", resolutionRef: "private-resolution" });
+  await assert.rejects(recordLegacyResolution(next.tasks, next.authority, { ...address, receiptId: "not-this-answer" }, { type: "resolved", resolutionRef: "proof" }), CodingError);
+  await recordLegacyResolution(next.tasks, next.authority, address, { type: "resolved", resolutionRef: "private-resolution" });
   assert.equal((await readCodingWork(next.tasks, access(next)))[0]?.questions[0]?.decisionId, nextId);
   await pump(async () => (await next.parked(assignmentId)).state.until === offer.expiresAt);
   next.clock.advance(60_000);
