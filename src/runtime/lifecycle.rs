@@ -51,6 +51,7 @@ impl RequestLifecycle {
             | RuntimeCommand::DetachConversation
             | RuntimeCommand::DetachTaskGraph
             | RuntimeCommand::Interrupt
+            | RuntimeCommand::WorkerObservation { .. }
             | RuntimeCommand::HostReply { .. }
             | RuntimeCommand::Watch
             | RuntimeCommand::ConnectWorker { .. }

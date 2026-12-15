@@ -303,6 +303,34 @@ impl LocalRexEndpoint {
     fn as_str(&self) -> &str {
         &self.raw
     }
+
+    // Rex's SDK decodes and normalizes Unix URLs. Accept only a bare socket
+    // path whose interpretation agrees across the SDK and the CLI.
+    fn sdk_socket(&self) -> Option<&str> {
+        let path = self.as_str().strip_prefix("unix://")?;
+        // Rust's trim and JavaScript's differ on U+FEFF; keep to ASCII.
+        let plain = path.is_ascii()
+            && path.trim() == path
+            && !path.contains('%')
+            && !path.chars().any(char::is_control)
+            // Path::components() hides `.`, so read the segments.
+            && path.strip_prefix('/').is_some_and(|rest| {
+                rest.split('/').all(|part| !matches!(part, "" | "." | ".."))
+            });
+        plain.then_some(path)
+    }
+}
+
+pub(crate) fn validate_coding_server(server: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        LocalRexEndpoint::parse(server)?
+            .sdk_socket()
+            .is_some_and(|socket| {
+                !socket.ends_with("/rex/server.sock") && !socket.ends_with("/rex/run/server.sock")
+            }),
+        "Coding observation requires a private Unix socket"
+    );
+    Ok(())
 }
 
 fn valid_ssh_authority(authority: &str) -> bool {
@@ -555,24 +583,13 @@ impl RexClient {
     pub fn sdk_server(&self) -> Option<&str> {
         match &self.route {
             RexRoute::Personal => Some("personal"),
-            // The SDK takes a bare absolute path verbatim, but parses a
-            // unix:// URL: it decodes escapes, resolves `..` and trims. A path
-            // it could read differently gets no SDK at all.
-            RexRoute::Private(endpoint) if endpoint.kind == EndpointKind::Unix => {
-                let path = endpoint.as_str().strip_prefix("unix://")?;
-                // Rust's trim and JavaScript's differ on U+FEFF; keep to ASCII.
-                let plain = path.is_ascii()
-                    && path.trim() == path
-                    && !path.contains('%')
-                    && !path.chars().any(char::is_control)
-                    // Path::components() hides `.`, so read the segments.
-                    && path.strip_prefix('/').is_some_and(|rest| {
-                        rest.split('/').all(|part| !matches!(part, "" | "." | ".."))
-                    });
-                plain.then_some(path)
-            }
-            RexRoute::Private(_) => None,
+            RexRoute::Private(endpoint) => endpoint.sdk_socket(),
         }
+    }
+
+    /// Managed readers never use the personal SDK route or an SSH fallback.
+    pub fn coding_socket(&self) -> Option<&str> {
+        self.is_private().then(|| self.sdk_server()).flatten()
     }
 
     pub fn is_private(&self) -> bool {

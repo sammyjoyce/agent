@@ -58,7 +58,7 @@ async fn reset_client_does_not_cancel_admitted_owned_work() {
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
     let owner = runtime.clone();
-    let mut handler = tokio::spawn(async move { handle(server, owner, broker).await });
+    let mut handler = tokio::spawn(async move { handle(server, owner, broker, None).await });
     let observe = async {
         let mut command = serde_json::to_vec(&RuntimeCommand::Logout).unwrap();
         command.push(b'\n');

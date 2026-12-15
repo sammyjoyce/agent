@@ -158,6 +158,7 @@ export class HostRequests {
       let operation = command;
       while (operation.type === "on_node") operation = operation.command;
       const timeout = operation.type === "exec" ? operation.timeout_seconds * 1000 + 10_000
+        : operation.type === "observe" && operation.cursor !== null ? 610_000
         : operation.type === "browser" ? 170_000
         : operation.type === "background" && operation.request.type === "poll_sources" ? 930_000
         : operation.type === "history" ? 930_000 : operation.type === "embed" ? 330_000
@@ -167,7 +168,8 @@ export class HostRequests {
         this.pending.delete(call); dispose();
         reject(new TaskError("The execution client did not confirm the operation; inspect its state before retrying"));
       }, timeout);
-      const cancelReason = operation.type === "embed" ? "History embedding was interrupted"
+      const cancelReason = operation.type === "observe" || operation.type === "describe" ? "Coding observation was interrupted"
+        : operation.type === "embed" ? "History embedding was interrupted"
         : operation.type === "read_file" ? "File read was interrupted" : undefined;
       this.pending.set(call, { request, resolve, reject, timer, cancelled: false, ...(cancelReason === undefined ? {} : { cancelReason }), dispose });
       signal?.addEventListener("abort", aborted, { once: true });

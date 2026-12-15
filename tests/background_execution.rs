@@ -247,6 +247,7 @@ async fn stopping_one_background_actor_drains_its_real_process_and_preserves_the
     collect(
         runtime
             .request(RuntimeCommand::SetConnectedNodes {
+                placement: None,
                 host_ids: vec![host_id.into()],
             })
             .await

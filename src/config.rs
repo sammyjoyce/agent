@@ -91,6 +91,9 @@ pub struct ClientConfig {
     #[serde(default)]
     pub trusted_user_ids: Vec<NonZeroU64>,
     pub node_name: Option<String>,
+    /// Absent preserves ordinary registrations and disables all managed reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_policy: Option<NodePolicy>,
     /// Local Chrome connection settings never travel to another host.
     pub browser: Option<crate::browser::BrowserConfig>,
     /// APNs credentials are coordinator-local and never announced to workers.
@@ -112,6 +115,69 @@ pub struct ClientConfig {
     /// Optional autonomous execution caps per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_budget: Option<TaskBudget>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePolicy {
+    /// Omit on a coordinator with no local execution node.
+    pub local_host_id: Option<String>,
+    pub nodes: std::collections::BTreeMap<String, NodeAccess>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeAccess {
+    /// Authenticated Tailscale stable ID. Never a display name or claimed address.
+    pub peer: Option<String>,
+    /// No profile means ordinary work only. Apple nodes never serve portable work.
+    pub profile: Option<crate::protocol::coding::CodingProfile>,
+    pub server: Option<String>,
+}
+
+impl NodePolicy {
+    pub fn local(&self) -> Option<&NodeAccess> {
+        self.nodes.get(self.local_host_id.as_ref()?)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.local_host_id.is_none() || self.local().is_some(),
+            "Local node is not permitted by node_policy"
+        );
+        for (id, access) in &self.nodes {
+            ensure!(
+                crate::rex::HostId::parse(id)?.as_str() == id,
+                "node_policy requires canonical registered node IDs"
+            );
+            if self.local_host_id.as_ref() == Some(id) {
+                ensure!(
+                    access.peer.is_none(),
+                    "A local registration cannot name a remote peer"
+                );
+            } else {
+                let peer = access
+                    .peer
+                    .as_ref()
+                    .context("A remote registration needs a stable peer ID")?;
+                crate::tailnet::PeerPolicy::new(std::slice::from_ref(peer), &[])?;
+            }
+            ensure!(
+                access.profile.is_some() == access.server.is_some(),
+                "A coding profile needs an explicit private Rex server"
+            );
+            if let Some(server) = &access.server {
+                crate::rex::validate_coding_server(server)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NodeAccess {
+    pub fn general(&self) -> bool {
+        self.profile != Some(crate::protocol::coding::CodingProfile::Apple)
+    }
 }
 
 impl ClientConfig {
@@ -145,6 +211,7 @@ impl Default for ClientConfig {
             trusted_nodes: Vec::new(),
             trusted_user_ids: Vec::new(),
             node_name: None,
+            node_policy: None,
             browser: None,
             apns: None,
             failover: None,
@@ -349,6 +416,9 @@ pub fn load(explicit: Option<&Path>) -> Result<ClientConfig> {
 
 fn validate(config: &mut ClientConfig) -> Result<()> {
     config.model.validate()?;
+    if let Some(policy) = &config.node_policy {
+        policy.validate()?;
+    }
     let home = dirs::home_dir();
     if let Some(apns) = &mut config.apns {
         ensure!(
@@ -617,6 +687,35 @@ pub fn program() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use crate::config::{context_repository_path, load, tailnet_address, validate_coordinator};
+
+    #[test]
+    fn private_placement_requires_registered_ids_peer_ownership_and_an_unambiguous_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let id = "44444444-4444-4444-8444-444444444444";
+        let config = format!(
+            r#"[node_policy.nodes.{id}]
+peer = "nSyntheticPeer"
+profile = "portable"
+server = "unix:///isolated/server.sock"
+"#
+        );
+        std::fs::write(&path, &config).unwrap();
+        assert!(load(Some(&path)).unwrap().node_policy.is_some());
+        for invalid in [
+            config.replace(id, "display-name"),
+            config.replace("peer = \"nSyntheticPeer\"", ""),
+            config.replace("unix:///isolated/server.sock", "ssh://fixture.invalid"),
+            config.replace("unix:///isolated/server.sock", "personal"),
+            config.replace("/isolated/", "/isolated/../"),
+            config.replace("/isolated/", "/runtime/rex/"),
+            config.replace("/isolated/", "/state/rex/run/"),
+            config.replace("server = \"unix:///isolated/server.sock\"", ""),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(load(Some(&path)).is_err());
+        }
+    }
 
     #[test]
     fn provider_default_model_roundtrips_without_changing_the_application_default() {

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+pub mod coding;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Pi's own-conversation ledger. Imported transcripts and fork ancestors are not
@@ -119,6 +121,12 @@ pub struct WorkerCapabilities {
     /// its default profile, which belongs to another account.
     #[serde(default)]
     pub browser_profiles: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub coding_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub coding_endpoint: Option<coding::CodingEndpoint>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -439,6 +447,9 @@ pub enum RuntimeCommand {
     },
     SetConnectedNodes {
         host_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        placement: Option<coding::NodePlacement>,
     },
     Environment {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -810,6 +821,9 @@ pub enum RuntimeCommand {
     },
     DetachWorker,
     Interrupt,
+    WorkerObservation {
+        observation: Box<coding::WorkerObservation>,
+    },
     HostReply {
         call_id: String,
         result: HostResult,
@@ -1582,6 +1596,14 @@ pub enum HostCommand {
     InspectWorker {
         binding: WorkerRef,
     },
+    Describe {
+        target: Box<coding::ObservationTarget>,
+    },
+    Observe {
+        subscription: Box<coding::ObservationSubscription>,
+        /// None opens a watch and reads its snapshot. Cursor 0 waits for its first invalidation.
+        cursor: Option<u32>,
+    },
     OnNode {
         host_id: String,
         command: Box<HostCommand>,
@@ -1715,6 +1737,20 @@ pub enum ImageMediaType {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostResult {
+    Described {
+        target: Box<coding::ObservationTarget>,
+        rex_api_revision: u16,
+        available_inspections: u16,
+        #[ts(type = "number")]
+        observed_at_ms: u64,
+        /// This read-only version cannot certify descendant containment.
+        containment_verified: bool,
+    },
+    Observed {
+        subscription: Box<coding::ObservationSubscription>,
+        sequence: u32,
+        update: coding::ObservationUpdate,
+    },
     AttachmentWritten {
         next_offset: u32,
         path: Option<String>,
@@ -1889,8 +1925,18 @@ pub enum RuntimeEventKind {
     NodeRegistered {
         host_id: String,
     },
+    WorkerObservationCancel {
+        subscription: Box<coding::ObservationSubscription>,
+    },
+    WorkerObservationAck {
+        subscription: Box<coding::ObservationSubscription>,
+        sequence: u32,
+    },
     WorkerReady {
         connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        coding_version: Option<u16>,
         /// Missing from coordinators older than owner floors.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Uuid>")]
@@ -2581,6 +2627,19 @@ mod tests {
         ImportedConversationSummary, RuntimeCommand, RuntimeEventKind, SearchMode, ToolHistory,
         ToolStatus,
     };
+
+    #[test]
+    fn legacy_registrations_round_trip_without_an_implicit_coding_offer_or_ack() {
+        let ready = r#"{"type":"worker_ready","connection_id":"7"}"#;
+        let event: RuntimeEventKind = serde_json::from_str(ready).unwrap();
+        assert_eq!(serde_json::to_string(&event).unwrap(), ready);
+        let online = r#"{"type":"set_connected_nodes","host_ids":[]}"#;
+        let command: RuntimeCommand = serde_json::from_str(online).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), online);
+        let capabilities = r#"{"resume_agent":true,"browser":true,"browser_user_tabs":false,"browser_screenshots":false,"browser_profiles":false}"#;
+        let offer: super::WorkerCapabilities = serde_json::from_str(capabilities).unwrap();
+        assert_eq!(serde_json::to_string(&offer).unwrap(), capabilities);
+    }
 
     #[test]
     fn import_chatgpt_command_round_trips_on_the_wire() {

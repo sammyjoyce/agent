@@ -11,12 +11,19 @@ import type { HistoryResponse } from "./HistoryResponse.js";
 import type { HostDelivery } from "./HostDelivery.js";
 import type { ImageMediaType } from "./ImageMediaType.js";
 import type { MachineSnapshot } from "./MachineSnapshot.js";
+import type { ObservationSubscription } from "./ObservationSubscription.js";
+import type { ObservationTarget } from "./ObservationTarget.js";
+import type { ObservationUpdate } from "./ObservationUpdate.js";
 import type { ResourceReport } from "./ResourceReport.js";
 import type { UsageAvailability } from "./UsageAvailability.js";
 import type { WorkerPresence } from "./WorkerPresence.js";
 import type { WorkerRef } from "./WorkerRef.js";
 
-export type HostResult = { "type": "attachment_written", next_offset: number, path: string | null, } | { "type": "browser", response: BrowserResponse, } | { "type": "background", response: BackgroundResponse, } | { "type": "dreams", reply: DreamsReply, } | { "type": "machine_snapshot", snapshot: MachineSnapshot, } | { "type": "usage", usage: UsageAvailability, } | { "type": "shared_guidance", global: GuidanceSnapshot, workflow_policy: string, context_repositories: Array<ContextRepository>, context_sources: Array<GuidanceSource>, } | { "type": "project_guidance", snapshot: GuidanceSnapshot, } | { "type": "history", response: HistoryResponse, } | { "type": "embeddings", batch: EmbeddingBatch, } | { "type": "worker_presence", presence: WorkerPresence, } | { "type": "context_matches", matches: Array<ContextMatch>, truncated: boolean, } | { "type": "resource", report: ResourceReport, } | { "type": "process", exit_code: number, stdout: string, stderr: string, truncated: boolean, } | { "type": "file", content: string, truncated: boolean, } | { "type": "image_chunk", media_type: ImageMediaType, size_bytes: number, stamp: string, at: number, data_base64: string, } | { "type": "written" } | { "type": "spawned", binding: WorkerRef, } | { "type": "creation_uncertain", session_id: string | null, } | { "type": "not_started", message: string, } | { "type": "failed", message: string,
+export type HostResult = { "type": "described", target: ObservationTarget, rex_api_revision: number, available_inspections: number, observed_at_ms: number,
+/**
+ * This read-only version cannot certify descendant containment.
+ */
+containment_verified: boolean, } | { "type": "observed", subscription: ObservationSubscription, sequence: number, update: ObservationUpdate, } | { "type": "attachment_written", next_offset: number, path: string | null, } | { "type": "browser", response: BrowserResponse, } | { "type": "background", response: BackgroundResponse, } | { "type": "dreams", reply: DreamsReply, } | { "type": "machine_snapshot", snapshot: MachineSnapshot, } | { "type": "usage", usage: UsageAvailability, } | { "type": "shared_guidance", global: GuidanceSnapshot, workflow_policy: string, context_repositories: Array<ContextRepository>, context_sources: Array<GuidanceSource>, } | { "type": "project_guidance", snapshot: GuidanceSnapshot, } | { "type": "history", response: HistoryResponse, } | { "type": "embeddings", batch: EmbeddingBatch, } | { "type": "worker_presence", presence: WorkerPresence, } | { "type": "context_matches", matches: Array<ContextMatch>, truncated: boolean, } | { "type": "resource", report: ResourceReport, } | { "type": "process", exit_code: number, stdout: string, stderr: string, truncated: boolean, } | { "type": "file", content: string, truncated: boolean, } | { "type": "image_chunk", media_type: ImageMediaType, size_bytes: number, stamp: string, at: number, data_base64: string, } | { "type": "written" } | { "type": "spawned", binding: WorkerRef, } | { "type": "creation_uncertain", session_id: string | null, } | { "type": "not_started", message: string, } | { "type": "failed", message: string,
 /**
  * Missing on older workers; absence makes no claim about execution.
  */

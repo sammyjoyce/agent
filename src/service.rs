@@ -242,12 +242,25 @@ async fn serve_owner(
         .and_then(|launch| launch.config.as_deref())
         .map(|path| crate::config::load(Some(Path::new(path))))
         .transpose()?;
+    let sdk_server = match config
+        .as_ref()
+        .and_then(|config| config.node_policy.as_ref())
+    {
+        Some(policy)
+            if !policy
+                .local()
+                .is_some_and(crate::config::NodeAccess::general) =>
+        {
+            None
+        }
+        _ => rex.sdk_server(),
+    };
     let owner = Runtime::start_with_notifications(
         script,
         claim,
         config.as_ref().and_then(|config| config.apns.as_ref()),
         StartRecord::for_config(config.as_ref()),
-        rex.sdk_server(),
+        sdk_server,
     )?;
     let background = if owner.restore_held() {
         eprintln!("{}", crate::backup::hold_notice(state));
@@ -263,7 +276,8 @@ async fn serve_owner(
             rex,
             dreams,
             dreams_source,
-        )
+        )?
+        .with_node_policy(config.and_then(|config| config.node_policy), &owner)
     };
     let prepared = tokio::select! {
         biased;
@@ -322,7 +336,7 @@ async fn serve_owner(
                 Ok((stream, _)) => {
                     let runtime = owner.clone();
                     let broker = broker.clone();
-                    clients.spawn(async move { handle(stream, runtime, broker).await });
+                    clients.spawn(async move { handle(stream, runtime, broker, None).await });
                 }
                 Err(error) => break Err(error.into()),
             },
@@ -403,7 +417,7 @@ async fn prepare(
     }
     let broker = broker(bootstrap.as_ref())?;
     if let Some(bootstrap) = bootstrap {
-        crate::broker::initialize(owner, bootstrap).await?;
+        crate::broker::initialize(owner, bootstrap, &broker).await?;
     }
     Ok(broker)
 }
@@ -435,24 +449,24 @@ async fn authenticated(
     runtime: Arc<Runtime>,
     broker: Arc<Broker>,
     peer: std::net::SocketAddr,
-    authorization: impl Future<Output = Result<()>>,
+    authorization: impl Future<Output = Result<Option<String>>>,
 ) -> Result<()> {
     let authorization = tokio::select! {
         result = authorization => result,
         _ = runtime.stopping() => return Ok(()),
     };
-    if let Err(error) = authorization {
+    let authenticated_peer = authorization.inspect_err(|error| {
         runtime.record_peer_rejected(peer, &error.to_string());
-        return Err(error);
-    }
+    })?;
     crate::tailnet::keepalive(&stream)?;
-    handle(stream, runtime, broker).await
+    handle(stream, runtime, broker, authenticated_peer).await
 }
 
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     runtime: Arc<Runtime>,
     broker: Arc<Broker>,
+    authenticated_peer: Option<String>,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(BufReader::new(reader));
@@ -557,7 +571,15 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         command => command,
     };
     if let RuntimeCommand::ConnectWorker { node } = command {
-        return broker.worker(reader, writer, &runtime, node).await;
+        return broker
+            .worker(
+                reader,
+                writer,
+                &runtime,
+                node,
+                authenticated_peer.as_deref(),
+            )
+            .await;
     }
     if matches!(command, RuntimeCommand::Watch) {
         let mut notices = runtime.subscribe();
@@ -1728,6 +1750,7 @@ mod tests {
             },
             runtime.clone(),
             broker,
+            None,
         ));
         let (reader, mut writer) = tokio::io::split(client);
         write_frame(&mut writer, &chatgpt_import("export.zip"))
@@ -2070,6 +2093,7 @@ mod tests {
         write_frame(
             &mut client,
             &RuntimeCommand::SetConnectedNodes {
+                placement: None,
                 host_ids: vec!["forged".into()],
             },
         )
@@ -2257,7 +2281,7 @@ mod tests {
                     .unwrap(),
                 ),
                 peer,
-                async { Ok(()) },
+                async { Ok(None) },
             )
             .await
         });

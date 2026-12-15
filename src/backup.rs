@@ -263,6 +263,7 @@ pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
         | RuntimeCommand::AttachConversation { .. }
         | RuntimeCommand::ConfigureCoordinator { .. }
         | RuntimeCommand::RegisterNode { .. }
+        | RuntimeCommand::WorkerObservation { .. }
         | RuntimeCommand::SetConnectedNodes { .. }
         | RuntimeCommand::OAuthCallback { .. }
         | RuntimeCommand::WorkerInput { .. }

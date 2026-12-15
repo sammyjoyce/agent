@@ -954,6 +954,7 @@ impl Coordinator {
                 bootstrap: bootstrap.clone(),
             },
             RuntimeCommand::SetConnectedNodes {
+                placement: None,
                 host_ids: vec![HOST_ID.into()],
             },
         ] {
