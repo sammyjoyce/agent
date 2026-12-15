@@ -630,9 +630,9 @@ private func inspectionJob(
       var supported = unsupported
       supported.activeWorkSupported = true
       model.apply(supported, lane: directory.profile)
-      #expect(model.activeWorkSummary.runningCount == 1)
-      #expect(model.activeWorkSummary.waitingOwnerCount == 1)
-      #expect(model.activeWorkSummary.waitingExternalCount == 1)
+      #expect(model.activeWorkSummary.count(.running) == 1)
+      #expect(model.activeWorkSummary.count(.needsYou) == 1)
+      #expect(model.activeWorkSummary.count(.waiting) == 1)
       #expect(model.activeWorkSummary.omittedCount == 2)
       #expect(
         model.activeWorkSummary.stripText == "1 running · 1 needs you · 1 waiting · +2 more")
@@ -751,7 +751,7 @@ func activeWorkStripPrioritizesAndPluralizesReplyCounts(_ count: Int) {
         status: index == 0 ? .running : .waitingOwner, title: "Task \(index)"))
   }
   let summary = ActiveWorkSummary(omittedCount: 0, items: rows)
-  #expect(summary.leadingStatus == (count == 0 ? .running : .waitingOwner))
+  #expect(summary.leadingSection == (count == 0 ? .running : .needsYou))
   switch count {
   case 0: #expect(summary.stripText == "1 running")
   case 1: #expect(summary.stripText == "1 running · 1 needs you")
@@ -800,8 +800,8 @@ func activeWorkSummaryHidesCurrentlyViewedChatAndKeepsTasksJobsAndOtherSidechats
   mixed.taskGraph = TaskGraphSnapshot(
     conversations: [], nodes: [], omitted: 0, work: [mainItem, taskItem, jobItem, sidechatItem])
   model.apply(mixed, lane: directory.profile)
-  #expect(model.activeWorkSummary.runningCount == 2)
-  #expect(model.activeWorkSummary.waitingOwnerCount == 1)
+  #expect(model.activeWorkSummary.count(.running) == 2)
+  #expect(model.activeWorkSummary.count(.needsYou) == 1)
   #expect(
     model.activeWorkSummary.items.map(\.item.id) == ["task:1", "task:job-1", "sidechat:sc-42"])
 

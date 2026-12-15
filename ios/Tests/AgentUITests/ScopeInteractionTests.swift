@@ -233,7 +233,7 @@ final class ScopeInteractionTests: XCTestCase {
     let respond = app.buttons["Respond in chat"]
     XCTAssertTrue(respond.wait(for: \.isHittable, toEqual: true, timeout: 5))
     XCTAssertGreaterThanOrEqual(respond.frame.height, 44)
-    title.swipeLeft()
+    title.swipeRight()
     let swipeAction = app.buttons["Respond"]
     XCTAssertTrue(swipeAction.waitForExistence(timeout: 5))
     swipeAction.tap()

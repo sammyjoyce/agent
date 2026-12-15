@@ -331,7 +331,10 @@ final class ChatModel {
       else { continue }
       shownLanes += 1
       omitted += graph.omitted
-      for item in graph.work where !isCurrentlyViewedWorkItem(item, snapshot: snapshot) {
+      for item in graph.work
+      where !isCurrentlyViewedWorkItem(item, snapshot: snapshot)
+        && !(OwnerWaitKey(lane: lane.id, item: item).map(dismissing.contains) ?? false)
+      {
         rows.append(
           ActiveWorkRow(
             id: "\(lane.id)-\(item.id)", lane: lane.id, laneEpoch: laneEpoch(lane.id),
@@ -358,6 +361,69 @@ final class ChatModel {
       }
     }
     return ActiveWorkSummary(omittedCount: omitted, items: rows)
+  }
+  // Keep successful dismissals hidden until their lane pushes a graph without that wait.
+  private var dismissing: Set<OwnerWaitKey> = []
+  private(set) var dismissalNotice: String?
+  func clearDismissalNotice() { dismissalNotice = nil }
+  func dismiss(_ rows: [ActiveWorkRow]) async -> Int {
+    let targets = Dictionary(
+      rows.compactMap { row in row.ownerWaitKey.map { ($0, row) } }, uniquingKeysWith: { a, _ in a }
+    ).filter { !dismissing.contains($0.key) }
+    guard !targets.isEmpty else { return 0 }
+    dismissalNotice = nil
+    dismissing.formUnion(targets.keys)
+    var closed = 0
+    var notes: [String] = []
+    func quoted(_ keys: [OwnerWaitKey]) -> String {
+      keys.count == 1 ? "“\(targets[keys[0]]?.item.title ?? "")”" : "\(keys.count) requests"
+    }
+    func keep(_ keys: [OwnerWaitKey], _ why: String) {
+      dismissing.subtract(keys)
+      notes.append("Could not dismiss \(quoted(keys)). \(why)")
+    }
+    for (lane, keys) in Dictionary(grouping: targets.keys, by: \.lane) {
+      let ordered = keys.sorted { ($0.since, $0.taskID) > ($1.since, $1.taskID) }
+      let limit = CoordinatorSession.mostOwnerWaitsPerDismissal
+      for start in stride(from: 0, to: ordered.count, by: limit) {
+        let chunk = Array(ordered[start..<min(start + limit, ordered.count)])
+        guard isSaved(lane), paired(lane),
+          chunk.allSatisfy({ targets[$0]?.laneEpoch == laneEpoch(lane) })
+        else {
+          keep(Array(ordered[start...]), "Open Active work again and retry.")
+          break
+        }
+        let outcomes: [TaskId: OwnerWaitDismissalOutcome]
+        do {
+          let results = try await onLane(lane) {
+            try await $0.dismissOwnerWaits(
+              chunk.map { OwnerWaitRef(since: $0.since, taskId: $0.taskID) })
+          }
+          outcomes = Dictionary(
+            results.map { ($0.taskId, $0.outcome) }, uniquingKeysWith: { a, _ in a })
+        } catch {
+          keep(chunk, error.localizedDescription)
+          continue
+        }
+        for key in chunk {
+          switch outcomes[key.taskID] {
+          case .dismissed: closed += 1
+          case .notWaiting: break
+          case .changed: keep([key], "It asks something newer now.")
+          case .busy: keep([key], "It has work running.")
+          case nil: keep([key], "\(name(lane)) did not answer for it.")
+          }
+        }
+      }
+    }
+    if !notes.isEmpty { dismissalNotice = notes.joined(separator: " ") }
+    return closed
+  }
+  private func forgetDismissed(lane id: ProfileID, in graph: TaskGraphSnapshot?) {
+    guard dismissing.contains(where: { $0.lane == id }) else { return }
+    let held = Set(graph?.work.compactMap { OwnerWaitKey(lane: id, item: $0) } ?? [])
+    let kept = dismissing.filter { $0.lane != id || held.contains($0) }
+    if kept != dismissing { dismissing = kept }
   }
   private struct PendingReply {
     let reference: ReplyReference
@@ -2137,6 +2203,7 @@ final class ChatModel {
 
   func apply(_ update: ChatSnapshot, lane id: ProfileID) {
     snapshots[id] = update
+    forgetDismissed(lane: id, in: update.taskGraph)
     if activeSidechat != nil, let sidechat = update.sidechat { activeSidechat = sidechat }
     if seen[id]?.epoch != laneEpoch(id) { seen[id] = (laneEpoch(id), update.liveReplies) }
     refresh(changed: id)
