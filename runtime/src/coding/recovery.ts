@@ -15,9 +15,9 @@ import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import { PartitionedRecords } from "../partitioned-records.js";
 import { nativeConversationId } from "../tasks.js";
 import { codingTaskId } from "./admission.js";
-import { checkIntake, claimLink, holderFor, leadIndex } from "./changes.js";
+import { checkIntake, claimLink, factGeneration, holderFor, leadIndex } from "./changes.js";
 import { bindingMatches } from "./operations.js";
-import { writerHistoryMatches, writerOperation } from "./writer.js";
+import { currentWriterRecords, writerHistoryMatches, writerOperation } from "./writer.js";
 import { answerBindingMatches, answerOperation, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
 import { codingChanged, codingRevision } from "./facts.js";
 import { linkedHandoff } from "./handoff.js";
@@ -25,6 +25,7 @@ import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen,
 import { checkQuotaClaim, quotaSubjectDigest } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { installCodingSupervisor } from "./supervisor.js";
+import { transferHistoryMatches } from "./transfer.js";
 
 type Hold = (reason: CodingHoldReason, ...subject: unknown[]) => void;
 type Parent = { parent: CodingParent; conversationId: ConversationId };
@@ -265,9 +266,9 @@ function checkAssignment(id: string, assignment: CodingAssignment, operations: M
   const received = new Set<string>();
   let incomplete = assignment.incomplete || assignment.processedRev > assignment.factRev || assignment.factRev !== assignment.facts.length + (assignment.changeCount ?? 0) ||
     cursors.size !== assignment.cursors.length || assignment.cursors.reduce((count, cursor) => count + cursor.through, 0) !== assignment.facts.length;
-  for (const fact of assignment.facts) {
+  for (const [index, fact] of assignment.facts.entries()) {
     const source = codingDigest(fact.producer), key = source + ":" + fact.sequence;
-    if (fact.assignmentId !== id || fact.writerGeneration !== assignment.writerGeneration || !cursors.has(source)) hold("missing_link", "fact", id);
+    if (fact.assignmentId !== id || fact.writerGeneration !== factGeneration(assignment, index) || !cursors.has(source)) hold("missing_link", "fact", id);
     if (!fact.sequence || fact.sequence > (cursors.get(source) ?? 0) || received.has(key)) incomplete = true;
     received.add(key);
   }
@@ -319,12 +320,13 @@ async function checkDecisions(storage: Storage, { parents, assignments, operatio
 function checkOperations({ assignments, operations, parents }: Inventory, hold: Hold, settled: Set<string>) {
   for (const assignment of assignments.values()) {
     const parent = parents.get(assignment.parentId)?.parent;
-    const history = assignment.operationKeys.flatMap(key => {
-      const operation = operations.get(key);
-      return operation && writerOperation(operation, parent) ? [operation] : [];
-    });
+    const records = assignment.operationKeys.flatMap(key => operations.get(key) ?? []);
+    if (assignment.transfer && (!parent || !transferHistoryMatches(parent, assignment, records))) {
+      hold("incomplete_history", "transfer", assignment.id);
+    }
+    const history = currentWriterRecords(assignment, records).filter(operation => writerOperation(operation, parent));
     if (!history.length) continue;
-    if (!parent || !writerHistoryMatches(history, parent)) hold("incomplete_history", "writer", assignment.id);
+    if (!parent || !writerHistoryMatches(history, parent, assignment)) hold("incomplete_history", "writer", assignment.id);
     const proof = history[0]?.ordinals[0]?.effect?.proof;
     if (proof?.type === "placed" && ![...assignment.activeAttemptRefs, ...assignment.drainingAttemptRefs, ...assignment.priorAttemptRefs].includes(proof.launch_id)) {
       hold("missing_link", "attempt", assignment.id);

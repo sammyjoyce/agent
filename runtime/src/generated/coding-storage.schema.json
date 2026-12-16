@@ -46,6 +46,12 @@
     "parent": {
       "$ref": "#/$defs/CodingParent"
     },
+    "pickup": {
+      "$ref": "#/$defs/CodingPickup"
+    },
+    "quiescence": {
+      "$ref": "#/$defs/CodingQuiescence"
+    },
     "quota_fence": {
       "$ref": "#/$defs/CodingQuotaFence"
     },
@@ -63,6 +69,9 @@
     },
     "startup": {
       "$ref": "#/$defs/CodingStartup"
+    },
+    "transfer_plan": {
+      "$ref": "#/$defs/CodingTransferPlan"
     }
   },
   "required": [
@@ -72,6 +81,9 @@
     "scope",
     "parent",
     "assignment",
+    "transfer_plan",
+    "quiescence",
+    "pickup",
     "quota_report",
     "quota_fence",
     "open",
@@ -317,6 +329,16 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingTransfer"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "version": {
           "type": "integer",
@@ -2039,6 +2061,45 @@
         "cleanupRefs"
       ]
     },
+    "CodingPickup": {
+      "type": "object",
+      "properties": {
+        "challenge": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "evidenceDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "manifestDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "successor": {
+          "$ref": "#/$defs/CodingTransferEndpoint"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "challenge",
+        "successor",
+        "observedAt",
+        "expiresAt",
+        "evidenceDigest",
+        "readOnly",
+        "manifestDigest"
+      ]
+    },
     "CodingPolicy": {
       "type": "object",
       "properties": {
@@ -2134,6 +2195,56 @@
         "open",
         "closed",
         "merged"
+      ]
+    },
+    "CodingQuiescence": {
+      "type": "object",
+      "properties": {
+        "cannotResume": {
+          "type": "boolean"
+        },
+        "challenge": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "commandsDrained": {
+          "type": "boolean"
+        },
+        "descendantsExited": {
+          "type": "boolean"
+        },
+        "evidenceDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "inputsSettled": {
+          "type": "boolean"
+        },
+        "manifest": {
+          "$ref": "#/$defs/CodingTransferManifest"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "source": {
+          "$ref": "#/$defs/CodingTransferEndpoint"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "challenge",
+        "source",
+        "observedAt",
+        "expiresAt",
+        "evidenceDigest",
+        "commandsDrained",
+        "descendantsExited",
+        "inputsSettled",
+        "cannotResume",
+        "manifest"
       ]
     },
     "CodingQuota": {
@@ -3268,6 +3379,273 @@
             "previousTaskId"
           ]
         }
+      ]
+    },
+    "CodingTransfer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "frozenAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "plan": {
+              "$ref": "#/$defs/CodingTransferPlan"
+            },
+            "type": {
+              "type": "string",
+              "const": "frozen"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "plan",
+            "frozenAt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frozenAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "plan": {
+              "$ref": "#/$defs/CodingTransferPlan"
+            },
+            "seal": {
+              "$ref": "#/$defs/CodingTransferSeal"
+            },
+            "type": {
+              "type": "string",
+              "const": "sealed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "plan",
+            "frozenAt",
+            "seal"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frozenAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "pickup": {
+              "$ref": "#/$defs/CodingPickup"
+            },
+            "plan": {
+              "$ref": "#/$defs/CodingTransferPlan"
+            },
+            "seal": {
+              "$ref": "#/$defs/CodingTransferSeal"
+            },
+            "transferredAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "type": {
+              "type": "string",
+              "const": "transferred"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "plan",
+            "frozenAt",
+            "seal",
+            "pickup",
+            "transferredAt"
+          ]
+        }
+      ]
+    },
+    "CodingTransferArtifact": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "commit": {
+              "type": "string",
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "type": {
+              "type": "string",
+              "const": "commit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "commit",
+            "digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "dirtyDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "type": {
+              "type": "string",
+              "const": "privateSnapshot"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "digest",
+            "dirtyDigest"
+          ]
+        }
+      ]
+    },
+    "CodingTransferEndpoint": {
+      "type": "object",
+      "properties": {
+        "attemptId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "bindingDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hostId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hostId",
+        "attemptId",
+        "bindingDigest"
+      ]
+    },
+    "CodingTransferManifest": {
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "$ref": "#/$defs/CodingTransferArtifact"
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "maxItems": 128
+        },
+        "knownFailures": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "maxItems": 128
+        },
+        "remainingChecks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "maxItems": 128
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "artifact",
+        "remainingChecks",
+        "knownFailures",
+        "constraints"
+      ]
+    },
+    "CodingTransferPlan": {
+      "type": "object",
+      "properties": {
+        "activation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "assignmentId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "source": {
+          "$ref": "#/$defs/CodingTransferEndpoint"
+        },
+        "successor": {
+          "$ref": "#/$defs/CodingTransferEndpoint"
+        },
+        "writerGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignmentId",
+        "writerGeneration",
+        "revision",
+        "activation",
+        "source",
+        "successor"
+      ]
+    },
+    "CodingTransferSeal": {
+      "type": "object",
+      "properties": {
+        "factCount": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "historyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "operationCount": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 128,
+          "minimum": 0
+        },
+        "quiescence": {
+          "$ref": "#/$defs/CodingQuiescence"
+        },
+        "sealedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "historyDigest",
+        "factCount",
+        "operationCount",
+        "quiescence",
+        "sealedAt"
       ]
     },
     "CodingVerifiedResult": {

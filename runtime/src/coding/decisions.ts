@@ -79,7 +79,7 @@ async function ownerIn(tx: Tx, tasks: TaskStore, access: CodingAccess, parentId:
 
 function available(owner: Owner, member: Member): boolean {
   const { parent } = owner, { assignment, live } = member;
-  return live && !parent.stopped && parent.seeded === parent.assignments.length && assignment.desired === "inspect" &&
+  return live && !assignment.transfer && !parent.stopped && parent.seeded === parent.assignments.length && assignment.desired === "inspect" &&
     assignment.lastCompleteInspection !== undefined;
 }
 
@@ -232,7 +232,7 @@ function controls(owner: Owner, access: CodingAccess): CodingControlAction[] {
   const { parent, members } = owner;
   if (parent.stopped) return [];
   const choices: CodingControlAction[] = ["stop"];
-  if ((parent.controls?.length ?? 0) >= 127 || !members.length) return choices;
+  if ((parent.controls?.length ?? 0) >= 127 || !members.length || members.some(item => item.assignment.transfer)) return choices;
   if (members.every(item => item.assignment.desired === "inspect")) choices.unshift("pause");
   if (members.every(({ live, assignment }) => live && assignment.desired === "pause" && assignment.processedRev === assignment.factRev) &&
       access.grantRef?.(parent.objectiveId, parent.fingerprint) === parent.grantRef) choices.unshift("resume");

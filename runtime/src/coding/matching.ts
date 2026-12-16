@@ -13,7 +13,7 @@ import { assignmentIn, codingClaims, codingDigest, CodingError, codingKind, codi
   parseCoding, piTaskId } from "./records.js";
 import { checkScopeClaim, claimKey, conflicts, reserve } from "./scopes.js";
 
-async function leadIn(tx: Tx, tasks: TaskStore, open: CodingOpen, id: string) {
+export async function leadIn(tx: Tx, tasks: TaskStore, open: CodingOpen, id: string) {
   const assignment = await assignmentIn(tx, id);
   const owner = await tasks.codingIn(tx, assignment.parentId);
   const parent = owner?.parent, member = parent?.assignments[0];
@@ -128,7 +128,7 @@ export async function matchIn(tx: Tx, tasks: TaskStore, open: CodingOpen, reques
   if (candidates.size !== 1) return "held";
   const lead = await leadIn(tx, tasks, open, id);
   const { parent, intake } = lead;
-  if (!lead.available || parent.cause.coordinator !== request.cause.coordinator || parent.cause.principal !== request.cause.principal ||
+  if (!lead.available || lead.assignment.transfer || parent.cause.coordinator !== request.cause.coordinator || parent.cause.principal !== request.cause.principal ||
       parent.isolation !== request.isolation || parent.destination !== request.destination || !sameChange(intake.root, change) ||
       (intake.pull && change.pullNumber && intake.pull !== change.pullNumber) || !withinLeadScopes(lead, member)) return "held";
   return lead;

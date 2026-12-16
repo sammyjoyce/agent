@@ -68,12 +68,26 @@ struct Dispatch {
 enum Request {
     Dispatch(Box<Dispatch>),
     Observe,
+    Drain,
+}
+
+#[derive(Deserialize, Serialize)]
+enum CloseDecision {
+    Hold,
+    Close(Uuid),
 }
 
 #[derive(Deserialize, Serialize)]
 enum Reply {
     Proof(Box<EffectProof>),
     Observation(Observation),
+    Pending,
+    Drained {
+        started: Box<EffectProof>,
+        corrected: bool,
+        nonce: Uuid,
+    },
+    Retired(Uuid),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -137,6 +151,8 @@ struct Live {
 
 pub struct Attempt {
     first: EffectTarget,
+    binding_digest: Sha256Hex,
+    started: Option<Box<EffectProof>>,
     live: Option<Live>,
     #[cfg(test)]
     fixture: Option<Fixture>,
@@ -159,6 +175,8 @@ impl Attempt {
     ) -> Self {
         Self {
             first: target.clone(),
+            binding_digest: target.grant_digest.clone(),
+            started: None,
             live: None,
             fixture: Some(Fixture {
                 blocked,
@@ -196,6 +214,7 @@ impl Attempt {
         )
         .await??;
         let binding = placement.binding();
+        let binding_digest = digest(&serde_json::to_vec(binding)?)?;
         let proof = EffectProof::Placed {
             launch_id: binding.launch,
             incarnation: binding.incarnation,
@@ -207,11 +226,13 @@ impl Attempt {
             revision: binding.pane.revision,
             server: evidence(binding.daemon),
             link: evidence(binding.link),
-            binding_digest: digest(&serde_json::to_vec(binding)?)?,
+            binding_digest: binding_digest.clone(),
         };
         Ok((
             Self {
                 first: target.clone(),
+                binding_digest,
+                started: None,
                 live: Some(Live { placement, stream }),
                 #[cfg(test)]
                 fixture: None,
@@ -231,8 +252,11 @@ impl Attempt {
                 && spec.digest()? == challenge.target.payload_digest,
             "Start grant mismatch"
         );
-        self.apply(challenge, Command::Start(Box::new(spec)), current)
-            .await
+        let proof = self
+            .apply(challenge, Command::Start(Box::new(spec)), current)
+            .await?;
+        self.started = Some(Box::new(proof.clone()));
+        Ok(proof)
     }
 
     pub async fn input(
@@ -297,6 +321,53 @@ impl Attempt {
         Ok(proof)
     }
 
+    pub(super) fn matches(&self, placement: &EffectTarget, binding: &Sha256Hex) -> bool {
+        &self.first == placement && &self.binding_digest == binding
+    }
+
+    pub(super) async fn retire(
+        &mut self,
+        session: Uuid,
+        current: impl Fn() -> bool,
+    ) -> Result<(EffectProof, bool)> {
+        let expected = self.started.as_deref().context("Missing start receipt")?;
+        let mut live = self.live.take().context("Lost foreground link")?;
+        timeout(CALL_LIMIT, async {
+            live.placement.revalidate(&live.stream).await?;
+            if !current() {
+                self.live = Some(live);
+                bail!("Drain authorization revoked");
+            }
+            send(&mut live.stream, &Request::Drain).await?;
+            let (started, corrected, nonce) = match receive(&mut live.stream).await? {
+                Reply::Pending => {
+                    self.live = Some(live);
+                    bail!("Pi input not settled")
+                }
+                Reply::Drained { started, corrected, nonce } => (started, corrected, nonce),
+                _ => bail!("Missing drain evidence"),
+            };
+            let binding = live.placement.binding();
+            ensure!(
+                !nonce.is_nil() && started.as_ref() == expected
+                    && matches!(expected, EffectProof::Started { launch_id, incarnation, session_id, .. }
+                        if *launch_id == binding.launch && *incarnation == binding.incarnation && *session_id == session),
+                "Wrong drained writer"
+            );
+            live.placement.revalidate(&live.stream).await?;
+            if !current() {
+                send(&mut live.stream, &CloseDecision::Hold).await?;
+                self.live = Some(live);
+                bail!("Close authorization revoked");
+            }
+            send(&mut live.stream, &CloseDecision::Close(nonce)).await?;
+            ensure!(matches!(receive(&mut live.stream).await?, Reply::Retired(id) if id == nonce),
+                "No correlated close receipt");
+            live.placement.wait_for_link_exit(CALL_LIMIT).await?;
+            Ok((*started, corrected))
+        }).await?
+    }
+
     pub async fn observe(&mut self) -> Result<Observation> {
         #[cfg(test)]
         if let Some(peer) = &mut self.fixture {
@@ -352,6 +423,31 @@ pub async fn foreground(args: &[OsString]) -> Result<()> {
         let reply = match request {
             Request::Dispatch(dispatch) => Reply::Proof(Box::new(child.input(*dispatch).await?)),
             Request::Observe => Reply::Observation(child.observe()?),
+            Request::Drain => {
+                let end = Instant::now() + CALL_LIMIT;
+                if child.drained(end).await? {
+                    let nonce = Uuid::new_v4();
+                    let ready = Reply::Drained {
+                        started: Box::new(child.proof()?),
+                        corrected: child.observe()?.corrected,
+                        nonce,
+                    };
+                    tokio::time::timeout_at(end, send(&mut stream, &ready)).await??;
+                    let CloseDecision::Close(approval) =
+                        tokio::time::timeout_at(end, receive(&mut stream)).await??
+                    else {
+                        continue;
+                    };
+                    ensure!(
+                        approval == nonce && child.drained(end).await?,
+                        "Stale retirement"
+                    );
+                    child.close().await?;
+                    timeout(CALL_LIMIT, send(&mut stream, &Reply::Retired(nonce))).await??;
+                    return Ok(());
+                }
+                Reply::Pending
+            }
         };
         timeout(CALL_LIMIT, send(&mut stream, &reply)).await??;
     }

@@ -295,6 +295,26 @@ impl Receiver {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn prepare_and_apply(
+    floor: impl CounterFloor + 'static,
+    target: EffectTarget,
+    sink: Arc<dyn Sink>,
+) -> Result<HostResult> {
+    let receiver = Receiver::new(floor, vec![target.clone()], LIMIT, sink);
+    let link = Link::open(&receiver, target.clone())?;
+    let (_, cancelled) = watch::channel(false);
+    let prepare = HostCommand::Prepare {
+        target: Box::new(target),
+    };
+    let HostResult::Prepared { challenge } = link.execute(&prepare, &cancelled, None).await else {
+        anyhow::bail!("Expected a prepared challenge");
+    };
+    Ok(link
+        .execute(&HostCommand::Apply { challenge }, &cancelled, None)
+        .await)
+}
+
 struct Link {
     receiver: Arc<Receiver>,
     connection: Uuid,
