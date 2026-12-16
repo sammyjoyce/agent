@@ -6,6 +6,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { openReplicatedStorage } from "../src/failover/replicated-storage.js";
 import { logEntryDigest } from "../src/failover/log-entry.js";
 import { appliedPosition, lastPiSequence } from "../src/failover/state-directory.js";
+import { APPLICATION_VERSION, LEGACY_APPLICATION_VERSION } from "../src/generated/failover-operator.js";
 import type { LogEntry } from "../src/generated/LogEntry.js";
 import { authorities, enroll, follow, logEntries, migrateStorage, openPi, openScoped, OWNER, restoredDirectory, retainedFiles, stateDirectory, tables, type TestAuthority } from "./fixtures/failover-state.js";
 
@@ -31,7 +32,7 @@ for (const [name, connect] of Object.entries(authorities)) {
   for (const writer of ["1.4.0", "1.7.0"] as const) test(`${name}: a log that Pi Durable ${writer} wrote replays on 1.10.0 to the tables its upgraded owner holds, and an owner continues it`, async (t) => {
     const link = await connect(), epoch = await enroll(link);
     const written = await writtenBy(writer, link);
-    assert.ok(written.every((entry) => entry.versions.pi_durable === writer && entry.versions.chord === writer));
+    assert.ok(written.every((entry) => entry.versions.application === LEGACY_APPLICATION_VERSION && entry.versions.pi_durable === writer && entry.versions.chord === writer));
     const ownerTables = await upgradedOwnerTables(t, writer), ownerFiles = await fixtureJson(writer, "owner-files.json");
     assert.deepEqual(ownerTables.durable_schema, ['{"singleton":1,"version":3}']);
     assert.ok(ownerTables.tasks?.some((row) => (JSON.parse(row) as { kind: string }).kind === "pi.tool"), "the upgraded owner holds a task kind as plain text");
@@ -52,7 +53,7 @@ for (const [name, connect] of Object.entries(authorities)) {
     await harness.close(context);
 
     const continued = (await logEntries(link)).slice(written.length);
-    assert.ok(continued.length > 0 && continued.every((entry) => entry.versions.pi_durable === "1.10.0"), "the owner continued the log on Pi Durable 1.10.0");
+    assert.ok(continued.length > 0 && continued.every((entry) => entry.versions.application === APPLICATION_VERSION && entry.versions.pi_durable === "1.10.0"), "the owner continued the log on Pi Durable 1.10.0");
     const head = (await link.record())?.state.head;
     assert.equal(await follow(upgraded, link), head);
     assert.deepEqual(tables(upgraded), tables(directory), `a standby that replayed the ${writer} entries follows the 1.10.0 ones`);
@@ -81,7 +82,7 @@ for (const [name, connect] of Object.entries(authorities)) {
     await seedPi.harness.close(context);
     const seedEntries = await logEntries(seed);
     const restamp = (entries: readonly LogEntry[], version: string) => entries.map(({ digest: _, ...rest }) => {
-      const entry = { ...rest, versions: { application: "0.1.0", pi_durable: version, chord: version } };
+      const entry = { ...rest, versions: { application: LEGACY_APPLICATION_VERSION, pi_durable: version, chord: version } };
       return { ...entry, digest: logEntryDigest(entry) };
     });
     const middle152 = restamp(seedEntries.slice(written.length, afterPrune), "1.5.2");

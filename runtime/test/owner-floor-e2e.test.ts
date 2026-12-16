@@ -4,6 +4,7 @@ import { createConnection, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readCoordinatorId } from "../src/failover/state-directory.js";
 import { coordinatorWorld, type OwnedProcess } from "./fixtures/coordinator-world.js";
 import { answer, claimed, enableFailover, floorFile, holder } from "./fixtures/owner-floor.js";
 
@@ -39,7 +40,7 @@ async function olderCoordinator(t: TestContext, path: string, target: string): P
 test("a worker host serves no coordinator below the highest owner epoch it has served", { timeout: 120_000 }, async (t) => {
   const world = await coordinatorWorld(t, undefined, runtime);
   const { directory, coordinator: desktop, laptop, homes, socket, start, until, online, script, cli } = world;
-  const id = await readFile(join(homes[0], "state", "coordinator-id"), "utf8");
+  const id = await readCoordinatorId(join(homes[0], "state"));
   const floor = floorFile(homes[1], id), ledger = join(homes[1], "effects"), older = join(directory, "older.sock");
   const localConfig = await readFile(join(homes[0], "agent.toml"), "utf8");
   await olderCoordinator(t, older, socket);

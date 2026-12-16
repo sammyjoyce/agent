@@ -308,8 +308,15 @@ fn a_coordinator_without_failover_mints_its_id_and_never_passes_a_failover_sessi
     let world = World::new(Failover::Absent);
     let inherited = json!({ "url": AUTHORITY, "holder": OTHER_HOLDER, "epoch": 9 }).to_string();
     let supervisor = world.serve_with(&[("AGENT_FAILOVER", &inherited)]);
-    let minted = fs::read_to_string(world.state.join("coordinator-id")).unwrap();
-    assert_eq!(uuid::Uuid::parse_str(&minted).unwrap().to_string(), minted);
+    let minted = agent_cli::coordinator_id::CoordinatorId::read(&world.state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(&minted.to_string())
+            .unwrap()
+            .get_version_num(),
+        4
+    );
     assert_eq!(world.bridge().unwrap(), json!({ "failover": null }));
     assert!(world.helper_runs().is_empty());
     until("Messages source setup", || {
@@ -406,7 +413,10 @@ fn a_refused_claim_exits_75_before_sources_rex_pi_or_a_socket() {
     assert_eq!(world.bridge(), None);
     assert_eq!(world.rex_calls(), None);
     assert_eq!(
-        fs::read_to_string(world.state.join("coordinator-id")).unwrap(),
+        agent_cli::coordinator_id::CoordinatorId::read(&world.state)
+            .unwrap()
+            .unwrap()
+            .to_string(),
         COORDINATOR
     );
     let runs = world.helper_runs();

@@ -6,6 +6,13 @@ import Testing
 @testable import AgentCore
 @testable import AgentUI
 
+func coordinatorID(besideSocket socket: String) throws -> CoordinatorID {
+  let identity = try String(
+    contentsOf: URL(filePath: socket).deletingLastPathComponent().appending(path: "coordinator-id"),
+    encoding: .utf8)
+  return try #require(CoordinatorID(wire: String(identity.prefix { $0 != "\n" })))
+}
+
 private actor NativeConnectionTrace {
   private let started = ContinuousClock.now
   private var states: [String] = []
@@ -33,12 +40,7 @@ func nativeClientReconcilesAgainstTheProductionCoordinator() async throws {
   let reconnecting = URL(filePath: try #require(environment["AGENT_E2E_RECONNECTING"]))
   let restartReady = URL(filePath: try #require(environment["AGENT_E2E_RESTART_READY"]))
   let draft = "Keep this unsent composer draft across the service restart."
-  // The coordinator persists its ID in the state directory beside its socket.
-  let pin = try #require(
-    CoordinatorID(
-      wire: String(
-        contentsOf: URL(filePath: socket).deletingLastPathComponent().appending(
-          path: "coordinator-id"), encoding: .utf8)))
+  let pin = try coordinatorID(besideSocket: socket)
   let profile = ProfileDirectory(
     ProfileID(), applicationSupport: directory.appending(path: "native"),
     caches: directory.appending(path: "native"))

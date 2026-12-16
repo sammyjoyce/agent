@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { FileRecord } from "../generated/FileRecord.js";
 import type { AuthorityLink } from "./authority-link.js";
+import { FIRST_STAMPED_READER, LEGACY_READER, MINIMUM_READER_PREFIX, READER_VERSION } from "../generated/failover-operator.js";
 import { REPLICATED_FILE_ROOTS } from "../generated/replicated-file-roots.js";
+import { isLowercaseUuid } from "./authority-wire.js";
 import { readCheckpointManifest } from "./checkpoint-store.js";
 import { versions } from "./log-entry.js";
 import { batchJson, replicatedFilePath, verifyLogEntry } from "./standby.js";
@@ -13,6 +15,32 @@ import { batchJson, replicatedFilePath, verifyLogEntry } from "./standby.js";
 /** Where a backup archive, and so a checkpoint, keeps the state directory's files. */
 const ARCHIVE_DATA = "data/";
 const LOG_PAGE_ENTRIES = 64;
+
+const coordinatorIdPath = (state: string) => join(state, "coordinator-id");
+
+async function readCoordinatorIdFile(state: string) {
+  const text = await readFile(coordinatorIdPath(state), "utf8");
+  const [id, floor, ...extra] = text.split(MINIMUM_READER_PREFIX);
+  if (!id || !isLowercaseUuid(id) || extra.length) throw new Error(`Invalid coordinator ID in ${state}`);
+  if (floor === undefined) return { id, minimumReader: LEGACY_READER };
+  const minimumReader = Number(floor);
+  if (!/^[1-9]\d*$/.test(floor) || minimumReader < FIRST_STAMPED_READER || minimumReader > READER_VERSION) {
+    throw new Error(`${state} requires reader ${floor}, this build supports ${READER_VERSION}`);
+  }
+  return { id, minimumReader };
+}
+
+export async function readCoordinatorId(state: string): Promise<string> {
+  return (await readCoordinatorIdFile(state)).id;
+}
+
+export async function assertCoordinatorIdUpgraded(state: string): Promise<void> {
+  if (!existsSync(coordinatorIdPath(state))) return;
+  const { minimumReader } = await readCoordinatorIdFile(state);
+  if (minimumReader !== READER_VERSION) {
+    throw new Error(`The coordinator did not upgrade ${state} to reader ${READER_VERSION}. Install the matching executable`);
+  }
+}
 
 export const sessionDatabasePath = (state: string) => join(state, "session.sqlite");
 
@@ -94,7 +122,7 @@ export async function verifyStandby(link: AuthorityLink, state: string): Promise
     throw new Error("The checkpoint manifest and authority disagree on the log position");
   }
   const installed = await versions();
-  const coordinatorId = await readFile(join(state, "coordinator-id"), "utf8");
+  const coordinatorId = await readCoordinatorId(state);
   if (coordinatorId !== manifest.coordinator_id) throw new Error(`${state} belongs to coordinator ${coordinatorId}, and the checkpoint to coordinator ${manifest.coordinator_id}`);
 
   const expected = new Map<string, FileRecord>();
@@ -112,7 +140,6 @@ export async function verifyStandby(link: AuthorityLink, state: string): Promise
     for (const entry of page.entries) {
       if (entry.at !== after + 1 || entry.at > head) throw new Error(`Incomplete promotion log: expected position ${after + 1}`);
       verifyLogEntry(installed, entry);
-      if (entry.versions.application !== installed.application) throw new Error(`Incompatible application at log position ${entry.at}`);
       if (entry.batch !== null) {
         if (entry.batch.pi_seq !== logged.sequence + 1) throw new Error(`Missing Pi history at log position ${entry.at}`);
         if (entry.batch.body.kind === "blob") await batchJson(link, entry.at, entry.batch.body);

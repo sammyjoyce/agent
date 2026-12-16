@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { openConversationDatabase } from "../conversation-database.js";
 import { AUTHORITY_UNREACHABLE_EXIT } from "../generated/authority-unreachable-exit.js";
@@ -10,7 +9,7 @@ import { fetchCheckpoint, readCheckpointManifest, storeCheckpoint } from "./chec
 import { PositionMissing, ScopedDatabase } from "./scoped-database.js";
 import { scriptSession, type ScriptSession } from "./session.js";
 import { applyLog } from "./standby.js";
-import { appliedPosition, lastPiSequence, sessionDatabasePath, verifyStandby } from "./state-directory.js";
+import { appliedPosition, lastPiSequence, readCoordinatorId, sessionDatabasePath, verifyStandby } from "./state-directory.js";
 
 /** A part of 16 MiB on a slow uplink needs longer than the client's default. */
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -40,7 +39,7 @@ async function answer({ link, coordinatorId }: ScriptSession, request: OperatorR
     case "store_checkpoint": {
       const data = join(request.archive, "data"), through = appliedPosition(data);
       if (through === undefined) throw new PositionMissing();
-      const archived = await readFile(join(data, "coordinator-id"), "utf8");
+      const archived = await readCoordinatorId(data);
       if (archived !== coordinatorId) throw new Error(`The archive holds coordinator ${archived}, and this session is for coordinator ${coordinatorId}`);
       const { manifest, files, bytes } = await storeCheckpoint(link, request.archive, { through, pi_seq: lastPiSequence(data), coordinator_id: coordinatorId }, request.part_bytes ?? undefined);
       return { result: "stored", checkpoint: { through, manifest }, files, bytes };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseAuthorityCommand, parseAuthorityRecord, parseAuthorityReply, parseLogPage } from "../src/failover/authority-wire.js";
+import { LEGACY_APPLICATION_VERSION, READER_VERSION } from "../src/generated/failover-operator.js";
 import type { AuthorityCommand } from "../src/generated/AuthorityCommand.js";
 import type { AuthorityRecord } from "../src/generated/AuthorityRecord.js";
 import type { AuthorityRefusal } from "../src/generated/AuthorityRefusal.js";
@@ -90,8 +91,8 @@ const malformed: Malformed = [
   ["entry.head", withEntry({ head: 1 })],
   ["entry.digest", withEntry({ digest: "a".repeat(63) })],
   ["entry.digest", withEntry({ digest: "g".repeat(64) })],
-  ["entry.versions.chord", withEntry({ versions: { application: "0.1.0", pi_durable: "1.4.0", chord: 1 } })],
-  ["entry.versions.pi", withEntry({ versions: { application: "0.1.0", pi_durable: "1.4.0", chord: "1.4.0", pi: "1" } })],
+  ["entry.versions.chord", withEntry({ versions: { application: LEGACY_APPLICATION_VERSION, pi_durable: "1.4.0", chord: 1 } })],
+  ["entry.versions.pi", withEntry({ versions: { application: LEGACY_APPLICATION_VERSION, pi_durable: "1.4.0", chord: "1.4.0", pi: "1" } })],
   ["entry.files", withEntry({ files: {} })],
   ["entry.files[0]", withEntry({ files: ["attachments/a"] })],
   ...["/attachments/a", "attachments", "attachments/", "attachments/../auth.json", "attachments//a", "attachments/./a",
@@ -126,7 +127,7 @@ const vacant: AuthorityState = { kind: "vacant", epoch: 3, candidate: standbyHol
 const states: readonly AuthorityState[] = [active, sealed, vacant,
   { ...vacant, evidence: { kind: "released" } }, { ...vacant, evidence: { kind: "lock_held" } }];
 const refusals = Object.keys({ not_enrolled: 0, enrolled: 0, sealed: 0, fenced: 0, gap: 0, conflict: 0, missing_blob: 0, epoch_moved: 0, already_owner: 0,
-  self_attestation: 0, not_sealed: 0, not_sealed_holder: 0, not_candidate: 0, not_caught_up: 0, checkpoint_out_of_range: 0 } satisfies Record<AuthorityRefusal, 0>) as AuthorityRefusal[];
+  self_attestation: 0, not_sealed: 0, not_sealed_holder: 0, not_candidate: 0, not_caught_up: 0, checkpoint_out_of_range: 0, unsupported_reader: 0 } satisfies Record<AuthorityRefusal, 0>) as AuthorityRefusal[];
 const record: AuthorityRecord = { state: active, checkpoint: { through: 1, manifest } };
 
 const wellFormedReplies: readonly AuthorityReply[] = [
@@ -179,6 +180,8 @@ const malformedReplies: Malformed = [
 const malformedRecords: Malformed = [
   ["record", null],
   ["record", [record]],
+  ["minimum_reader", { ...record, minimum_reader: READER_VERSION + 1 }],
+  ["minimum_reader", { ...record, minimum_reader: null }],
   ["state", { checkpoint: record.checkpoint }],
   ["checkpoint", { state: active }],
   ["state.kind", { ...record, state: { ...active, kind: undefined } }],
@@ -192,6 +195,7 @@ const malformedPages: Malformed = [
   ["log page", "[]"],
   ["record", { entries: [] }],
   ["entries", { record }],
+  ["record.minimum_reader", { record: { ...record, minimum_reader: READER_VERSION + 1 }, entries: [] }],
   ["entries", { record, entries: {} }],
   ["record.state.holder", { record: { ...record, state: { ...active, holder: "primary-holder" } }, entries: [] }],
   ["entries[0].digest", { record, entries: [{ ...entry(1, 1, digests[0]), digest: "a".repeat(63) }] }],

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { readCoordinatorId } from "../src/failover/state-directory.js";
 import { beginUpload, writeChunk } from "../src/attachment-upload.js";
+import { READER_VERSION } from "../src/generated/failover-operator.js";
 import type { CheckpointManifest } from "../src/generated/CheckpointManifest.js";
 import { blobs, commands, startFaultProxy } from "./fixtures/failover-fault-proxy.js";
 import { exists, fingerprint, HOLDERS, ownerActivity, sha256, World, type CheckpointedReceipt, type EnrolledReceipt, type FollowedReceipt,
@@ -79,7 +81,7 @@ test("a checkpoint is stored in parts and replaces the log entries it covers", {
     const stored = await owner.receipt<CheckpointedReceipt>("checkpoint");
     assert.equal(stored.checkpoint.through, head);
     assert.equal(stored.epoch, epoch + 1, "a checkpoint claims the next epoch");
-    assert.deepEqual(await owner.record(), { state: { kind: "active", epoch: epoch + 1, holder: OWNER, head }, checkpoint: stored.checkpoint });
+    assert.deepEqual(await owner.record(), { minimum_reader: READER_VERSION, state: { kind: "active", epoch: epoch + 1, holder: OWNER, head }, checkpoint: stored.checkpoint });
     assert.deepEqual(await logEntries(owner.link), [], "the log holds no entry at or before the checkpoint");
 
     const joined = await fresh.receipt<JoinedReceipt>("join", coordinator);
@@ -109,7 +111,7 @@ test("a checkpoint is stored in parts and replaces the log entries it covers", {
     assert.ok(replaced.replaced !== null && dirname(replaced.replaced) === behind.home && basename(replaced.replaced).startsWith("state.replaced-"), JSON.stringify(replaced));
     const kept = await fingerprint(replaced.replaced);
     assert.deepEqual(kept, before, "the replaced directory keeps its bytes under its new name");
-    assert.equal(await readFile(join(behind.state, "coordinator-id"), "utf8"), coordinator);
+    assert.equal(await readCoordinatorId(behind.state), coordinator);
     await behind.receipt<FollowedReceipt>("follow", "--once");
     assert.deepEqual(tables(behind.state), tables(owner.state));
   });

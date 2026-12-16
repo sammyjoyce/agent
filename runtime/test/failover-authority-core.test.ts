@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { decide } from "../src/failover/authority-core.js";
+import { LEGACY_READER, READER_VERSION } from "../src/generated/failover-operator.js";
 import type { AuthorityCommand } from "../src/generated/AuthorityCommand.js";
 import type { AuthorityRecord } from "../src/generated/AuthorityRecord.js";
 import { cellCheckpoint, cellCommand, cellLog, cells, cellStates, digests, entry, holders, manifest, scriptedSequences, primaryHolder, type Outcome, type Script } from "./fixtures/failover-authority-cells.js";
@@ -11,7 +12,7 @@ interface World {
 }
 
 function step(world: World, command: AuthorityCommand) {
-  const decision = decide(world.record, command, (at) => world.log[at]);
+  const decision = decide(world.record, command, (at) => world.log[at], LEGACY_READER);
   let log = world.log;
   if (decision.write?.type === "append") log = { ...log, [decision.write.entry.at]: decision.write.entry.digest };
   if (decision.write?.type === "checkpoint") {
@@ -116,6 +117,18 @@ test("the authority rules hold their invariants over every reachable state of th
       const alone = reachable(world, [survivor], { epoch: epoch + 2, head }).worlds;
       assert.ok(alone.some((next) => next.record?.state.kind === "active" && next.record.state.holder === survivor),
         `${survivor} alone cannot become owner from ${key(world)}`);
+    }
+  }
+});
+
+test("an authority with a newer floor refuses even this release and preserves the record", () => {
+  for (const state of cellStates) {
+    const record = { state, checkpoint: cellCheckpoint, minimum_reader: READER_VERSION + 1 };
+    for (const operation of Object.keys(cells)) {
+      const decision = decide(record, cellCommand(operation, primaryHolder), () => undefined, READER_VERSION);
+      assert.equal(decision.reply.result, "refused");
+      assert.deepEqual(decision.record, record);
+      assert.equal(decision.write, undefined);
     }
   }
 });

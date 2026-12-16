@@ -29,7 +29,9 @@ impl fmt::Display for Status {
                 "The authority has no record of coordinator {}.",
                 self.coordinator_id
             )?,
-            Some(AuthorityRecord { state, checkpoint }) => {
+            Some(AuthorityRecord {
+                state, checkpoint, ..
+            }) => {
                 write!(f, "Coordinator {} is ", self.coordinator_id)?;
                 let head = match state {
                     AuthorityState::Active {

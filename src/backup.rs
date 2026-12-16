@@ -22,17 +22,17 @@ use uuid::Uuid;
 
 use crate::{
     attachments::AttachmentRef,
-    coordinator_id::CoordinatorId,
+    coordinator_id::{CoordinatorId, ExclusiveStateDirectory},
     dreams::DREAMS_DIRECTORY,
     protocol::RuntimeCommand,
     runtime::{WriterLock, diagnostics::UNRECORDED_START_STAMP},
+    store_reader::{BACKUP_FORMAT, LEGACY_APPLICATION_VERSION, LEGACY_BACKUP_FORMAT},
 };
 
 const MANIFEST: &str = "manifest.json";
 const ARCHIVE_DATA: &str = "data";
 const RESTORE_HOLD_FILE: &str = "restore-hold.json";
 const CODING_QUARANTINE: &str = "coding-quarantine";
-const FORMAT: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn create(state: &Path, destination: &Path, runtime: &Path) -> Result<Created> {
@@ -167,7 +167,7 @@ pub fn restore(archive: &Path, target: &Path, runtime: &Path) -> Result<Restored
         verified.schema_version,
         manifest.sqlite_schema_version
     );
-    let restored = CoordinatorId::read(staging.root())?
+    let restored = CoordinatorId::open_and_upgrade(&staging)?
         .context("coordinator-id is missing from the backup")?;
     ensure!(
         restored == manifest.coordinator_id,
@@ -734,7 +734,7 @@ impl Manifest {
     ) -> Result<Self> {
         files.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(Self {
-            format: FORMAT,
+            format: BACKUP_FORMAT,
             created_at_ms: now_ms()?,
             application_version: env!("CARGO_PKG_VERSION").to_owned(),
             pi_durable_version: database.pi_durable_version,
@@ -776,14 +776,22 @@ impl Manifest {
         );
         let probe: FormatProbe =
             serde_json::from_slice(&bytes).map_err(|_| incomplete("manifest.json is malformed"))?;
-        ensure!(
-            probe.format == FORMAT,
-            "{} uses backup format {}; this build reads format {FORMAT}",
-            archive.display(),
-            probe.format
-        );
+        let application = match probe.format {
+            LEGACY_BACKUP_FORMAT => LEGACY_APPLICATION_VERSION,
+            BACKUP_FORMAT => env!("CARGO_PKG_VERSION"),
+            format => bail!(
+                "{} uses backup format {format}; this build reads formats {LEGACY_BACKUP_FORMAT} and {BACKUP_FORMAT}",
+                archive.display()
+            ),
+        };
         let manifest: Self = serde_json::from_slice(&bytes)
             .map_err(|error| incomplete(&format!("manifest.json is malformed: {error}")))?;
+        ensure!(
+            manifest.application_version == application,
+            "Incompatible backup application {} for format {}",
+            manifest.application_version,
+            manifest.format
+        );
         manifest.check(archive)?;
         Ok(manifest)
     }
@@ -1201,6 +1209,12 @@ struct Staging {
     published: bool,
 }
 
+impl ExclusiveStateDirectory for Staging {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
 impl Staging {
     fn create(parent: &Path, name: String, directories: BTreeSet<PathBuf>) -> Result<Self> {
         let root = parent.join(name);
@@ -1214,10 +1228,6 @@ impl Staging {
             private_directory(&staging.root.join(directory))?;
         }
         Ok(staging)
-    }
-
-    fn root(&self) -> &Path {
-        &self.root
     }
 
     fn publish(mut self, destination: &Path, existing: Existing) -> Result<()> {
@@ -1442,9 +1452,9 @@ mod tests {
 
     fn sample_manifest() -> Manifest {
         Manifest {
-            format: FORMAT,
+            format: BACKUP_FORMAT,
             created_at_ms: 1,
-            application_version: "0.1.0".into(),
+            application_version: env!("CARGO_PKG_VERSION").into(),
             pi_durable_version: "1.4.0".into(),
             sqlite_schema_version: 2,
             coordinator_id: ID.parse().unwrap(),
@@ -1522,6 +1532,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_backup_remains_readable() {
+        let mut manifest = sample_manifest();
+        manifest.format = LEGACY_BACKUP_FORMAT;
+        manifest.application_version = LEGACY_APPLICATION_VERSION.into();
+        assert_eq!(
+            read_manifest(&serde_json::to_vec(&manifest).unwrap()).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
     fn manifest_parse_is_strict() {
         let valid = serde_json::to_value(sample_manifest()).unwrap();
         let refused = |expected: &str, change: &dyn Fn(&mut serde_json::Value)| {
@@ -1575,10 +1596,16 @@ mod tests {
         refused("unknown variant `damaged`", &|manifest| {
             manifest["database_integrity"] = "damaged".into();
         });
+        refused("Incompatible backup application", &|manifest| {
+            manifest["application_version"] = "99.0.0".into();
+        });
+        let future = BACKUP_FORMAT + 1;
         refused(
-            "uses backup format 2; this build reads format 1",
+            &format!(
+                "uses backup format {future}; this build reads formats {LEGACY_BACKUP_FORMAT} and {BACKUP_FORMAT}"
+            ),
             &|manifest| {
-                manifest["format"] = 2.into();
+                manifest["format"] = future.into();
                 manifest["files"] = "a later layout".into();
             },
         );

@@ -1,6 +1,7 @@
 import { decide, type AuthorityWrite } from "./authority-core.js";
 import { COMMAND_BODY_LIMIT_BYTES, commandBlobs, commandHolder, isBatchJson, isLowercaseUuid, isSha256Hex, logEntryCanonical, parseAuthorityCommand, parseAuthorityCredentials,
-  type AuthorityCredential } from "./authority-wire.js";
+  parseAuthorityPath, type AuthorityCredential, type AuthorityPath } from "./authority-wire.js";
+import { LEGACY_READER } from "../generated/failover-operator.js";
 import type { AuthorityCommand } from "../generated/AuthorityCommand.js";
 import type { AuthorityRecord } from "../generated/AuthorityRecord.js";
 import type { AuthorityReply } from "../generated/AuthorityReply.js";
@@ -67,14 +68,14 @@ function isDatabaseFullError(error: unknown): boolean {
 }
 
 type Endpoint =
-  | { readonly name: "command" }
+  | { readonly name: "command"; readonly reader: number }
   | { readonly name: "record" }
   | { readonly name: "log"; readonly after: number; readonly limit: number }
   | { readonly name: "put_blob" | "get_blob" | "head_blob"; readonly sha256: string };
 
 type AuthorizedObjectRequest =
   | Extract<Endpoint, { readonly name: "record" | "log" }>
-  | { readonly name: "command"; readonly coordinator: string; readonly command: AuthorityCommand };
+  | { readonly name: "command"; readonly coordinator: string; readonly command: AuthorityCommand; readonly reader: number };
 
 class Refusal extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -87,18 +88,18 @@ const blobKey = (coordinator: string, sha256: string) => `${coordinator}/${sha25
 
 function parseEndpoint(request: Request): { readonly coordinator: string; readonly endpoint: Endpoint } {
   const url = new URL(request.url);
-  const match = /^\/v1\/coordinators\/([^/]+)\/(commands|record|log|blobs\/([^/]*))$/.exec(url.pathname);
-  const coordinator = match?.[1], resource = match?.[2], sha256 = match?.[3];
-  if (coordinator === undefined || resource === undefined) throw new Refusal(400, "The path is not one the authority serves.");
+  const path = parseAuthorityPath(url.pathname);
+  if (!path) throw new Refusal(400, "The path is not one the authority serves.");
+  const { coordinator, resource, sha256 } = path;
   if (!isLowercaseUuid(coordinator)) throw new Refusal(400, "The coordinator id in the path is not a lowercase UUID.");
   if (sha256 !== undefined && !isSha256Hex(sha256)) throw new Refusal(400, "The blob name in the path is not 64 lowercase hexadecimal characters.");
   if (resource !== "log" && url.search !== "") throw new Refusal(400, "This path takes no query.");
-  const endpoint = route(request.method, resource, sha256, url.searchParams);
+  const endpoint = route(request.method, path, url.searchParams);
   if (endpoint === undefined) throw new Refusal(405, `The authority does not answer ${request.method} on this path.`);
   return { coordinator, endpoint };
 }
 
-function route(method: string, resource: string, sha256: string | undefined, query: URLSearchParams): Endpoint | undefined {
+function route(method: string, { reader, resource, sha256 }: AuthorityPath, query: URLSearchParams): Endpoint | undefined {
   if (sha256 !== undefined) {
     switch (method) {
       case "PUT": return { name: "put_blob", sha256 };
@@ -108,7 +109,7 @@ function route(method: string, resource: string, sha256: string | undefined, que
     }
   }
   switch (`${method} ${resource}`) {
-    case "POST commands": return { name: "command" };
+    case "POST commands": return { name: "command", reader };
     case "GET record": return { name: "record" };
     case "GET log": return { name: "log", ...logQuery(query) };
     default: return undefined;
@@ -202,7 +203,7 @@ async function serve(request: Request, env: AuthorityEnv): Promise<Response> {
     case "command": {
       const command = await readCommand(request);
       if (commandHolder(command) !== credential.holder) throw new Refusal(403, "A credential may only run commands for its own holder.");
-      return ask(env, coordinator, { name: "command", coordinator, command });
+      return ask(env, coordinator, { ...endpoint, coordinator, command });
     }
     case "put_blob": {
       const bytes = await request.arrayBuffer();
@@ -261,7 +262,7 @@ export class CoordinatorAuthority {
       const message = await request.json() as AuthorizedObjectRequest;
       switch (message.name) {
         case "command":
-          return Response.json(await this.command(message.coordinator, message.command));
+          return Response.json(await this.command(message));
         case "record": {
           const record = this.recordJson();
           return record === undefined ? notEnrolled() : jsonResponse(record);
@@ -306,21 +307,22 @@ export class CoordinatorAuthority {
     }
   }
 
-  private async command(coordinator: string, command: AuthorityCommand): Promise<AuthorityReply> {
+  private async command(request: Extract<AuthorizedObjectRequest, { name: "command" }>): Promise<AuthorityReply> {
+    const { coordinator, command, reader = LEGACY_READER } = request;
     if (await this.lacksBlob(coordinator, commandBlobs(command))) {
       const record = this.recordJson();
       return { result: "refused", reason: "missing_blob", state: record === undefined ? null : (JSON.parse(record) as AuthorityRecord).state };
     }
     let outcome: { readonly reply: AuthorityReply; readonly moreToTrim: boolean };
     try {
-      outcome = this.executeCommand(command);
+      outcome = this.executeCommand(command, reader);
     } catch (error) {
       if (command.op !== "append" || !isDatabaseFullError(error)) throw error;
       const reclaimed = this.reclaimStaleLogBeforeAppend();
       if (!reclaimed.trimmed) throw error;
       if (reclaimed.moreToTrim) await this.scheduleTrimAlarm();
       try {
-        outcome = this.executeCommand(command);
+        outcome = this.executeCommand(command, reader);
       } catch (retryError) {
         if (reclaimed.moreToTrim && isDatabaseFullError(retryError)) {
           throw new Refusal(503, TRIMMING_IN_PROGRESS_MESSAGE);
@@ -332,7 +334,7 @@ export class CoordinatorAuthority {
     return outcome.reply;
   }
 
-  private executeCommand(command: AuthorityCommand): { readonly reply: AuthorityReply; readonly moreToTrim: boolean } {
+  private executeCommand(command: AuthorityCommand, reader: number): { readonly reply: AuthorityReply; readonly moreToTrim: boolean } {
     return this.storage.transactionSync(() => {
       const stored = this.recordJson();
       const parsed = stored === undefined ? undefined : JSON.parse(stored) as AuthorityRecord;
@@ -341,7 +343,7 @@ export class CoordinatorAuthority {
         if (at <= through) return undefined;
         const [row] = this.rows("SELECT digest FROM log WHERE at = ?", at).toArray();
         return typeof row?.digest === "string" ? row.digest : undefined;
-      });
+      }, reader);
       // Free log pages before updating `record` so checkpoint recovery succeeds on a full SQLite database.
       let moreToTrim = decision.write?.type === "checkpoint" ? this.apply(decision.write) : false;
       const next = decision.record === undefined ? undefined : JSON.stringify(decision.record);

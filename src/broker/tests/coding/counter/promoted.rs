@@ -18,6 +18,7 @@ use crate::{
         AgentNode, HostCommand, HostResult, RuntimeEventKind,
         coding::{CodingRoute, EffectAction, EffectChallenge, EffectReceipt, PI_WRITER_VERSION},
     },
+    runtime::WriterLock,
 };
 
 struct Consumption(mpsc::UnboundedSender<EffectReceipt>);
@@ -77,7 +78,8 @@ fn connect(
 #[tokio::test]
 async fn promoted_owner_can_read_the_prior_receipt_but_cannot_inherit_the_next_grant() {
     let dir = tempfile::tempdir().unwrap();
-    let coordinator = CoordinatorId::load_or_mint(dir.path()).unwrap();
+    let coordinator =
+        CoordinatorId::load_or_mint(&WriterLock::acquire(dir.path()).unwrap()).unwrap();
     let floor = || OwnerFloor::isolated(dir.path().join("owner-floors"));
     let (mut node, policy) = node(dir.path(), true);
     node.capabilities.as_mut().unwrap().counter_version = Some(PI_WRITER_VERSION);

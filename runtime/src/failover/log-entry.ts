@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Context } from "@earendil-works/chord/context";
 import type { Seq, Storage, StorageWrite } from "@earendil-works/pi-durable";
+import { APPLICATION_VERSION } from "../generated/failover-operator.js";
 import type { LogEntry } from "../generated/LogEntry.js";
 import type { Versions } from "../generated/Versions.js";
 import { COMMAND_BODY_LIMIT_BYTES, logEntryCanonical } from "./authority-wire.js";
@@ -88,7 +89,10 @@ export function versions(): Promise<Versions> {
     manifestVersion(new URL("../../../package.json", import.meta.url)),
     manifestVersion(new URL(import.meta.resolve("@earendil-works/pi-durable/package.json"))),
     manifestVersion(new URL(import.meta.resolve("@earendil-works/chord/package.json"))),
-  ]).then(([application, pi_durable, chord]) => ({ application, pi_durable, chord }));
+  ]).then(([application, pi_durable, chord]) => {
+    if (application !== APPLICATION_VERSION) throw new Error(`Incompatible application package ${application}, expected ${APPLICATION_VERSION}`);
+    return { application, pi_durable, chord };
+  });
   return installed;
 }
 

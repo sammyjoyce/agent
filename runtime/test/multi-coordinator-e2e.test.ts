@@ -10,6 +10,7 @@ import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, UserEntry } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { readCoordinatorId } from "../src/failover/state-directory.js";
 import type { NativeRequest } from "../src/generated/NativeRequest.js";
 import { protocolLines } from "../src/protocol.js";
 
@@ -89,7 +90,7 @@ test("two production coordinators keep separate persisted IDs and name them on i
         "Shutdown must release the real coordinator's socket");
     }
     async function savedId(name: string): Promise<string> {
-      const id = await readFile(idFile(name), "utf8");
+      const id = await readCoordinatorId(state(name));
       assert.match(id, COORDINATOR_ID);
       assert.equal((await stat(idFile(name))).mode & 0o777, 0o600, "The coordinator ID is private to its owner");
       return id;

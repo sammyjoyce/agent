@@ -18,12 +18,7 @@ func nativeWorkInspectionReadsTheRealCoordinatorAndDetachesWithoutStoppingWork()
   let jobID = try #require(environment["AGENT_WORK_E2E_JOB"])
   let parentID = try #require(environment["AGENT_WORK_E2E_PARENT"])
   let childID = try #require(environment["AGENT_WORK_E2E_CHILD"])
-  // The coordinator persists its ID in the state directory beside its socket.
-  let pin = try #require(
-    CoordinatorID(
-      wire: String(
-        contentsOf: URL(filePath: socket).deletingLastPathComponent().appending(
-          path: "coordinator-id"), encoding: .utf8)))
+  let pin = try coordinatorID(besideSocket: socket)
   let profile = ProfileDirectory(
     ProfileID(), applicationSupport: directory.appending(path: "native"),
     caches: directory.appending(path: "native"))

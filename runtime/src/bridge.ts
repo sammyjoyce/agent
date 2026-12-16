@@ -60,6 +60,7 @@ import { DiagnosticsTelemetry } from "./telemetry.js";
 import { conversationUsage } from "./usage.js";
 import { StartupDiagnostics } from "./startup-diagnostics.js";
 import { openConversationDatabase } from "./conversation-database.js";
+import { assertCoordinatorIdUpgraded } from "./failover/state-directory.js";
 import { effectGate, exitFenced, openReplicatedOwnership, type Ownership } from "./failover/ownership.js";
 
 // Defense-in-depth: never let the runtime or any child it spawns (MCP servers,
@@ -87,6 +88,7 @@ function stateDirectory(): string {
   return directory;
 }
 const state = stateDirectory();
+await assertCoordinatorIdUpgraded(state);
 const startup = new StartupDiagnostics(state);
 /** Aborted once the bridge has closed, so nothing that waits for the authority keeps the process alive. */
 const closed = new AbortController();

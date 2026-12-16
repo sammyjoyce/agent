@@ -25,6 +25,7 @@ pub mod scrawl_feedback;
 pub mod serialized_spawn;
 pub mod service;
 pub mod sidechats;
+pub mod store_reader;
 
 pub mod background;
 pub mod broker;

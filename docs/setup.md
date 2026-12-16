@@ -1399,6 +1399,27 @@ Once a state directory is enrolled or joined, it opens only with its
 config that lacks the section is refused, and the refusal names the log
 position the directory holds. Removing the section does not turn failover off.
 
+### Upgrade a store from 0.1.0
+
+Take a restorable backup or checkpoint before the first writable open. Use
+the 0.2.0 binary and runtime together. The first open upgrades `coordinator-id`
+under the writer lock. It keeps the UUID on the first line and records the
+minimum reader on the second. Version 0.1.0 reports an invalid ID if it
+tries to open this directory. Do not replace the file.
+
+For an enrolled coordinator, upgrade the authority first. It serves both
+reader versions. Stage reader 2 on the standby, operator and recovery hosts
+and on workers that watch the owner record. Follow the current owner, then
+[promote the standby](#promote-the-standby). The 0.1.0 owner can release
+the sealed log. The authority records reader 2 at activation, or on enrollment
+or a new owner claim, before new writes. Check `record.minimum_reader` in
+`beep-boop --json failover status` and upgrade the former owner before rejoin.
+
+These upgrades are one-way even for chat-only stores. For rollback, stop
+new coding admissions and keep a compatible reader and authority running.
+An old backup can omit accepted work. Restoring one does not undo that work
+or lift the coding quarantine.
+
 ### Deploy the authority
 
 Deploy `runtime/failover/wrangler.jsonc` to your Cloudflare account with an R2
@@ -1416,7 +1437,7 @@ array with one entry per host:
 ]
 ```
 
-`coordinator` is the content of `coordinator-id` in the state directory. Choose
+`coordinator` is the first line of `coordinator-id` in the state directory. Choose
 one `holder` UUID for each coordinator host. An entry with `holder: null` can
 only read the owner record, and worker hosts use it. Write UUIDs in lowercase.
 

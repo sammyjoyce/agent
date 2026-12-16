@@ -3,13 +3,13 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use crate::coordinator_id::CoordinatorId;
+use crate::coordinator_id::{CoordinatorId, ExclusiveStateDirectory};
 use crate::protocol::{
     ErrorCode, HostResult, PROTOCOL_VERSION, RuntimeCommand, RuntimeEvent, RuntimeEventKind,
     RuntimeRequest,
@@ -67,10 +67,44 @@ pub struct RuntimeNotice {
     pub event: RuntimeEventKind,
 }
 
+fn installed_runtime_manifest(entry: &Path) -> Option<PathBuf> {
+    if !entry.ends_with("dist/src/bridge.js") {
+        return None;
+    }
+    let package = entry.parent()?.parent()?.parent()?;
+    Some(package.join("package.json"))
+}
+
+pub(crate) fn check_runtime_package(script: &Path) -> Result<()> {
+    let entry = script
+        .canonicalize()
+        .context("Pi runtime is not built; build the runtime first")?;
+    let Some(manifest) = installed_runtime_manifest(&entry) else {
+        return Ok(());
+    };
+    let package: serde_json::Value = serde_json::from_reader(File::open(&manifest)?)?;
+    ensure!(
+        package["name"] == "beep-boop-runtime" && package["version"] == env!("CARGO_PKG_VERSION"),
+        "Incompatible runtime package at {}. Install the runtime for {}",
+        manifest.display(),
+        env!("CARGO_PKG_VERSION")
+    );
+    Ok(())
+}
+
 /// Longer than any client holds a free writer lock to see whether it is held.
 const LOCK_PROBE_GRACE: Duration = Duration::from_millis(250);
 
-pub struct WriterLock(File);
+pub struct WriterLock {
+    file: File,
+    state: PathBuf,
+}
+
+impl ExclusiveStateDirectory for WriterLock {
+    fn root(&self) -> &Path {
+        &self.state
+    }
+}
 
 impl WriterLock {
     pub fn acquire(state: &Path) -> Result<Self> {
@@ -88,7 +122,12 @@ impl WriterLock {
         let deadline = std::time::Instant::now() + LOCK_PROBE_GRACE;
         loop {
             match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => return Ok(Self(file)),
+                Ok(()) => {
+                    return Ok(Self {
+                        file,
+                        state: state.to_owned(),
+                    });
+                }
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
                         && std::time::Instant::now() < deadline =>
@@ -107,7 +146,7 @@ impl WriterLock {
     /// process is killed first.
     pub(crate) fn inherit(&self, command: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
-        let lock_fd = self.0.as_raw_fd();
+        let lock_fd = self.file.as_raw_fd();
         unsafe {
             command.pre_exec(move || {
                 if libc::fcntl(lock_fd, libc::F_SETFD, 0) == -1 {
@@ -209,7 +248,7 @@ impl Runtime {
                 diagnostics
             }
         };
-        let lock_fd = claim.lock().0.as_raw_fd();
+        let lock_fd = claim.lock().file.as_raw_fd();
         let mut command = Command::new("node");
         command
             .arg("--no-warnings")
