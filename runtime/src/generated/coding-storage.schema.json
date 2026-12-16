@@ -49,6 +49,9 @@
     "pickup": {
       "$ref": "#/$defs/CodingPickup"
     },
+    "proof": {
+      "$ref": "#/$defs/CodingProof"
+    },
     "quiescence": {
       "$ref": "#/$defs/CodingQuiescence"
     },
@@ -92,6 +95,7 @@
     "outside",
     "fact",
     "handoff",
+    "proof",
     "audience",
     "offer",
     "reply",
@@ -317,6 +321,17 @@
             "type": "string"
           }
         },
+        "proofs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/CodingProofRecord"
+          },
+          "maxItems": 32,
+          "minItems": 1
+        },
         "quotaWaitingSince": {
           "anyOf": [
             {
@@ -354,6 +369,16 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "writerExit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingWriterExit"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "writerGeneration": {
           "type": "integer",
@@ -2168,6 +2193,247 @@
         "apple"
       ]
     },
+    "CodingProof": {
+      "type": "object",
+      "properties": {
+        "activation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "artifactDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "assignmentId": {
+          "type": "string"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingProofCheck"
+          },
+          "maxItems": 32
+        },
+        "environment": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingProofEvidence"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "finishedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingProofGit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingProofModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "predicate": {
+          "type": "string"
+        },
+        "predicateVersion": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "prerequisiteResultIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "maxItems": 16
+        },
+        "procedure": {
+          "type": "string"
+        },
+        "provenance": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "startedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/CodingVerdict"
+        },
+        "verifier": {
+          "type": "string"
+        },
+        "writer": {
+          "type": "string"
+        },
+        "writerGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "parentId",
+        "assignmentId",
+        "revision",
+        "activation",
+        "writerGeneration",
+        "sequence",
+        "writer",
+        "verifier",
+        "predicate",
+        "predicateVersion",
+        "subject",
+        "artifactDigest",
+        "environment",
+        "procedure",
+        "checks",
+        "startedAt",
+        "finishedAt",
+        "provenance",
+        "evidence",
+        "verdict",
+        "prerequisiteResultIds"
+      ]
+    },
+    "CodingProofCheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/CodingVerdict"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "verdict"
+      ]
+    },
+    "CodingProofEvidence": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ref": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "digest"
+      ]
+    },
+    "CodingProofGit": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "head",
+        "base"
+      ]
+    },
+    "CodingProofModel": {
+      "type": "object",
+      "properties": {
+        "effective": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "requested": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "requested",
+        "effective",
+        "effort"
+      ]
+    },
+    "CodingProofRecord": {
+      "type": "object",
+      "properties": {
+        "intakeDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notifiedFindingId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "proof": {
+          "$ref": "#/$defs/CodingProof"
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "proof",
+        "recordedAt",
+        "policyDigest"
+      ]
+    },
     "CodingProtection": {
       "type": "object",
       "properties": {
@@ -3696,6 +3962,14 @@
         "sealedAt"
       ]
     },
+    "CodingVerdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail",
+        "inconclusive"
+      ]
+    },
     "CodingVerifiedResult": {
       "type": "object",
       "properties": {
@@ -3712,6 +3986,22 @@
       "required": [
         "resultId",
         "artifactDigest"
+      ]
+    },
+    "CodingWriterExit": {
+      "type": "object",
+      "properties": {
+        "proof": {
+          "$ref": "#/$defs/CodingQuiescence"
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "proof",
+        "recordedAt"
       ]
     },
     "EffectAction": {

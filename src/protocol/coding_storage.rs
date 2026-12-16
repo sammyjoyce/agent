@@ -25,6 +25,7 @@ pub struct CodingStorage {
     pub outside: CodingOutside,
     pub fact: CodingFact,
     pub handoff: CodingHandoff,
+    pub proof: CodingProof,
     pub audience: CodingAudience,
     pub offer: CodingDecisionOffer,
     pub reply: CodingDecisionReply,
@@ -926,6 +927,102 @@ pub struct CodingDecision {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingVerdict {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingProofCheck {
+    pub name: String,
+    pub verdict: CodingVerdict,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingProofGit {
+    #[schemars(regex(pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))]
+    pub head: String,
+    #[schemars(regex(pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))]
+    pub base: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingProofModel {
+    pub requested: String,
+    pub effective: String,
+    pub effort: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingProofEvidence {
+    pub r#ref: String,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingProof {
+    pub parent_id: String,
+    pub assignment_id: String,
+    pub revision: u32,
+    pub activation: u32,
+    pub writer_generation: u32,
+    #[schemars(range(min = 1))]
+    pub sequence: u32,
+    pub writer: String,
+    pub verifier: String,
+    pub predicate: String,
+    pub predicate_version: u32,
+    pub subject: String,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub artifact_digest: Sha256Hex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git: Option<CodingProofGit>,
+    pub environment: String,
+    pub procedure: String,
+    #[schemars(length(max = 32))]
+    pub checks: Vec<CodingProofCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<CodingProofModel>,
+    pub started_at: UtcMillis,
+    pub finished_at: UtcMillis,
+    pub provenance: String,
+    #[schemars(length(min = 1, max = 16))]
+    pub evidence: Vec<CodingProofEvidence>,
+    pub verdict: CodingVerdict,
+    #[schemars(
+        with = "Vec<String>",
+        length(max = 16),
+        inner(regex(pattern = r"^[0-9a-f]{64}$"))
+    )]
+    pub prerequisite_result_ids: Vec<Sha256Hex>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingProofRecord {
+    pub proof: CodingProof,
+    pub recorded_at: UtcMillis,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub policy_digest: Sha256Hex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub intake_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notified_finding_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingTransferEndpoint {
     pub host_id: String,
@@ -1003,6 +1100,13 @@ pub struct CodingQuiescence {
     pub inputs_settled: bool,
     pub cannot_resume: bool,
     pub manifest: CodingTransferManifest,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingWriterExit {
+    pub proof: CodingQuiescence,
+    pub recorded_at: UtcMillis,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -1093,6 +1197,9 @@ pub struct CodingAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub quota_waiting_since: Option<UtcMillis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub writer_exit: Option<CodingWriterExit>,
     pub decision_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1102,6 +1209,10 @@ pub struct CodingAssignment {
     #[ts(optional)]
     pub change_count: Option<u32>,
     pub proof_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(min = 1, max = 32))]
+    pub proofs: Option<Vec<CodingProofRecord>>,
     pub fact_rev: u32,
     pub processed_rev: u32,
     #[schemars(length(max = 16))]

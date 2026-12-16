@@ -41,6 +41,11 @@ fn main() -> Result<()> {
         output.join("coding-storage.schema.json"),
         serde_json::to_string_pretty(&schema_for!(protocol::coding_storage::CodingStorage))?,
     )?;
+    protocol::coding_trust::CodingTrustInputs::export_all(&config)?;
+    fs::write(
+        output.join("coding-trust.schema.json"),
+        serde_json::to_string_pretty(&schema_for!(protocol::coding_trust::CodingTrustInputs))?,
+    )?;
     DelegationDecision::export_all(&config)?;
     AllocationDecision::export_all(&config)?;
     HistoryImportBatch::export_all(&config)?;

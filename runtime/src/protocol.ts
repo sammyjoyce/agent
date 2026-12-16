@@ -4,6 +4,7 @@ import { isIPv4 } from "node:net";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
 import type { CodingStorage } from "./generated/CodingStorage.js";
+import type { CodingTrustInputs } from "./generated/CodingTrustInputs.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
 import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
 import type { ApnsConfig } from "./generated/ApnsConfig.js";
@@ -46,10 +47,14 @@ async function schema(name: string): Promise<object> {
 
 ajv.addSchema(await schema("event"), "event");
 ajv.addSchema(await schema("coding-storage"), "coding-storage");
+ajv.addSchema(await schema("coding-trust"), "coding-trust");
 
-export function validCoding<K extends keyof CodingStorage>(kind: K, value: unknown): value is CodingStorage[K] {
-  const validate = ajv.getSchema<CodingStorage[K]>(`coding-storage#/properties/${kind}`);
-  if (validate === undefined) throw new Error("Missing coding storage schema");
+export type CodingInputs = CodingStorage & CodingTrustInputs;
+
+export function validCoding<K extends keyof CodingInputs>(kind: K, value: unknown): value is CodingInputs[K] {
+  const validate = ajv.getSchema<CodingInputs[K]>(`coding-storage#/properties/${kind}`) ??
+    ajv.getSchema<CodingInputs[K]>(`coding-trust#/properties/${kind}`);
+  if (validate === undefined) throw new Error("Missing coding schema");
   return validate(value) === true;
 }
 export const validRequest = ajv.compile<RuntimeRequest>(await schema("request"));

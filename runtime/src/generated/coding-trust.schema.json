@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodingTrustInputs",
+  "type": "object",
+  "properties": {
+    "observation": {
+      "$ref": "#/$defs/CodingProofObservation"
+    },
+    "policy": {
+      "$ref": "#/$defs/CodingProofPolicy"
+    }
+  },
+  "required": [
+    "policy",
+    "observation"
+  ],
+  "$defs": {
+    "CodingProofGit": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "head",
+        "base"
+      ]
+    },
+    "CodingProofModel": {
+      "type": "object",
+      "properties": {
+        "effective": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "requested": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "requested",
+        "effective",
+        "effort"
+      ]
+    },
+    "CodingProofObservation": {
+      "type": "object",
+      "properties": {
+        "artifactDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "assignmentId": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingProofGit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "policyDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "proofDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "verifier": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignmentId",
+        "policyDigest",
+        "verifier",
+        "proofDigest",
+        "subject",
+        "artifactDigest",
+        "observedAt",
+        "expiresAt"
+      ]
+    },
+    "CodingProofPolicy": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1
+        },
+        "environment": {
+          "type": "string"
+        },
+        "grantRef": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "maxAgeMs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingProofModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "predicate": {
+          "type": "string"
+        },
+        "predicateVersion": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "procedure": {
+          "type": "string"
+        },
+        "verifier": {
+          "type": "string"
+        },
+        "writer": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignmentId",
+        "grantRef",
+        "writer",
+        "verifier",
+        "predicate",
+        "predicateVersion",
+        "environment",
+        "procedure",
+        "checks",
+        "maxAgeMs"
+      ]
+    },
+    "UtcMillis": {
+      "description": "An absolute instant that has the same exact representation in Rust and JS.",
+      "type": "integer",
+      "format": "int64"
+    }
+  }
+}
