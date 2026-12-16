@@ -62,6 +62,7 @@ export async function recordCodingFact(session: Harness, input: CodingFact): Pro
       if (codingDigest(previous) !== codingDigest(fact)) throw new CodingError("Conflicting coding fact replay");
       return { status: "replay", through: cursor.through };
     }
+    if (assignment.route.type === "retired") throw new CodingError("Cannot add a fact to a retired assignment");
     const full = assignment.facts.length >= 128 || fact.sequence - cursor.through > 128 ||
       Buffer.byteLength(JSON.stringify([...assignment.facts, fact])) > factBytes;
     if (full) {

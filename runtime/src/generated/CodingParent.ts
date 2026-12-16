@@ -5,9 +5,11 @@ import type { CodingHandoff } from "./CodingHandoff.js";
 import type { CodingLinkRef } from "./CodingLinkRef.js";
 import type { CodingMember } from "./CodingMember.js";
 import type { CodingMode } from "./CodingMode.js";
+import type { CodingResolution } from "./CodingResolution.js";
+import type { CodingRetirement } from "./CodingRetirement.js";
 
 export type CodingParent = { version: number, objectiveId: string, cause: CodingCause, fingerprint: string, mode: CodingMode, isolation: string, destination: string, grantRef: string, budgetRef: string, revision: number, activation: number, stopped: boolean, controls?: Array<CodingControlCommand>, assignments: Array<CodingMember>,
 /**
  * Prefix with committed assignments and Pi tasks. Equal to length once sealed.
  */
-seeded: number, acceptedEvidence: Array<string>, continuationRefs: Array<string>, handoffs?: Array<CodingHandoff>, cleanupRefs: Array<string>, intake?: Array<CodingLinkRef>, };
+seeded: number, acceptedEvidence: Array<string>, continuationRefs: Array<string>, handoffs?: Array<CodingHandoff>, cleanupRefs: Array<string>, resolution?: CodingResolution, retirements?: Array<CodingRetirement>, intake?: Array<CodingLinkRef>, };

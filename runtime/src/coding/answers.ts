@@ -13,6 +13,7 @@ import { answerBindingMatches, answerDispatchId, answerOperation, matchesBinding
 import { liveDecisionIn } from "./decisions.js";
 import { intakeProducer, markChanged } from "./facts.js";
 import type { CodingNoticeAccess } from "./notices.js";
+import { receiverReply } from "./receiver.js";
 import { assignmentIn, codingClaims, codingDigest, codingOpen, codingOperations, parseCoding, reservationIn } from "./records.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 
@@ -151,15 +152,6 @@ function settle(subject: Subject, challengeDigest: string, proof: Resolution | u
   };
 }
 
-async function nativeReplyOrUnknown<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T | undefined> {
-  if (signal.aborted) return;
-  let abort = () => {};
-  const stopped = new Promise<undefined>(resolve => { abort = () => resolve(undefined); });
-  signal.addEventListener("abort", abort, { once: true });
-  try { return await Promise.race([send().catch(() => undefined), stopped]); }
-  finally { signal.removeEventListener("abort", abort); }
-}
-
 export async function actAnswer(runtime: Runtime, context: Context, checkpoint: Extract<CodingCheckpoint, { phase: "act" }>,
   access: AnswerAccess | undefined, read: (tx: Tx) => Promise<Snapshot | undefined>): Promise<Settlement | undefined> {
   if (!access || access.authority.held || !Number.isSafeInteger(access.timeoutMs) || access.timeoutMs < 1 || access.timeoutMs > 60_000) return;
@@ -174,13 +166,13 @@ export async function actAnswer(runtime: Runtime, context: Context, checkpoint: 
   if (!work || signal.aborted) return;
   const { subject } = work;
   const inspect = async (digest: string) => {
-    const proof = owner(access, subject) ? await nativeReplyOrUnknown(signal, () => access.inspect(key, signal)) : undefined;
+    const proof = owner(access, subject) ? await receiverReply(signal, () => access.inspect(key, signal)) : undefined;
     return settle(subject, digest, !signal.aborted && owner(access, subject) ? proof : undefined, runtime.now());
   };
   if (work.action === "inspect") return inspect(work.challengeDigest);
   const plan = work, start = runtime.now();
   if (!current(access, plan, start)) return;
-  const challenge = structuredClone(await nativeReplyOrUnknown(signal, () => access.prepare(structuredClone(subject), signal)));
+  const challenge = structuredClone(await receiverReply(signal, () => access.prepare(structuredClone(subject), signal)));
   if (!challenge || !uuid.test(challenge.nonce) || !Number.isSafeInteger(challenge.expiresAt) ||
       challenge.expiresAt > Math.min(start + access.timeoutMs, plan.deadline) || !isDeepStrictEqual(challenge.subject, subject) ||
       challenge.receiverBoot !== plan.target.receiverBoot || challenge.channelId !== plan.target.channelId || challenge.grantDigest !== codingDigest(plan.target)) return;
@@ -221,7 +213,7 @@ export async function actAnswer(runtime: Runtime, context: Context, checkpoint: 
           await managedScopeIn(tx, snapshot) !== plan.target.scopeDigest) permit = undefined;
     }, context);
     if (permit && valid(runtime.now())) {
-      const acknowledged = await nativeReplyOrUnknown(signal, async () => {
+      const acknowledged = await receiverReply(signal, async () => {
         let spent = false;
         await access.apply(() => {
           const frame = permit;

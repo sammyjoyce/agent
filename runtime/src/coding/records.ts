@@ -91,6 +91,7 @@ export async function retainOperationIn(tx: Tx, tasks: TaskStore, record: Coding
   if (!owner || owner.parent.cause.coordinator !== operation.coordinator || owner.parent.seeded !== owner.parent.assignments.length) {
     throw new CodingError("Operation requires a sealed coding owner");
   }
+  if (owner.parent.resolution || assignment.route.type === "retired") throw new CodingError("Cannot add an operation to a retired assignment");
   const saved = await codingOperations.insertIn(tx, operation.key, operation);
   if (!saved.inserted) {
     if (!assignment.operationKeys.includes(operation.key) || codingDigest(saved.value) !== codingDigest(operation)) {

@@ -26,9 +26,14 @@ import type { TaskDismissalActor } from "./generated/TaskDismissalActor.js";
 import type { OwnerWaitRef } from "./generated/OwnerWaitRef.js";
 import type { OwnerWaitDismissalOutcome } from "./generated/OwnerWaitDismissalOutcome.js";
 import type { OwnerWaitDismissalResult } from "./generated/OwnerWaitDismissalResult.js";
-import type { CodingAuthority } from "./coding/authority.js";
+import type { CodingAuthority, ResolutionAccess } from "./coding/authority.js";
+import { codingChanged, signalCodingChangeIn } from "./coding/facts.js";
+import { completedHandoff } from "./coding/handoff.js";
+import { checkProofHistory } from "./coding/proofs.js";
 import { LegacyGate, type LegacyResolver, type NativeTarget } from "./coding/legacy.js";
-import { CodingError, parseCoding } from "./coding/records.js";
+import { CodingError, codingDigest, parseCoding, piTaskId } from "./coding/records.js";
+import type { CodingResourceDisposition } from "./generated/CodingResourceDisposition.js";
+import { checkResolution, checkSettlementReadback, codingDeliveryStatus, codingResolutionSubjectIn, requirePiQuiescenceIn } from "./coding/resolution.js";
 import type { JobRunReceipt } from "./generated/JobRunReceipt.js";
 import { TASK_SUMMARY_MAX_UTF16_UNITS } from "./generated/task-limits.js";
 import { noticeContextModel, placeNoticeContext } from "./notice_context.js";
@@ -250,6 +255,7 @@ function codingOnly(task: StoredTask): boolean {
 }
 function requireNative(task: StoredTask): void {
   if (codingOnly(task)) throw new TaskError("A coding-only task cannot run a native actor");
+  if (task.coding?.resolution) throw new TaskError("A completed coding parent cannot reopen a native actor");
 }
 function notStarted(message: string): TaskError {
   return new TaskError(`Worker creation did not start, so no terminal was created (${message}); it will be retried on the next dispatch`);
@@ -260,6 +266,7 @@ export type OutcomeSink = {
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
   recordChildResultIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   hasPendingResultIn(tx: Tx, taskId: string, conversationId: string): Promise<boolean>;
+  hasPendingOutcomeIn(tx: Tx, task: Pick<TaskRecord, "id" | "agents">): Promise<boolean>;
   deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   assertSourceRemovalIn(tx: Tx, taskId: string, sources: readonly SourceRef[]): Promise<void>;
 };
@@ -1048,7 +1055,7 @@ export class TaskStore {
     await this.prepare();
     const tasks: TaskRecord[] = [];
     for await (const task of this.recordsStore.values(this.session)) {
-      if (only !== "native" || !codingOnly(task)) tasks.push(this.savedTask(task));
+      if (only !== "native" || (!codingOnly(task) && !task.coding?.resolution)) tasks.push(this.savedTask(task));
     }
     return tasks
       .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id));
@@ -1092,6 +1099,92 @@ export class TaskStore {
     const parent = parseCoding("parent", saved.coding);
     if (parent.objectiveId !== id || parent.seeded > parent.assignments.length) throw new TaskError("Inconsistent coding parent");
     return { conversationId: nativeConversationId(saved.conversation_id), parent };
+  }
+  async resolveCodingProducer(id: string, expected: string, dispositions: readonly CodingResourceDisposition[], access: ResolutionAccess) {
+    access.authority.requireSupervisor(this);
+    const plan = structuredClone(dispositions);
+    await this.prepare();
+    const status = await this.session.commit(async tx => {
+      access.authority.requireSupervisor(this);
+      const task = await this.taskIn(tx, id);
+      if (!task?.coding) throw new CodingError("Missing coding producer");
+      const replay = task.coding.resolution !== undefined;
+      const idle = () => this.quiescent(task) && [task, ...task.agents].every(actor => {
+        const key = this.actorKey(id, actor === task ? undefined : actor.id);
+        return !this.resuming.has(key) && !this.running.has(key);
+      });
+      if (!replay) {
+        if (task.state.state !== "open" || !idle() || (codingOnly(task) && (task.worker.state !== "unassigned" || task.agents.length))) {
+          throw new CodingError("Coding parent has outstanding native work");
+        }
+        for (const actor of [task, ...task.agents]) {
+          const conversationId = nativeConversationId(actor.conversation_id);
+          if ((await tx.doc(LiveDoc, conversationId)).run || (await tx.doc(InboxDoc, conversationId)).items.length) {
+            throw new CodingError("Coding parent has unsettled native input");
+          }
+          if (actor !== task) await requirePiQuiescenceIn(tx, conversationId);
+        }
+        if (this.hasSidechatDelivery(task)) {
+          const wait = await tx.doc(OwnerWait, id, null);
+          if (wait.active || wait.pending_escalation || wait.pending_sidechat_notices.length) throw new CodingError("Coding parent owes a notice");
+        }
+        if (task.coding.mode === "mixed" && (!this.outcomes || await this.outcomes.hasPendingOutcomeIn(tx, task))) {
+          throw new CodingError("Native result delivery is not settled");
+        }
+        const goal = await this.goals?.resolutionIn(tx, task, {});
+        if (goal?.type === "rejected") throw new TaskError(goal.message);
+      }
+      const parent = await this.#settleCodingIn(tx, access, id, expected, plan);
+      if (!replay) {
+        if (!idle() || !parent.resolution) throw new CodingError("Coding producer is no longer idle");
+        task.state = { state: "resolved", evidence: codingDigest(parent.resolution) };
+        task.updated_at = Date.now();
+      }
+      return codingDeliveryStatus(parent);
+    }, BACKGROUND_CONTEXT, { persistence: { kind: "immediate" } });
+    this.session.resume();
+    return status;
+  }
+  async #settleCodingIn(tx: Tx, access: ResolutionAccess, parentId: string, expected: string,
+    decisions: readonly CodingResourceDisposition[]) {
+    const { authority } = access;
+    authority.requireSupervisor(this);
+    const { parent, assignment, operations, conversationId, task, digest, retirements } = await codingResolutionSubjectIn(tx, this, parentId, decisions);
+    if (digest !== expected) throw new CodingError("Coding resolution changed during inspection");
+    if (parent.resolution) {
+      checkResolution(task, parent, assignment, operations);
+      if (task.state.state !== "resolved" || task.state.evidence !== codingDigest(parent.resolution) || assignment.route.type !== "retired") {
+        throw new CodingError("Inconsistent coding resolution");
+      }
+      return parent;
+    }
+    const route = assignment.route;
+    if (route.type !== "current" || !route.arm || route.arm !== assignment.supervisorGeneration + ":" + route.ordinal) {
+      throw new CodingError("Unparked coding supervisor");
+    }
+    const supervisor = await tx.task(piTaskId(route.taskId));
+    if (supervisor?.state.status !== "sleeping" || supervisor.state.signals?.length !== 1 || supervisor.state.signals[0]?.key !== route.arm ||
+        supervisor.state.signals[0].signal !== codingChanged.name) throw new CodingError("Unparked coding supervisor");
+    await requirePiQuiescenceIn(tx, conversationId, route.taskId);
+    for (const { state } of parent.handoffs ?? []) {
+      if (state.type !== "admitted" || !await completedHandoff(tx, conversationId, state.inputId)) {
+        throw new CodingError("Coding continuation has no native answer");
+      }
+    }
+    checkProofHistory(parent, new Map([[assignment.id, assignment]]));
+    const settlement = parseCoding("settlement", structuredClone(access.current(parentId)));
+    const approved = await access.proofs.authorizationIn(tx, assignment.id, settlement.result);
+    parent.retirements ??= retirements;
+    parent.resolution = { settlement, resolvedAt: authority.now() };
+    checkResolution(task, parent, assignment, operations);
+    parseCoding("parent", parent);
+    if (await signalCodingChangeIn(tx, assignment) !== "delivered") throw new CodingError("Coding retirement signal was not delivered");
+    authority.requireSupervisor(this);
+    checkSettlementReadback(access, settlement);
+    if (!approved.current() || access.closed.aborted || authority.now() < parent.resolution.resolvedAt || authority.now() >= settlement.expiresAt ||
+        codingDigest(access.current(parentId) ?? null) !== codingDigest(settlement)) throw new CodingError("Coding resolution evidence expired");
+    assignment.route = { type: "retired", previousTaskId: route.taskId, arm: route.arm, ordinal: route.ordinal };
+    return parent;
   }
   async canReleaseIn(tx: Tx, id: string): Promise<boolean> {
     const task = await this.taskIn(tx, id);
@@ -1407,10 +1500,10 @@ export class TaskStore {
     if (task === undefined) throw new TaskError("Unknown task");
     requireNative(task);
     Object.assign(task, this.savedTask(task));
-    const before = task.state;
+    const before = task.state, coding = task.coding !== undefined;
     const sources = task.sources.map(source => ({ ...source }));
     await change(task);
-    if (before.state !== "resolved" && task.state.state === "resolved" && task.coding !== undefined) throw new TaskError("Coding obligations must settle before resolution");
+    if (before.state !== "resolved" && task.state.state === "resolved" && coding) throw new TaskError("Coding obligations must settle before resolution");
     if (before.state !== "resolved" && task.state.state === "resolved" && this.goals !== undefined) {
       const verdict = await this.goals.resolutionIn(tx, task, {});
       if (verdict.type === "rejected") throw new TaskError(verdict.message);
@@ -1607,6 +1700,7 @@ export class TaskStore {
     const native = await this.admit(input.attachments, () => this.session.commit(async (tx) => {
       const task = await this.taskIn(tx, taskId);
       if (task === undefined) throw new TaskError("Unknown task");
+      requireNative(task);
       task.agents ??= [];
       if (task.agents.some((agent) => agent.id === input.id)) return;
       if (task.agents.filter((agent) => agent.state.state === "open").length >= 8) throw new TaskError("This task already has eight unfinished agents");
@@ -1763,6 +1857,7 @@ export class TaskStore {
       const task = await this.taskIn(tx, taskId);
       const agent = task?.agents.find((item) => item.id === agentId);
       if (task === undefined || agent === undefined) throw new TaskError("Unknown task agent");
+      requireNative(task);
       await this.reportAgentIn(tx, task, agent, summary, failure,
         origin === undefined ? undefined : { entry_id: origin.id.toString(), call_id: provenance?.call_id ?? null });
     }, BACKGROUND_CONTEXT);

@@ -172,7 +172,7 @@ export async function withdrawCodingDecision(tasks: TaskStore, authority: Coding
     const assignment = await assignmentIn(tx, assignmentId);
     const decision = assignment.decisions?.find(item => item.id === decisionId);
     if (!decision) throw new CodingError("Unknown coding decision");
-    if (decision.closed) return;
+    if (decision.closed || assignment.route.type === "retired") return;
     decision.closed = "withdrawn";
     markChanged(assignment);
     await signalCodingChangeIn(tx, assignment);
@@ -230,7 +230,7 @@ export async function publishCodingNotice(tasks: TaskStore, access: CodingAccess
 
 function controls(owner: Owner, access: CodingAccess): CodingControlAction[] {
   const { parent, members } = owner;
-  if (parent.stopped) return [];
+  if (parent.stopped || parent.resolution) return [];
   const choices: CodingControlAction[] = ["stop"];
   if ((parent.controls?.length ?? 0) >= 127 || !members.length || members.some(item => item.assignment.transfer)) return choices;
   if (members.every(item => item.assignment.desired === "inspect")) choices.unshift("pause");
@@ -316,7 +316,7 @@ export async function readCodingWork(tasks: TaskStore, access: CodingAccess): Pr
       const audience = access.current(parentId);
       if (!audience) continue;
       const saved = await tasks.codingIn(tx, parentId);
-      if (!saved || !ownsParent(saved.parent, audience)) continue;
+      if (!saved || saved.parent.resolution || !ownsParent(saved.parent, audience)) continue;
       const owner = await ownerIn(tx, tasks, access, parentId, audience);
       for (const member of owner.members) work.push(project(owner, member, access));
     }

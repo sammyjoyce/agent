@@ -59,7 +59,7 @@ export function verifiedWriterKeys(parent: CodingParent, assignment: CodingAssig
 
 async function readIn(tx: Tx, tasks: TaskStore, assignmentId: string) {
   const assignment = await assignmentIn(tx, assignmentId), saved = await tasks.codingIn(tx, assignment.parentId);
-  if (!saved || saved.parent.stopped || assignment.desired !== "inspect" || assignment.incomplete ||
+  if (!saved || saved.parent.resolution || saved.parent.stopped || assignment.desired !== "inspect" || assignment.incomplete ||
       assignment.route.type !== "current") throw new CodingError("Unavailable coding writer");
   const records: CodingOperation[] = [];
   for (const key of assignment.operationKeys) records.push(parseCoding("operation", await codingOperations.valueIn(tx, key)));
