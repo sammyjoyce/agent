@@ -68,12 +68,14 @@ export async function until(ready: () => boolean | Promise<boolean>, what: strin
 export class Host {
   readonly state: string;
   readonly link: AuthorityClient;
+  readonly signal: AbortSignal;
   private readonly configs: { plain: string; failover: string };
 
   constructor(private readonly world: World, readonly home: string, readonly coordinatorId: string, readonly holder: string, token: string, readonly url: string) {
     this.state = join(home, "state");
     this.configs = { plain: join(home, "plain.toml"), failover: join(home, "failover.toml") };
     this.link = new AuthorityClient({ url: world.authorityUrl, coordinatorId, token });
+    this.signal = world.signal;
   }
 
   /** Makes the state directory with the production coordinator, as a host that ran before failover was configured. */
@@ -258,8 +260,14 @@ export class World {
     let ended: Run | undefined;
     const done = new Promise<Run>((resolve, reject) => {
       child.once("error", reject);
-      child.once("close", (code) => { this.children.delete(child); ended = { code, stdout, stderr }; resolve(ended); });
+      child.once("close", (code) => {
+        this.children.delete(child);
+        ended = { code, stdout, stderr };
+        if (this.isClosed()) reject(new Error(`The failover test world closed while ${args.join(" ")} ran`));
+        else resolve(ended);
+      });
     });
+    done.catch(() => {});
     return { child, done, assertRunning: () => assert.equal(ended, undefined, `${args.join(" ")} ended: ${JSON.stringify(ended)}`) };
   }
 }
@@ -279,7 +287,7 @@ export async function ownerRun(owner: Host, work: (opened: Awaited<ReturnType<ty
   const claimed = await claimStart(owner.link, owner.holder);
   assert.ok(claimed.result === "accepted" && claimed.state.kind === "active", JSON.stringify(claimed));
   const { epoch } = claimed.state;
-  const opened = await openOwner(owner.state, owner.link, { holder: owner.holder, epoch });
+  const opened = await openOwner(owner.state, owner.link, { holder: owner.holder, epoch, signal: owner.signal });
   try { await work(opened); } finally { await opened.harness.close(BACKGROUND_CONTEXT); }
   return epoch;
 }

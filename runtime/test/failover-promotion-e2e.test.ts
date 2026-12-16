@@ -41,7 +41,7 @@ async function unfinishedEffects(owner: Host): Promise<{ epoch: number; callId: 
       await new Promise((resolve) => toolContext.abortSignal?.addEventListener("abort", resolve, { once: true }));
       return {};
     } })] }));
-  const opened = await openOwner(owner.state, owner.link, { holder: owner.holder, epoch: claimed.state.epoch, registry });
+  const opened = await openOwner(owner.state, owner.link, { holder: owner.holder, epoch: claimed.state.epoch, registry, signal: owner.signal });
   // The production coordinator made this root conversation without a model, and a root that exists keeps its agent.
   await opened.root.configure({ model: { provider: fixtureModel.provider, modelId: fixtureModel.model_id } }, BACKGROUND_CONTEXT);
   const call = fauxToolCall("hold", {});
