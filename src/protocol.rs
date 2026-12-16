@@ -1092,6 +1092,7 @@ pub struct OwnerWaitDismissalResult {
 }
 
 pub mod coding_storage;
+pub mod coding_trust;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TaskRecord {

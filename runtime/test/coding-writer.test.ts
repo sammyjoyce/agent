@@ -14,6 +14,7 @@ import { coolQuotaIn, quotaKey, recordQuotaUsageIn } from "../src/coding/quota.j
 import { codingClaims, CodingError, codingOperations, parseCoding } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
 import { beginCodingDrain } from "../src/coding/scopes.js";
+import { recordWriterExit, writerExitSubject } from "../src/coding/writer-exit.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import { ConfirmGate } from "../src/failover/owner-gate.js";
 import type { EffectReceipt } from "../src/generated/EffectReceipt.js";
@@ -89,6 +90,39 @@ async function open(directory: string, node: ReturnType<typeof peer>, options: P
   }
   return { ...app, prepare, apply, accept, inspect, sent };
 }
+
+test("only independent native exit closes the writer, retains every receipt and forbids replay", async t => {
+  const directory = await sandbox(t), node = peer("pi_steer"), app = await open(directory, node);
+  const id = app.assignmentId;
+  try {
+    await app.start();
+    for (let i = 0; i < 4; i++) await app.accept(i);
+    await app.settled();
+    const original = await app.operations();
+    const { challenge, source } = await writerExitSubject(app.tasks, app.authority, id);
+    const observedAt = node.clock.now();
+    const proof = { challenge, source, observedAt, expiresAt: observedAt + 15_000, evidenceDigest: hash("exit"),
+      commandsDrained: true, descendantsExited: true, inputsSettled: true, cannotResume: true,
+      manifest: { artifact: { type: "privateSnapshot" as const, digest: hash("snapshot"), dirtyDigest: hash("dirty") },
+        remainingChecks: [], knownFailures: [], constraints: [] } };
+    const access = { authority: app.authority, closed: new AbortController().signal, current: () => proof, evidence: () => Buffer.from("exit") };
+    for (const change of [{ challenge: hash("other") }, { inputsSettled: false }, { descendantsExited: false },
+      { cannotResume: false }, { commandsDrained: false }, { expiresAt: observedAt }, { evidenceDigest: hash("substitute") }]) {
+      await assert.rejects(recordWriterExit(app.tasks, { ...access, current: () => ({ ...proof, ...change }) }, id), CodingError);
+      assert.deepEqual((await app.assignment(id)).activeAttemptRefs, [source.attemptId]);
+    }
+    await recordWriterExit(app.tasks, access, id);
+    await recordWriterExit(app.tasks, access, id);
+    assert.deepEqual((await app.assignment(id)).activeAttemptRefs, []);
+    assert.deepEqual(await app.operations(), original);
+  } finally { await app.close(); }
+  const reopened = await open(directory, node, { mode: "reopen" });
+  try {
+    await reopened.start(); await reopened.settled();
+    assert.deepEqual(reopened.sent, []);
+    assert.ok((await reopened.assignment(id)).writerExit);
+  } finally { await reopened.close(); }
+});
 
 for (const correction of ["pi_steer", "pi_follow_up"] as const) {
   test(`managed writer commits placement, start, prompt and ${correction} under separate grants without a model`, async t => {

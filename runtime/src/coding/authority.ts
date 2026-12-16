@@ -3,16 +3,44 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, type HarnessOptions, type Registry, type Storage } from "@earendil-works/pi-durable";
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
+import type { CodingTrustInputs } from "../generated/CodingTrustInputs.js";
 import type { ConversationModels } from "../models.js";
 import { TaskStore } from "../tasks.js";
 import type { AnswerAccess } from "./answers.js";
 import type { WriterAccess } from "./writer.js";
 import type { OperationAccess } from "./operations.js";
-import { CodingError, type ReconcileTask } from "./records.js";
+import { CodingProofs } from "./proofs.js";
+import { CodingError, parseCoding, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
 import { installCodingSupervisor } from "./supervisor.js";
 
 type Access = { kind: "held"; reason: "restored archive" | "incomplete history" } | { kind: "compatible"; registered(): ReconcileTask };
+
+const authenticated = Symbol("coding.readback");
+type Authenticated<K extends keyof CodingTrustInputs> = CodingTrustInputs[K] & { readonly [authenticated]: K };
+
+function authenticatedRead<K extends keyof CodingTrustInputs>(kind: K, input: unknown): Authenticated<K> {
+  return { ...parseCoding(kind, structuredClone(input)), [authenticated]: kind };
+}
+
+type ProofReads = {
+  policy(assignmentId: string): CodingTrustInputs["policy"] | undefined;
+  observe(assignmentId: string): CodingTrustInputs["observation"] | undefined;
+  evidence(ref: string): Uint8Array | undefined;
+};
+
+class ProofTrust {
+  readonly #reads: ProofReads;
+
+  constructor(reads: ProofReads) { this.#reads = reads; }
+
+  policy(id: string) { return authenticatedRead("policy", this.#reads.policy(id)); }
+  observe(id: string) { return authenticatedRead("observation", this.#reads.observe(id)); }
+
+  evidence(ref: string) { return this.#reads.evidence(ref); }
+}
+
+export type { ProofTrust };
 
 function namespaceHold({ reason }: CodingRecoveryHold): boolean {
   switch (reason) {
@@ -41,6 +69,11 @@ export class CodingAuthority {
 
   private answers?: AnswerAccess;
   private readonly writers = new Map<string, WriterAccess>();
+
+  installProofs(reads: ProofReads) {
+    this.requireSupervisor(this.tasks);
+    return new CodingProofs(this.tasks, this, new ProofTrust(reads));
+  }
 
   connectWriter(access: WriterAccess): void {
     this.requireSupervisor(access.tasks);

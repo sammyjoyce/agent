@@ -5,10 +5,9 @@ import type { CodingCheckpoint } from "../generated/CodingCheckpoint.js";
 import type { CodingClaim } from "../generated/CodingClaim.js";
 import type { CodingOpen } from "../generated/CodingOpen.js";
 import type { CodingOperation } from "../generated/CodingOperation.js";
-import type { CodingStorage } from "../generated/CodingStorage.js";
 import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
 import { PartitionedRecords } from "../partitioned-records.js";
-import { validCoding } from "../protocol.js";
+import { validCoding, type CodingInputs } from "../protocol.js";
 import type { TaskStore } from "../tasks.js";
 
 export const quotaPrefix = "quota:";
@@ -30,7 +29,7 @@ export class CodingError extends Error {}
 export const factBytes = 64 * 1024;
 export const documentBytes = 256 * 1024;
 
-export function parseCoding<K extends keyof CodingStorage>(kind: K, value: unknown): CodingStorage[K] {
+export function parseCoding<K extends keyof CodingInputs>(kind: K, value: unknown): CodingInputs[K] {
   if (!validCoding(kind, value) || (kind !== "offer" && "version" in value && value.version !== 1)) {
     throw new CodingError(`Unsupported or malformed coding ${kind}`);
   }

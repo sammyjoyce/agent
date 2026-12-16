@@ -21,11 +21,13 @@ import { currentWriterRecords, writerHistoryMatches, writerOperation } from "./w
 import { answerBindingMatches, answerOperation, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
 import { codingChanged, codingRevision } from "./facts.js";
 import { linkedHandoff } from "./handoff.js";
+import { checkProofHistory } from "./proofs.js";
 import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, quotaPrefix, type ReconcileTask } from "./records.js";
 import { checkQuotaClaim, quotaSubjectDigest } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { installCodingSupervisor } from "./supervisor.js";
 import { transferHistoryMatches } from "./transfer.js";
+import { verifiedWriterKeys } from "./writer-exit.js";
 
 type Hold = (reason: CodingHoldReason, ...subject: unknown[]) => void;
 type Parent = { parent: CodingParent; conversationId: ConversationId };
@@ -208,6 +210,8 @@ function checkMembership(inventory: Inventory, hold: Hold) {
     if (!parent.seeded || parent.seeded > parent.assignments.length || !parent.revision || !parent.activation ||
         !digest.test(parent.fingerprint)) hold("incomplete_history", "parent", parentId);
     if (parent.stopped) hold("stop_debt", "parent", parentId);
+    try { checkProofHistory(parent, assignments); }
+    catch { hold("missing_link", "proof", parentId); }
     const conditions = new Set<string>();
     for (const handoff of parent.handoffs ?? []) {
       const key = codingDigest(handoff.condition);
@@ -319,9 +323,14 @@ async function checkDecisions(storage: Storage, { parents, assignments, operatio
 }
 
 function checkOperations({ assignments, operations, parents }: Inventory, hold: Hold, settled: Set<string>) {
+  const exited = new Set<string>();
   for (const assignment of assignments.values()) {
     const parent = parents.get(assignment.parentId)?.parent;
     const records = assignment.operationKeys.flatMap(key => operations.get(key) ?? []);
+    if (assignment.writerExit && parent) {
+      try { for (const key of verifiedWriterKeys(parent, assignment, records)) exited.add(key); }
+      catch { hold("incomplete_history", "writer_exit", assignment.id); }
+    }
     if (assignment.transfer && (!parent || !transferHistoryMatches(parent, assignment, records))) {
       hold("incomplete_history", "transfer", assignment.id);
     }
@@ -329,7 +338,7 @@ function checkOperations({ assignments, operations, parents }: Inventory, hold: 
     if (!history.length) continue;
     if (!parent || !writerHistoryMatches(history, parent, assignment)) hold("incomplete_history", "writer", assignment.id);
     const proof = history[0]?.ordinals[0]?.effect?.proof;
-    if (proof?.type === "placed" && ![...assignment.activeAttemptRefs, ...assignment.drainingAttemptRefs, ...assignment.priorAttemptRefs].includes(proof.launch_id)) {
+    if (proof?.type === "placed" && !assignment.writerExit && ![...assignment.activeAttemptRefs, ...assignment.drainingAttemptRefs, ...assignment.priorAttemptRefs].includes(proof.launch_id)) {
       hold("missing_link", "attempt", assignment.id);
     }
   }
@@ -353,7 +362,7 @@ function checkOperations({ assignments, operations, parents }: Inventory, hold: 
         case "prepared": hold("pending_operation", "operation", key); break;
         case "attempting": case "unknown": hold("uncertain_operation", "operation", key); break;
         case "accepted": case "observed":
-          if (!dispatch.verificationRefs.length) hold("unverified_outcome", "operation", key);
+          if (!dispatch.verificationRefs.length && !exited.has(key)) hold("unverified_outcome", "operation", key);
           break;
         case "withdrawn": case "notSent": break;
         default: disposition satisfies never;

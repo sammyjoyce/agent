@@ -10,6 +10,7 @@ import type { CodingVerifiedResult } from "../generated/CodingVerifiedResult.js"
 import type { TaskInput } from "../generated/TaskInput.js";
 import type { TaskStore } from "../tasks.js";
 import type { CodingAuthority } from "./authority.js";
+import type { CodingProofs } from "./proofs.js";
 import { assignmentIn, codingDigest, CodingError, parseCoding } from "./records.js";
 
 type Change = { condition: CodingCondition; state: Exclude<CodingHandoffState, { type: "admitted" }> };
@@ -48,7 +49,7 @@ function advance(handoff: CodingHandoff, change: Change["state"]): TaskInput | u
   return undefined;
 }
 
-export async function recordHandoff(tasks: TaskStore, authority: CodingAuthority, event: Change): Promise<void> {
+export async function recordHandoff(tasks: TaskStore, authority: CodingAuthority, proofs: CodingProofs, event: Change): Promise<void> {
   authority.requireSupervisor(tasks);
   const change = parseCoding("handoff", structuredClone(event));
   const { condition, state } = change;
@@ -74,13 +75,18 @@ export async function recordHandoff(tasks: TaskStore, authority: CodingAuthority
     const key = codingDigest(condition);
     const prior = parent.handoffs?.find(item => codingDigest(item.condition) === key);
     if (prior && !linkedHandoff(parent, producer, prior)) throw new CodingError("Missing coding handoff evidence");
-    if (state.type === "verified" && (!prior || prior.state.type === "armed")) {
-      if (parent.acceptedEvidence.includes(state.result.resultId)) throw new CodingError("Coding result already belongs to another condition");
-      parent.acceptedEvidence.push(state.result.resultId);
-      producer.proofRefs.push(state.result.resultId);
-      parseCoding("assignment", producer);
+    const handoff = prior ?? change;
+    let input = prior && advance(prior, state);
+    if (state.type === "verified") await proofs.authorizationIn(tx, producerId, state.result);
+    else if (handoff.state.type === "armed") {
+      const result = await proofs.latestPassIn(tx, producerId);
+      if (result) input = advance(handoff, { type: "verified", result });
+    } else await proofs.authorizationIn(tx, producerId, handoff.state.result);
+    const delivery = handoff.state;
+    if (delivery.type !== "armed" && parent.handoffs?.some(item => codingDigest(item.condition) !== key &&
+        item.state.type !== "armed" && item.state.result.resultId === delivery.result.resultId)) {
+      throw new CodingError("Coding result already belongs to another condition");
     }
-    const input = prior === undefined ? undefined : advance(prior, state);
     if (!prior) {
       if (parent.handoffs) parent.handoffs.push(change);
       else parent.handoffs = [change];
