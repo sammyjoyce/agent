@@ -632,6 +632,10 @@ pub enum CodingQuotaCooldown {
 pub struct CodingQuotaProbe {
     pub holder: uuid::Uuid,
     pub claimed_at: UtcMillis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(range(min = 1, max = 60000))]
+    pub timeout_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]

@@ -2646,6 +2646,15 @@
         "holder": {
           "type": "string",
           "format": "uuid"
+        },
+        "timeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "maximum": 60000,
+          "minimum": 1
         }
       },
       "additionalProperties": false,

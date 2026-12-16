@@ -191,6 +191,40 @@ test("a revoked probe cannot clear cooldown or be retried by a reopened writer",
   assert.deepEqual(f.applied, []);
 });
 
+test("a lost probe needs an independent reset after its deadline and any later provider hint", async t => {
+  const f = await fixture(t);
+  f.meter.observe = async read => f.report(read, { type: "rateLimit" });
+  await f.app.start();
+  await f.app.settled();
+  f.meter.observe = async read => f.report(read, { type: "active" });
+  f.meter.probe = async read => { f.probes.push(read); return undefined; };
+  f.clock.advance(600_000);
+  await f.app.parked(f.app.assignmentId, 1, 2);
+  const [lost] = f.probes;
+  assert.ok(lost);
+  f.meter.observe = async read => f.report(read, read.cooldownRef ? { type: "reset" } : { type: "active" });
+  const observe = f.meter.observe;
+  f.clock.advance(f.meter.timeoutMs);
+  await f.reopen();
+  assert.equal((await f.ledger())?.cooldown?.type, "cooling");
+  f.clock.advance(1);
+  f.meter.observe = async () => f.report(lost, { type: "reset" });
+  await f.inspect();
+  assert.equal((await f.ledger())?.cooldown?.type, "cooling");
+  const resetAt = f.clock.now() + 7000;
+  f.meter.observe = async read => f.report(read, { type: "rateLimit", resetAt });
+  assert.equal((await f.inspect()).state.until, resetAt);
+  f.meter.observe = observe;
+  f.clock.advance(6999);
+  await f.inspect();
+  assert.deepEqual(f.applied, []);
+  f.clock.advance(1);
+  await f.app.parked(f.app.assignmentId, 1, 7);
+  assert.equal((await f.ledger())?.cooldown?.type, "reset");
+  assert.equal(f.probes.length, 1);
+  assert.equal(f.applied.length, 4);
+});
+
 test("a provider hint parks the writer until a fresh positive reset, without probing", async t => {
   const f = await fixture(t), resetAt = f.clock.now() + 7000;
   f.meter.observe = async read => f.report(read, { type: "rateLimit", resetAt });
@@ -228,5 +262,12 @@ for (const lost of [true, false]) {
     await f.app.parked(f.app.assignmentId, 1, 4);
     assert.equal(f.probes.length, 1);
     assert.equal(f.applied.length, lost ? 0 : 4);
+    if (lost) {
+      f.meter.observe = async read => f.report(read, read.cooldownRef ? { type: "reset" } : { type: "active" });
+      await f.inspect();
+      assert.equal((await f.ledger())?.cooldown?.type, "reset");
+      assert.equal(f.applied.length, 4);
+      assert.equal(f.probes.length, 1);
+    }
   });
 }

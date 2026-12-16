@@ -22,10 +22,15 @@ type Ledger = CodingClaim & { quota: CodingQuota };
 type Throttle = { type: "rate_limit"; observedAt: number; evidenceRef: string; resetAt?: number };
 type Reset = { cooldownRef: string; evidenceRef: string; observedAt: number } & ({ type: "provider" } | { type: "probe"; holder: string });
 const backstop = 600_000;
+const maxQuotaReadMs = 60_000;
 const configured = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const label = (value: string) => typeof value === "string" && /^[a-zA-Z0-9._@:/+-]{1,128}$/u.test(value);
 const instant = (value: number) => Number.isSafeInteger(value) && value >= 0;
 const units = (value: number) => instant(value) && value <= 0xffff_ffff;
+
+export function validQuotaTimeout(ms: number) {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= maxQuotaReadMs;
+}
 
 function validPool(pool: CodingQuotaPool) {
   return !!pool && typeof pool.pool === "string" && configured.test(pool.pool) && typeof pool.route === "string" && configured.test(pool.route) &&
@@ -152,8 +157,8 @@ export async function quotaInspectionAtIn(tx: Tx, request: QuotaRequest, now: nu
   const ledger = (await ledgerIn(tx, pool))?.quota;
   let until = Math.min(grant.expiresAt, observation.expiresAt);
   if (ledger?.cooldown?.type === "cooling") {
-    const { eligibleAt, probe } = ledger.cooldown;
-    if (!probe && eligibleAt > now) until = Math.min(until, eligibleAt);
+    const { eligibleAt } = ledger.cooldown;
+    if (eligibleAt > now) until = Math.min(until, eligibleAt);
   } else if (waitingSince !== undefined && waitingSince + pool.agingMs > now) {
     until = Math.min(until, waitingSince + pool.agingMs);
   }
@@ -256,12 +261,12 @@ export async function coolQuotaIn(tx: Tx, pool: CodingQuotaPool, signal: Throttl
   return true;
 }
 
-export async function claimQuotaProbeIn(tx: Tx, request: QuotaRequest, now: number) {
-  if (!quotaAuthorized(request, now)) return false;
+export async function claimQuotaProbeIn(tx: Tx, request: QuotaRequest, now: number, timeoutMs: number) {
+  if (!validQuotaTimeout(timeoutMs) || !quotaAuthorized(request, now)) return false;
   const claim = await ledgerIn(tx, request.pool), limit = claim?.quota.cooldown;
   if (!claim || limit?.type !== "cooling" || limit.probe || limit.resetAt !== undefined || now < limit.eligibleAt ||
       !eligible(claim, request, now, "probe")) return false;
-  limit.probe = { holder: request.grant.attempt, claimedAt: now };
+  limit.probe = { holder: request.grant.attempt, claimedAt: now, timeoutMs };
   save(claim);
   return true;
 }
@@ -272,8 +277,13 @@ export async function resetQuotaIn(tx: Tx, pool: CodingQuotaPool, proof: Reset, 
       limit.evidenceRef !== proof.cooldownRef || !label(proof.evidenceRef) || proof.evidenceRef === proof.cooldownRef ||
       !instant(now) || !instant(proof.observedAt) || proof.observedAt > now || now - proof.observedAt >= backstop ||
       proof.observedAt <= limit.observedAt || proof.observedAt < (limit.resetAt ?? 0)) return false;
-  if (limit.probe ? proof.type !== "probe" || limit.probe.holder !== proof.holder || proof.observedAt < limit.probe.claimedAt
-    : proof.type !== "provider") return false;
+  const { probe } = limit;
+  if (probe) {
+    const deadline = probe.claimedAt + (probe.timeoutMs ?? maxQuotaReadMs);
+    if (proof.type === "probe") {
+      if (probe.holder !== proof.holder || proof.observedAt < probe.claimedAt || now >= deadline) return false;
+    } else if (proof.observedAt <= deadline) return false;
+  } else if (proof.type !== "provider") return false;
   claim.quota.cooldown = { type: "reset", evidenceRef: proof.evidenceRef, observedAt: proof.observedAt };
   save(claim);
   return true;

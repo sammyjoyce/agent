@@ -17,7 +17,8 @@ type Access = { kind: "held"; reason: "restored archive" | "incomplete history" 
 function namespaceHold({ reason }: CodingRecoveryHold): boolean {
   switch (reason) {
     case "incomplete_history": case "missing_link": case "missing_supervisor": return true;
-    case "protected_claim": case "pending_operation": case "uncertain_operation": case "unverified_outcome":
+    case "protected_claim": case "quota_probe_needs_provider_reset":
+    case "pending_operation": case "uncertain_operation": case "unverified_outcome":
     case "orphan_supervisor": case "terminal_supervisor": case "faulted_supervisor": case "unverified_instance":
     case "pending_decision": case "stop_debt": return false;
     default: reason satisfies never; throw new CodingError("Unknown coding recovery hold");
