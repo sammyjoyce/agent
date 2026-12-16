@@ -10,9 +10,11 @@ mod session;
 mod tests;
 
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::{future::poll_fn, task::Poll, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
@@ -20,21 +22,239 @@ pub use binding::{
     Binding, EXECUTABLE_SHA256, Fault, Inspection, Open, RUNTIME, SCHEMA_SHA256, ThreadState,
 };
 pub use evidence::*;
+use record::Record;
 use session::{Input, Reply, Session, Verb};
 
 const MAX_RECORD: usize = 1024 * 1024;
+const MAX_BACKLOG_RECORDS: usize = 256;
+const MAX_BACKLOG_BYTES: usize = 4 * MAX_RECORD;
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_REQUEST: usize = 128 * 1024;
+
+const _: () = assert!(MAX_BACKLOG_RECORDS > 0);
+const _: () = assert!(MAX_BACKLOG_BYTES >= MAX_RECORD);
 
 fn bounded(deadline: Instant) -> Instant {
     deadline.min(Instant::now() + Duration::from_secs(30))
 }
 
+#[derive(Default)]
+struct BacklogState {
+    items: VecDeque<Record>,
+    bytes: usize,
+    terminal: Option<Fault>,
+    cancelled: bool,
+    poisoned: bool,
+    closed: bool,
+    reader_done: bool,
+}
+
+struct Backlog {
+    state: Mutex<BacklogState>,
+    readable: Notify,
+    space: Notify,
+    closed: Notify,
+}
+
+impl Backlog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(BacklogState::default()),
+            readable: Notify::new(),
+            space: Notify::new(),
+            closed: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BacklogState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn visible_fault(&self) -> Option<Fault> {
+        let state = self.lock();
+        if state.cancelled {
+            return Some(Fault::Cancelled);
+        }
+        if state.items.is_empty() {
+            state
+                .terminal
+                .or_else(|| state.reader_done.then_some(Fault::Closed))
+        } else {
+            None
+        }
+    }
+
+    fn take_all(&self) -> (VecDeque<Record>, Option<Fault>) {
+        let mut state = self.lock();
+        if state.cancelled {
+            state.items.clear();
+            state.bytes = 0;
+            drop(state);
+            self.space.notify_one();
+            return (VecDeque::new(), Some(Fault::Cancelled));
+        }
+        let items = std::mem::take(&mut state.items);
+        state.bytes = 0;
+        let fault = state
+            .terminal
+            .or_else(|| state.reader_done.then_some(Fault::Closed));
+        drop(state);
+        self.space.notify_one();
+        (items, fault)
+    }
+
+    async fn wait_readable(&self) {
+        loop {
+            let notified = self.readable.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.lock();
+                if !state.items.is_empty()
+                    || state.cancelled
+                    || state.terminal.is_some()
+                    || state.reader_done
+                {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_closed(&self) {
+        loop {
+            let notified = self.closed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock().closed {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_space(&self) -> bool {
+        loop {
+            let notified = self.space.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.lock();
+                if state.closed || state.poisoned {
+                    return false;
+                }
+                if state.items.len() < MAX_BACKLOG_RECORDS
+                    && state.bytes.saturating_add(MAX_RECORD) <= MAX_BACKLOG_BYTES
+                {
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn push(&self, record: Record, len: usize) -> bool {
+        let mut state = self.lock();
+        if state.closed || state.poisoned {
+            return false;
+        }
+        state.items.push_back(record);
+        state.bytes = state.bytes.saturating_add(len);
+        drop(state);
+        self.readable.notify_one();
+        true
+    }
+
+    fn fail_terminal(&self, fault: Fault) {
+        let mut state = self.lock();
+        if !state.closed && !state.poisoned {
+            state.terminal.get_or_insert(fault);
+        }
+        drop(state);
+        self.readable.notify_one();
+    }
+
+    fn finish_reader(&self) {
+        let mut state = self.lock();
+        state.reader_done = true;
+        drop(state);
+        self.readable.notify_one();
+    }
+
+    fn mark_poisoned(&self) {
+        let mut state = self.lock();
+        state.poisoned = true;
+        state.items.clear();
+        state.bytes = 0;
+        drop(state);
+        self.space.notify_one();
+    }
+
+    fn cancel(&self) {
+        let mut state = self.lock();
+        state.cancelled = true;
+        state.poisoned = true;
+        state.items.clear();
+        state.bytes = 0;
+        drop(state);
+        self.space.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.items.clear();
+        state.bytes = 0;
+        drop(state);
+        self.space.notify_one();
+        self.closed.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn occupancy(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.items.len(), state.bytes)
+    }
+}
+
+struct CancelGuard {
+    backlog: Arc<Backlog>,
+    armed: bool,
+}
+
+impl CancelGuard {
+    fn new(backlog: Arc<Backlog>) -> Self {
+        Self {
+            backlog,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.backlog.cancel();
+        }
+    }
+}
+
 pub struct CodexRpc<W> {
     stdin: W,
-    session: watch::Sender<Session>,
-    events: watch::Receiver<Session>,
+    session: Session,
+    backlog: Arc<Backlog>,
     seen: Snapshot,
+}
+
+impl<W> Drop for CodexRpc<W> {
+    fn drop(&mut self) {
+        self.backlog.close();
+    }
 }
 
 impl<W: AsyncWrite + Unpin> CodexRpc<W> {
@@ -53,18 +273,19 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         let resume = expected
             .resume_target()
             .map(|(thread, turn)| (thread.to_owned(), turn.to_owned()));
-        let (session, events) = watch::channel(Session::new(expected));
-        let reader = session.clone();
+        let backlog = Backlog::new();
+        let reader = Arc::clone(&backlog);
         tokio::spawn(async move {
             tokio::select! {
-                _ = reader.closed() => (),
+                _ = reader.wait_closed() => (),
                 _ = drain(stdout, &reader) => (),
             }
+            reader.finish_reader();
         });
         let mut rpc = Self {
             stdin,
-            session,
-            events,
+            session: Session::new(expected),
+            backlog,
             seen: Snapshot::default(),
         };
         let initialize = json!({
@@ -106,6 +327,7 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
             )
             .await?;
         }
+        rpc.drain_backlog();
         rpc.seen = rpc.snapshot();
         if let Some(fault) = rpc.seen.fault {
             return Err(fault);
@@ -115,16 +337,28 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
 
     /// Private identity for the caller's exact-thread resume. Never include it in a status view.
     pub fn thread_id(&self) -> Option<String> {
-        self.session.borrow().thread_id().map(str::to_owned)
+        self.session.thread_id().map(str::to_owned)
+    }
+
+    #[cfg(test)]
+    fn backlog_occupancy(&self) -> (usize, usize) {
+        self.backlog.occupancy()
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.session.borrow().snapshot()
+        let mut snapshot = self.session.snapshot();
+        if snapshot.fault.is_none() {
+            snapshot.fault = self.backlog.visible_fault();
+        }
+        snapshot
     }
 
     /// Sensitive payload only for an already authorized question UI, never status.
     pub fn question(&self) -> Option<QuestionOffer> {
-        self.session.borrow().question_offer().cloned()
+        if self.backlog.visible_fault().is_some() {
+            return None;
+        }
+        self.session.question_offer().cloned()
     }
 
     /// Wait for different cumulative evidence. A local wait timeout sends nothing.
@@ -132,18 +366,25 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         if let Some(fault) = self.seen.fault {
             return Err(fault);
         }
-        self.seen = timeout_at(
-            bounded(deadline),
-            self.events.wait_for(|state| state.snapshot() != self.seen),
-        )
-        .await
-        .map_err(|_| Fault::Deadline)?
-        .map_err(|_| Fault::Closed)?
-        .snapshot();
-        Ok(self.seen)
+        let deadline = bounded(deadline);
+        loop {
+            self.drain_backlog();
+            let snapshot = self.session.snapshot();
+            if snapshot != self.seen {
+                self.seen = snapshot;
+                return Ok(snapshot);
+            }
+            timeout_at(deadline, self.backlog.wait_readable())
+                .await
+                .map_err(|_| Fault::Deadline)?;
+        }
     }
 
     pub async fn inspect(&mut self, deadline: Instant) -> Result<Inspection, Fault> {
+        self.drain_backlog();
+        if let Some(fault) = self.session.snapshot().fault {
+            return Err(fault);
+        }
         let thread_id = self.thread_id_required()?;
         let params = json!({"threadId": thread_id, "includeTurns": false});
         match self
@@ -169,6 +410,7 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         deadline: Instant,
     ) -> Result<TurnReceipt, Fault> {
         let deadline = bounded(deadline);
+        self.drain_backlog();
         let snapshot = self.snapshot();
         if !snapshot.can_start_turn() {
             return Err(snapshot.fault.unwrap_or(Fault::NotEligible));
@@ -177,7 +419,7 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
             return Err(Fault::InvalidInput);
         }
         let thread = self.thread_id_required()?;
-        let model = self.session.borrow().model().to_owned();
+        let model = self.session.model().to_owned();
         self.inspect(deadline).await?;
         let params = json!({
             "threadId": thread,
@@ -209,7 +451,8 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         deadline: Instant,
     ) -> Result<Receipt, Fault> {
         let deadline = bounded(deadline);
-        self.session.borrow().check_steer(turn_id, client_id)?;
+        self.drain_backlog();
+        self.session.check_steer(turn_id, client_id)?;
         if !valid_text(client_id, text) {
             return Err(Fault::InvalidInput);
         }
@@ -247,6 +490,10 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         choice: &str,
         deadline: Instant,
     ) -> Result<Resolution, Fault> {
+        self.drain_backlog();
+        if let Some(fault) = self.session.snapshot().fault {
+            return Err(fault);
+        }
         if choice.len() > 256 || !binding::valid_identifier(&offer.id) {
             return Err(Fault::InvalidInput);
         }
@@ -262,16 +509,31 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         Ok(Resolution::Resolved)
     }
 
+    fn drain_backlog(&mut self) {
+        let (items, fault) = self.backlog.take_all();
+        for record in items {
+            self.session.ingest(Ok(record));
+            if self.session.snapshot().fault.is_some() {
+                self.backlog.mark_poisoned();
+                return;
+            }
+        }
+        if let Some(fault) = fault {
+            self.session.poison(fault);
+            self.backlog.mark_poisoned();
+        }
+    }
+
     fn thread_id_required(&self) -> Result<String, Fault> {
         self.session
-            .borrow()
             .thread_id()
             .map(str::to_owned)
             .ok_or(Fault::Protocol)
     }
 
-    fn poisoned(&self, fault: Fault) -> Fault {
-        self.session.send_modify(|session| session.poison(fault));
+    fn poisoned(&mut self, fault: Fault) -> Fault {
+        self.session.poison(fault);
+        self.backlog.mark_poisoned();
         fault
     }
 
@@ -312,77 +574,71 @@ impl<W: AsyncWrite + Unpin> CodexRpc<W> {
         input: Input<'_>,
         deadline: Instant,
     ) -> Result<Reply, Fault> {
+        self.drain_backlog();
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| Fault::InvalidInput)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_REQUEST {
             return Err(Fault::FrameTooLarge);
         }
-        let mut start = Ok(());
-        self.session.send_if_modified(|state| {
-            start = state.begin(verb, id, input, deadline);
-            start.is_ok()
-        });
-        start?;
-        let mut guard = InFlight {
-            session: &self.session,
-            armed: true,
-        };
-        let mut state = self.session.subscribe();
+        self.session.begin(verb, id, input, deadline)?;
+        let mut guard = CancelGuard::new(Arc::clone(&self.backlog));
         let exchange = async {
             let mut remaining = bytes.as_slice();
             while !remaining.is_empty() {
+                self.drain_backlog();
+                self.session.writable()?;
                 tokio::select! {
                     biased;
-                    _ = state.wait_for(|s|s.writable().is_err()) => return Err(Fault::Interrupted),
+                    _ = self.backlog.wait_readable() => {
+                        self.drain_backlog();
+                        self.session.writable()?;
+                    }
                     n = poll_fn(|cx| {
-                        let mut result = Poll::Pending;
-                        self.session.send_if_modified(|s| {
-                            result = match s.writable() {
-                                Err(fault) => Poll::Ready(Err(fault)),
-                                Ok(()) => match std::pin::Pin::new(&mut self.stdin).poll_write(cx,remaining) {
-                                    Poll::Ready(Ok(0) | Err(_)) => Poll::Ready(Err(Fault::Io)),
-                                    Poll::Ready(Ok(n)) => {if n == remaining.len() {s.sent();} Poll::Ready(Ok(n))},
-                                    Poll::Pending => Poll::Pending,
-                                },
-                            };
-                            false
-                        });
-                        result
+                        match std::pin::Pin::new(&mut self.stdin).poll_write(cx, remaining) {
+                            Poll::Ready(Ok(0) | Err(_)) => Poll::Ready(Err(Fault::Io)),
+                            Poll::Ready(Ok(n)) => {
+                                if n == remaining.len() {
+                                    self.session.sent();
+                                }
+                                Poll::Ready(Ok(n))
+                            }
+                            Poll::Pending => Poll::Pending,
+                        }
                     }) => remaining = &remaining[n?..],
                 }
             }
-            self.stdin.flush().await.map_err(|_| Fault::Io)?;
-            state
-                .wait_for(|s| s.result().is_some())
-                .await
-                .map_err(|_| Fault::Closed)?
-                .result()
-                .ok_or(Fault::Protocol)?
+            loop {
+                self.drain_backlog();
+                if let Some(Err(fault)) = self.session.result() {
+                    return Err(fault);
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.backlog.wait_readable() => (),
+                    res = self.stdin.flush() => {
+                        res.map_err(|_| Fault::Io)?;
+                        break;
+                    }
+                }
+            }
+            loop {
+                self.drain_backlog();
+                if let Some(result) = self.session.result() {
+                    return result;
+                }
+                self.backlog.wait_readable().await;
+            }
         };
         let reply = tokio::select! {
             biased;
             _ = sleep_until(deadline) => Err(Fault::Deadline),
             reply = exchange => reply,
         };
-        guard.armed = false;
+        guard.disarm();
         if let Err(fault) = reply {
-            self.session.send_modify(|s| s.poison(fault));
+            self.poisoned(fault);
         }
         reply
-    }
-}
-
-struct InFlight<'a> {
-    session: &'a watch::Sender<Session>,
-    armed: bool,
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.session
-                .send_modify(|session| session.poison(Fault::Cancelled));
-        }
     }
 }
 
@@ -394,31 +650,46 @@ fn valid_text(client_message_id: &str, text: &str) -> bool {
         && !text.contains('\0')
 }
 
-async fn drain(stdout: impl AsyncRead + Unpin, session: &watch::Sender<Session>) {
+async fn drain(stdout: impl AsyncRead + Unpin, backlog: &Backlog) {
     let mut reader = BufReader::new(stdout);
     let mut bytes = Vec::new();
-    let mut budget = 8 * MAX_RECORD;
-    for _ in 0..4096 {
+    loop {
+        if !backlog.wait_space().await {
+            return;
+        }
         bytes.clear();
-        let record = match (&mut reader)
+        let len = match (&mut reader)
             .take(MAX_RECORD as u64 + 1)
             .read_until(b'\n', &mut bytes)
             .await
         {
-            Err(_) => Err(Fault::Io),
-            Ok(0) => Err(Fault::Closed),
-            Ok(n) if n > MAX_RECORD => Err(Fault::FrameTooLarge),
-            Ok(_) if bytes.last() != Some(&b'\n') => Err(Fault::Protocol),
-            Ok(n) if n > budget => Err(Fault::FrameTooLarge),
-            Ok(n) => {
-                budget -= n;
-                record::parse(&bytes).map_err(|_| Fault::Protocol)
+            Err(_) => {
+                backlog.fail_terminal(Fault::Io);
+                return;
+            }
+            Ok(0) => {
+                backlog.fail_terminal(Fault::Closed);
+                return;
+            }
+            Ok(n) if n > MAX_RECORD => {
+                backlog.fail_terminal(Fault::FrameTooLarge);
+                return;
+            }
+            Ok(_) if bytes.last() != Some(&b'\n') => {
+                backlog.fail_terminal(Fault::Protocol);
+                return;
+            }
+            Ok(n) => n,
+        };
+        let record = match record::parse(&bytes) {
+            Ok(record) => record,
+            Err(_) => {
+                backlog.fail_terminal(Fault::Protocol);
+                return;
             }
         };
-        session.send_if_modified(|state| state.ingest(record));
-        if session.borrow().snapshot().fault.is_some() {
+        if !backlog.push(record, len) {
             return;
         }
     }
-    session.send_modify(|state| state.poison(Fault::FrameTooLarge));
 }
