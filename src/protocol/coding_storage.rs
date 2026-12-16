@@ -1029,18 +1029,33 @@ pub struct CodingTransferSeal {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingTransferInterruption {
+    QuiescenceTimeout,
+    QuiescenceCancelled,
+    PickupTimeout,
+    PickupCancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CodingTransfer {
     #[serde(rename_all = "camelCase")]
     Frozen {
         plan: CodingTransferPlan,
         frozen_at: UtcMillis,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        interruption: Option<CodingTransferInterruption>,
     },
     #[serde(rename_all = "camelCase")]
     Sealed {
         plan: CodingTransferPlan,
         frozen_at: UtcMillis,
         seal: Box<CodingTransferSeal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        interruption: Option<CodingTransferInterruption>,
     },
     #[serde(rename_all = "camelCase")]
     Transferred {

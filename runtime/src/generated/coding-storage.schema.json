@@ -3399,6 +3399,16 @@
             "frozenAt": {
               "$ref": "#/$defs/UtcMillis"
             },
+            "interruption": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CodingTransferInterruption"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "plan": {
               "$ref": "#/$defs/CodingTransferPlan"
             },
@@ -3419,6 +3429,16 @@
           "properties": {
             "frozenAt": {
               "$ref": "#/$defs/UtcMillis"
+            },
+            "interruption": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CodingTransferInterruption"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "plan": {
               "$ref": "#/$defs/CodingTransferPlan"
@@ -3544,6 +3564,15 @@
         "hostId",
         "attemptId",
         "bindingDigest"
+      ]
+    },
+    "CodingTransferInterruption": {
+      "type": "string",
+      "enum": [
+        "quiescenceTimeout",
+        "quiescenceCancelled",
+        "pickupTimeout",
+        "pickupCancelled"
       ]
     },
     "CodingTransferManifest": {

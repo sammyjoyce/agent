@@ -23,6 +23,7 @@ import { FakeClock, pump } from "./fixtures/background-runtime.js";
 import { fact, openCoding } from "./fixtures/coding-runtime.js";
 import { openWriter, writerPlan } from "./fixtures/coding-writer.js";
 import { counterRoute } from "./fixtures/counter-receiver.js";
+import { latch } from "./fixtures/failover-fault-proxy.js";
 import { quotaMeter } from "./fixtures/quota-meter.js";
 import { writerPeer } from "./fixtures/writer-peer.js";
 
@@ -89,6 +90,7 @@ async function fixture(t: TestContext, delay?: "prepare" | "apply") {
   const { assignmentId } = app;
   const plan: CodingTransferPlan = { assignmentId, revision: 1, activation: 1, writerGeneration: 1, source, successor };
   const access: TransferAccess = {
+    timeoutMs: 1000, signal: new AbortController().signal,
     get authority() { return active.authority; },
     allows: candidate => codingDigest(candidate) === codingDigest(plan),
     async quiescence({ challenge, operationKeys }) {
@@ -145,6 +147,68 @@ async function fixture(t: TestContext, delay?: "prepare" | "apply") {
     transfer: () => transferWriter(active.tasks, access, plan) };
 }
 
+for (const stage of ["quiescence", "pickup"] as const) {
+  for (const reason of ["Timeout", "Cancelled"] as const) {
+    test(`${stage} ${reason === "Timeout" ? "timeout" : "cancellation"} leaves no writer and ignores late proof after reopen`, { timeout: 5000 }, async t => {
+      const f = await fixture(t);
+      await f.freeze();
+      const { app, access, plan } = f, clock = app.clock.now();
+      const controller = new AbortController(), late = latch();
+      const calls: string[] = [];
+      let stopped: AbortSignal | undefined;
+      async function stall(signal: AbortSignal) {
+        stopped = signal;
+        if (reason === "Cancelled") controller.abort();
+        await late.released;
+      }
+      const policy: TransferAccess = { ...access, signal: controller.signal, timeoutMs: reason === "Timeout" ? 30 : 30_000,
+        async quiescence(probe, signal) {
+          calls.push("quiescence");
+          if (stage === "quiescence") await stall(signal);
+          return access.quiescence(probe, signal);
+        },
+        async pickup(probe, observed, signal) {
+          calls.push("pickup");
+          if (stage === "pickup") await stall(signal);
+          return access.pickup(probe, observed, signal);
+        } };
+      const watchdog = setTimeout(() => late.release(), 1000);
+      try {
+        await assert.rejects(transferWriter(app.tasks, policy, plan), CodingError);
+        assert.ok(stopped?.aborted);
+      } finally {
+        clearTimeout(watchdog);
+        late.release();
+      }
+      assert.equal(app.clock.now(), clock);
+      assert.ok((await f.reopen()).includes("stop_debt"));
+      const saved = await f.saved();
+      assert.deepEqual(calls, stage === "quiescence" ? ["quiescence"] : ["quiescence", "pickup"]);
+      assert.deepEqual(saved.activeAttemptRefs, []);
+      assert.deepEqual(saved.drainingAttemptRefs, [plan.source.attemptId]);
+      assert.equal(saved.writerGeneration, 1);
+      assert.ok(saved.transfer && saved.transfer.type !== "transferred");
+      assert.equal(saved.transfer.type, stage === "quiescence" ? "frozen" : "sealed");
+      assert.equal(saved.transfer.interruption, stage + reason);
+      assert.equal(f.applied.length, 4);
+      await f.transfer();
+      assert.equal((await f.saved()).writerGeneration, 2);
+    });
+  }
+}
+
+test("pre-cancelled and unbounded transfers never reach a callback", async t => {
+  const f = await fixture(t);
+  await f.freeze();
+  let calls = 0;
+  for (const override of [{ signal: AbortSignal.abort() }, { timeoutMs: 0 }, { timeoutMs: 1.5 }, { timeoutMs: 60_001 }]) {
+    const policy = { ...f.access, ...override, async quiescence() { calls++; return undefined; } };
+    await assert.rejects(transferWriter(f.app.tasks, policy, f.plan), CodingError);
+  }
+  assert.equal(calls, 0);
+  assert.equal((await f.saved()).transfer?.type, "frozen");
+});
+
 test("freeze and pickup survive reopen; only one commit advances every writer claim and no grant is inherited", async t => {
   const f = await fixture(t);
   const { plan, access } = f;
@@ -164,8 +228,8 @@ test("freeze and pickup survive reopen; only one commit advances every writer cl
   assert.equal((await f.saved()).transfer?.type, "sealed");
   await f.reopen();
   f.app.clock.advance(1001);
-  await assert.rejects(transferWriter(f.app.tasks, { ...access, async quiescence(probe) {
-    const proof = await access.quiescence(probe); assert.ok(proof);
+  await assert.rejects(transferWriter(f.app.tasks, { ...access, async quiescence(probe, signal) {
+    const proof = await access.quiescence(probe, signal); assert.ok(proof);
     return { ...proof, manifest: { ...manifest, knownFailures: [] } };
   } }, plan), CodingError);
   const advancement: string[][] = [];
@@ -255,16 +319,16 @@ test("offline, stale, incomplete and mismatched reads are not transfer authority
     { descendantsExited: false }, { inputsSettled: false }, { cannotResume: false }, { source: plan.successor },
     { challenge: codingDigest("another probe") }, { manifest: { ...manifest, artifact: { type: "commit" as const, commit: "main", digest: codingDigest("ref") } } },
     { manifest: { ...manifest, artifact: { type: "privateSnapshot" as const, dirtyDigest: "", digest: codingDigest("empty") } } }]) {
-    await assert.rejects(transferWriter(app.tasks, { ...access, async quiescence(probe) {
-      const proof = await access.quiescence(probe); assert.ok(proof);
+    await assert.rejects(transferWriter(app.tasks, { ...access, async quiescence(probe, signal) {
+      const proof = await access.quiescence(probe, signal); assert.ok(proof);
       return { ...proof, ...patch };
     }, pickup: async () => assert.fail("unsafe pickup") }, plan), CodingError);
   }
   assert.equal((await f.saved()).transfer?.type, "frozen");
   for (const patch of [{ readOnly: false }, { successor: plan.source }, { expiresAt: now }, { observedAt: now - 1 },
     { evidenceDigest: codingDigest("fence") }, { manifestDigest: codingDigest(manifest.artifact) }, { challenge: codingDigest("old pickup") }]) {
-    await assert.rejects(transferWriter(app.tasks, { ...access, async pickup(probe, observed) {
-      const proof = await access.pickup(probe, observed); assert.ok(proof);
+    await assert.rejects(transferWriter(app.tasks, { ...access, async pickup(probe, observed, signal) {
+      const proof = await access.pickup(probe, observed, signal); assert.ok(proof);
       return { ...proof, ...patch };
     } }, plan), CodingError);
   }
@@ -294,7 +358,7 @@ test("a changed reservation, fresh fact, revoked policy or expired source racing
   await f.freeze();
   for (const change of ["claim", "fact", "revoke", "expiry"] as const) {
     let permitted = true;
-    await assert.rejects(transferWriter(app.tasks, { ...access, allows: () => permitted, async pickup(probe, observed) {
+    await assert.rejects(transferWriter(app.tasks, { ...access, allows: () => permitted, async pickup(probe, observed, signal) {
       if (change === "claim") await app.session.commit(async tx => {
         const saved = await assignmentIn(tx, plan.assignmentId), key = saved.claimKeys.at(-1); assert.ok(key);
         const { claim } = await reservationIn(tx, saved, key);
@@ -303,7 +367,7 @@ test("a changed reservation, fresh fact, revoked policy or expired source racing
       if (change === "fact") await recordCodingFact(app.session, fact(plan.assignmentId, 1));
       if (change === "revoke") permitted = false;
       if (change === "expiry") app.clock.advance(1000);
-      return access.pickup(probe, observed);
+      return access.pickup(probe, observed, signal);
     } }, plan), CodingError);
     assert.equal((await f.saved()).writerGeneration, 1);
   }
@@ -359,7 +423,7 @@ test("a withdrawn native question still holds until its reserved answer is indep
     await wake();
     await pump(() => !!consumed);
     const plan = { assignmentId, writerGeneration: 1, activation: 1, revision: 1, source, successor };
-    const policy: TransferAccess = { authority, allows: candidate => codingDigest(candidate) === codingDigest(plan),
+    const policy: TransferAccess = { authority, timeoutMs: 1000, signal: new AbortController().signal, allows: candidate => codingDigest(candidate) === codingDigest(plan),
       async quiescence({ challenge }) {
         return { challenge, source, observedAt: clock.now(), expiresAt: clock.now() + 1000, evidenceDigest: codingDigest("old"),
           commandsDrained: true, descendantsExited: true, inputsSettled: true, cannotResume: true, manifest };
@@ -403,8 +467,8 @@ test("a clean commit transfers but a subsequently corrupted pickup holds offline
   const f = await fixture(t);
   const { app, plan, access } = f;
   await f.freeze();
-  await transferWriter(app.tasks, { ...access, async quiescence(probe) {
-    const proof = await access.quiescence(probe); assert.ok(proof);
+  await transferWriter(app.tasks, { ...access, async quiescence(probe, signal) {
+    const proof = await access.quiescence(probe, signal); assert.ok(proof);
     return { ...proof, manifest: { ...manifest, artifact: { type: "commit", commit: "b".repeat(40), digest: codingDigest("tree") } } };
   } }, plan);
   await app.session.commit(async tx => {

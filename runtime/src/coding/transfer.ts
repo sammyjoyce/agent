@@ -15,7 +15,7 @@ import { answerBindingMatches, answerOperation } from "./decision-state.js";
 import { markChanged, signalCodingChangeIn } from "./facts.js";
 import { leadIn } from "./matching.js";
 import { bindingMatches } from "./operations.js";
-import { codingDigest, CodingError, codingOpen, codingOperations, parseCoding } from "./records.js";
+import { assignmentIn, codingDigest, CodingError, codingOpen, codingOperations, parseCoding } from "./records.js";
 import { conflicts } from "./scopes.js";
 import { uuid, writerHistoryMatches, writerOperation } from "./writer.js";
 
@@ -23,9 +23,11 @@ export type TransferProbe = { plan: CodingTransferPlan; challenge: string; histo
 
 export type TransferAccess = {
   readonly authority: CodingAuthority;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
   allows(plan: CodingTransferPlan): boolean;
-  quiescence(probe: TransferProbe): Promise<CodingQuiescence | undefined>;
-  pickup(probe: TransferProbe, manifest: CodingTransferManifest): Promise<CodingPickup | undefined>;
+  quiescence(probe: TransferProbe, signal: AbortSignal): Promise<CodingQuiescence | undefined>;
+  pickup(probe: TransferProbe, manifest: CodingTransferManifest, signal: AbortSignal): Promise<CodingPickup | undefined>;
 };
 
 const immediate = { persistence: { kind: "immediate" } } as const;
@@ -116,7 +118,7 @@ export function transferHistoryMatches(parent: CodingParent, assignment: CodingA
 
 function authorized(tasks: TaskStore, access: TransferAccess, plan: CodingTransferPlan) {
   access.authority.requireSupervisor(tasks);
-  if (access.allows(structuredClone(plan)) !== true) throw new CodingError("Writer transfer not authorized");
+  if (access.allows(structuredClone(plan)) !== true || access.signal.aborted) throw new CodingError("Writer transfer not authorized");
   return access.authority.now();
 }
 
@@ -191,7 +193,38 @@ function probe(plan: CodingTransferPlan, inventory: Inventory) {
   const { observed, history } = snapshot(inventory);
   const challenge = codingDigest(["agent.coding.transfer", 1, observed, randomUUID()]);
   const request: TransferProbe = { plan, challenge, historyDigest: history, operationKeys: [...inventory.assignment.operationKeys] };
-  return { request, observed, since: inventory.now };
+  return { request, observed, since: inventory.now, pending: codingDigest(inventory.assignment.transfer) };
+}
+
+async function transferRead<K extends "quiescence" | "pickup">(tasks: TaskStore, access: TransferAccess,
+  stage: K, snapshot: ReturnType<typeof probe>, call: (signal: AbortSignal) => Promise<unknown>) {
+  const { timeoutMs } = access;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw new CodingError("Invalid transfer read bound");
+  const deadline = performance.now() + timeoutMs;
+  const timeout = new AbortController();
+  const signal = AbortSignal.any([access.signal, timeout.signal]);
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  let cancel = () => {};
+  const stopped = new Promise<undefined>(resolve => { cancel = () => resolve(undefined); });
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const result = await Promise.race([call(signal).catch(() => undefined), stopped]);
+    if (performance.now() >= deadline) timeout.abort();
+    if (!signal.aborted) return parseCoding(stage, structuredClone(result));
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
+  }
+  const reason = access.signal.aborted ? "Cancelled" : "Timeout";
+  await tasks.session.commit(async tx => {
+    access.authority.requireSupervisor(tasks);
+    const assignment = await assignmentIn(tx, snapshot.request.plan.assignmentId);
+    const { transfer } = assignment;
+    if (!transfer || transfer.type === "transferred" || codingDigest(transfer) !== snapshot.pending) return;
+    transfer.interruption = `${stage}${reason}`;
+    parseCoding("assignment", assignment);
+  }, context, immediate);
+  throw new CodingError("Writer transfer read interrupted");
 }
 
 export async function transferWriter(tasks: TaskStore, access: TransferAccess, input: CodingTransferPlan): Promise<void> {
@@ -204,7 +237,7 @@ export async function transferWriter(tasks: TaskStore, access: TransferAccess, i
   }, context);
   if (!source) return;
   authorized(tasks, access, plan);
-  const proof = parseCoding("quiescence", structuredClone(await access.quiescence(structuredClone(source.request))));
+  const proof = await transferRead(tasks, access, "quiescence", source, signal => access.quiescence(structuredClone(source.request), signal));
   const successor = await tasks.session.commit(async tx => {
     const current = await read(tx), { assignment, now } = current;
     const { transfer } = assignment;
@@ -217,7 +250,8 @@ export async function transferWriter(tasks: TaskStore, access: TransferAccess, i
     return probe(plan, current);
   }, context, immediate);
   if (authorized(tasks, access, plan) >= proof.expiresAt) throw new CodingError("Writer quiescence expired");
-  const pickup = parseCoding("pickup", structuredClone(await access.pickup(structuredClone(successor.request), structuredClone(proof.manifest))));
+  const pickup = await transferRead(tasks, access, "pickup", successor,
+    signal => access.pickup(structuredClone(successor.request), structuredClone(proof.manifest), signal));
   await tasks.session.commit(async tx => {
     const current = await read(tx), { assignment, reservations, now } = current;
     const { transfer } = assignment;
