@@ -46,6 +46,12 @@
     "parent": {
       "$ref": "#/$defs/CodingParent"
     },
+    "quota_fence": {
+      "$ref": "#/$defs/CodingQuotaFence"
+    },
+    "quota_report": {
+      "$ref": "#/$defs/CodingQuotaReport"
+    },
     "reply": {
       "$ref": "#/$defs/CodingDecisionReply"
     },
@@ -66,6 +72,8 @@
     "scope",
     "parent",
     "assignment",
+    "quota_report",
+    "quota_fence",
     "open",
     "claim",
     "operation",
@@ -590,6 +598,16 @@
             }
           ]
         },
+        "quota": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingQuota"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reservations": {
           "type": "array",
           "items": {
@@ -1021,6 +1039,12 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "quotaKey": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "receiptRefs": {
           "type": "array",
@@ -2110,6 +2134,677 @@
         "open",
         "closed",
         "merged"
+      ]
+    },
+    "CodingQuota": {
+      "type": "object",
+      "properties": {
+        "charges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingQuotaCharge"
+          },
+          "maxItems": 128
+        },
+        "cooldown": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingQuotaCooldown"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "pool": {
+          "$ref": "#/$defs/CodingQuotaPool"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool",
+        "charges",
+        "digest"
+      ]
+    },
+    "CodingQuotaCharge": {
+      "type": "object",
+      "properties": {
+        "createdAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "deltas": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "maxItems": 128
+        },
+        "dispatchId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "grant": {
+          "$ref": "#/$defs/CodingQuotaGrant"
+        },
+        "observation": {
+          "$ref": "#/$defs/CodingQuotaObservation"
+        },
+        "operationKey": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "state": {
+          "$ref": "#/$defs/CodingQuotaState"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "grant",
+        "observation",
+        "operationKey",
+        "dispatchId",
+        "createdAt",
+        "deltas",
+        "state"
+      ]
+    },
+    "CodingQuotaCooldown": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "eligibleAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "evidenceRef": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            },
+            "observedAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "probe": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CodingQuotaProbe"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "resetAt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/UtcMillis"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "cooling"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "evidenceRef",
+            "observedAt",
+            "eligibleAt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "evidenceRef": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            },
+            "observedAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "type": {
+              "type": "string",
+              "const": "reset"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "evidenceRef",
+            "observedAt"
+          ]
+        }
+      ]
+    },
+    "CodingQuotaDelta": {
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "delta": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cursor",
+        "delta"
+      ]
+    },
+    "CodingQuotaEvidence": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "observerDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "observerDigest",
+        "observedAt",
+        "expiresAt",
+        "digest"
+      ]
+    },
+    "CodingQuotaFence": {
+      "type": "object",
+      "properties": {
+        "cannotResume": {
+          "type": "boolean"
+        },
+        "commandsDrained": {
+          "type": "boolean"
+        },
+        "descendantsExited": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "$ref": "#/$defs/CodingQuotaEvidence"
+        },
+        "inputsSettled": {
+          "type": "boolean"
+        },
+        "quiescentSince": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "read": {
+          "$ref": "#/$defs/CodingQuotaRead"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "read",
+        "evidence",
+        "quiescentSince",
+        "commandsDrained",
+        "descendantsExited",
+        "inputsSettled",
+        "cannotResume"
+      ]
+    },
+    "CodingQuotaGrant": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "attempt": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "budgetRef": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "effort": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "grantRef": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "requestedModel": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "reserve": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "reviewer": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "assignmentId",
+        "attempt",
+        "grantRef",
+        "budgetRef",
+        "requestedModel",
+        "effort",
+        "reviewer",
+        "reserve",
+        "expiresAt"
+      ]
+    },
+    "CodingQuotaObservation": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "available": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "budgetRef": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "effectiveModel": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1
+        },
+        "enforced": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "pool": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "route": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool",
+        "route",
+        "attempt",
+        "budgetRef",
+        "effectiveModel",
+        "available",
+        "enforced",
+        "observedAt",
+        "expiresAt"
+      ]
+    },
+    "CodingQuotaPool": {
+      "type": "object",
+      "properties": {
+        "agingMs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "hard": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "pool": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "route": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool",
+        "route",
+        "limit",
+        "hard",
+        "agingMs"
+      ]
+    },
+    "CodingQuotaProbe": {
+      "type": "object",
+      "properties": {
+        "claimedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "holder": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "holder",
+        "claimedAt"
+      ]
+    },
+    "CodingQuotaRead": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "attempt": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "bindingDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budgetRef": {
+          "type": "string"
+        },
+        "challenge": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "cooldownRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dispatchId": {
+          "description": "Absent before placement, when no billable dispatch exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pool": {
+          "type": "string"
+        },
+        "route": {
+          "type": "string"
+        },
+        "through": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "writerGeneration": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "challenge",
+        "assignmentId",
+        "writerGeneration",
+        "attempt",
+        "pool",
+        "route",
+        "budgetRef",
+        "through"
+      ]
+    },
+    "CodingQuotaReport": {
+      "type": "object",
+      "properties": {
+        "deltas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingQuotaDelta"
+          },
+          "maxItems": 128
+        },
+        "evidence": {
+          "$ref": "#/$defs/CodingQuotaEvidence"
+        },
+        "read": {
+          "$ref": "#/$defs/CodingQuotaRead"
+        },
+        "result": {
+          "$ref": "#/$defs/CodingQuotaResult"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "read",
+        "evidence",
+        "deltas",
+        "result"
+      ]
+    },
+    "CodingQuotaResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "active"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "through": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "final"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "through",
+            "total"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "resetAt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/UtcMillis"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "rateLimit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "reset"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "CodingQuotaState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "reserved"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "disputed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "billing": {
+              "$ref": "#/$defs/CodingQuotaEvidence"
+            },
+            "fence": {
+              "$ref": "#/$defs/CodingQuotaEvidence"
+            },
+            "quiescentSince": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "settledAt": {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            "subjectDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "through": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "settled"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "through",
+            "total",
+            "settledAt",
+            "quiescentSince",
+            "subjectDigest",
+            "billing",
+            "fence"
+          ]
+        }
       ]
     },
     "CodingRequest": {

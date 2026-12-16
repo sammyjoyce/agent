@@ -21,7 +21,8 @@ import { writerHistoryMatches, writerOperation } from "./writer.js";
 import { answerBindingMatches, answerOperation, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
 import { codingChanged, codingRevision } from "./facts.js";
 import { linkedHandoff } from "./handoff.js";
-import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, type ReconcileTask } from "./records.js";
+import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, quotaPrefix, type ReconcileTask } from "./records.js";
+import { checkQuotaClaim, quotaSubjectDigest } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { installCodingSupervisor } from "./supervisor.js";
 
@@ -150,6 +151,39 @@ function plannedReservations(parentId: string, member: CodingMember, assignment:
   return member.spec.scopes.map(scope => codingDigest([claimKey(scope), holder, scope, assignment?.operationKeys ?? []]));
 }
 
+function checkQuotas({ claims, operations, assignments, parents }: Inventory, hold: Hold) {
+  const charged = new Set<string>();
+  for (const [key, claim] of claims) {
+    if (!claim.quota && !key.startsWith(quotaPrefix)) continue;
+    checkQuotaClaim(key, claim);
+    if (claim.quota.cooldown?.type === "cooling") hold("protected_claim", "quota", key);
+    for (const charge of claim.quota.charges) {
+      const { grant, operationKey, dispatchId, createdAt, state } = charge;
+      const operation = operations.get(operationKey), dispatch = operation?.ordinals[0];
+      const assignment = assignments.get(grant.assignmentId), parent = assignment && parents.get(assignment.parentId)?.parent;
+      if (!parent || parent.grantRef !== grant.grantRef || parent.budgetRef !== grant.budgetRef ||
+          operation?.assignmentId !== grant.assignmentId || operation.slot !== "place_link" || charged.has(operationKey) ||
+          dispatch?.quotaKey !== key || dispatch.effect?.target.action !== "place_link" || dispatch.attempt !== grant.attempt ||
+          dispatch.dispatchId !== dispatchId || dispatch.createdAt !== createdAt) throw new CodingError("Invalid coding quota backlink");
+      charged.add(operationKey);
+      if (state.type !== "settled") {
+        hold("protected_claim", "quota", key, operationKey);
+        continue;
+      }
+      if (!assignment || state.subjectDigest !== quotaSubjectDigest(claim.quota.pool, charge, dispatch) || assignment.operationKeys.some(id => {
+        const ordinal = operations.get(id)?.ordinals[0];
+        return ordinal?.attempt === grant.attempt && (ordinal.updatedAt > state.quiescentSince ||
+          (ordinal.disposition !== "accepted" && ordinal.disposition !== "observed"));
+      })) throw new CodingError("Invalid final coding quota evidence");
+    }
+  }
+  for (const [key, operation] of operations) {
+    for (const [index, dispatch] of operation.ordinals.entries()) {
+      if (dispatch.quotaKey !== undefined && (index !== 0 || !charged.has(key))) throw new CodingError("Missing coding quota charge");
+    }
+  }
+}
+
 function checkMembership(inventory: Inventory, hold: Hold) {
   const { parents, assignments, claims, open } = inventory, leads = checkLinks(inventory, hold);
   const unlinked = new Set(open.assignments), expected = new Set<string>(), outside = new Set<string>();
@@ -204,7 +238,7 @@ function checkMembership(inventory: Inventory, hold: Hold) {
   for (const id of unlinked) hold("missing_link", "open", id);
   for (const id of assignments.keys()) if (!seeded.has(id)) hold("missing_link", "member", id);
   for (const [key, claim] of claims) {
-    if (claim.link && !claim.reservations.length) continue;
+    if (claim.quota || (claim.link && !claim.reservations.length)) continue;
     try { checkScopeClaim(key, claim); } catch { hold("missing_link", "claim", key); }
     const gate = claim.gate;
     for (const [index, { holder, scope, operationKeys }] of claim.reservations.entries()) {
@@ -442,6 +476,7 @@ export async function inspectCoding(storage: Storage, installed = installCodingS
   let section = "records";
   try {
     const records = await inventory(storage, hold);
+    checkQuotas(records, hold);
     checkMembership(records, hold);
     for (const [id, assignment] of records.assignments) checkAssignment(id, assignment, records.operations, hold);
     const settled = await checkDecisions(storage, records, hold);

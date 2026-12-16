@@ -11,6 +11,8 @@ import type { EffectTarget } from "../generated/EffectTarget.js";
 import type { ProcessEvidence } from "../generated/ProcessEvidence.js";
 import { checkIntake, claimLink, leadIndex } from "./changes.js";
 import type { CounterAccess, CounterGrant } from "./counter.js";
+import type { QuotaObserver } from "./metering.js";
+import type { QuotaRequest } from "./quota.js";
 import { codingClaims, codingDigest, CodingError, operationKey, parseCoding } from "./records.js";
 
 export type WriterAction = Exclude<EffectAction, "counter">;
@@ -25,19 +27,31 @@ export function writerPayloadDigest(value: string): WriterPayloadDigest {
 
 export type WriterOffer = Omit<CounterGrant, "payloadDigest"> & Readonly<{
   cause: string; destination: string; isolation: string; checkout: string; launchId: string; sessionId?: string;
+  quota: Pick<QuotaRequest, "pool" | "grant">;
   place_link: WriterPayloadDigest; start_pi: WriterPayloadDigest; pi_prompt: WriterPayloadDigest;
 }> & ({ readonly pi_steer?: WriterPayloadDigest; readonly pi_follow_up?: never } | { readonly pi_follow_up?: WriterPayloadDigest; readonly pi_steer?: never });
 
-export type WriterAccess = CounterAccess & { readonly grant: undefined; readonly writer: WriterPolicy };
+export type WriterAccess = CounterAccess & { readonly grant: undefined; readonly writer: WriterPolicy; readonly meter?: QuotaObserver };
 
 export class WriterPolicy {
   readonly offer: WriterOffer;
   readonly #route: string;
   #preparationKey: string | undefined;
 
-  constructor(route: CodingRoute, offer: WriterOffer, private readonly approved: (action: WriterAction) => EffectTarget | undefined) {
-    this.offer = Object.freeze({ ...offer });
+  constructor(route: CodingRoute, offer: WriterOffer, private readonly approved: (action: WriterAction) => EffectTarget | undefined,
+    private readonly capacity: () => Pick<QuotaRequest, "observation" | "contenders"> | undefined) {
+    const pool = Object.freeze({ ...offer.quota.pool }), grant = Object.freeze({ ...offer.quota.grant });
+    this.offer = Object.freeze({ ...offer, quota: Object.freeze({ pool, grant }) });
     this.#route = codingDigest(route);
+  }
+
+  currentQuota(): QuotaRequest | undefined {
+    const { quota, assignmentId, launchId, grantRef, budgetRef, expiresAt } = this.offer;
+    const { grant } = quota;
+    if (grant.assignmentId !== assignmentId || grant.attempt !== launchId || grant.grantRef !== grantRef ||
+        grant.budgetRef !== budgetRef || grant.expiresAt > expiresAt) return;
+    const current = this.capacity();
+    if (current) return { ...quota, observation: current.observation, contenders: current.contenders };
   }
 
   allows(target: EffectTarget): boolean {

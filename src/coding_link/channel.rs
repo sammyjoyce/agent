@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     placement::{self, PlacementPolicy, ProcessBirth, VerifiedPlacement},
-    sandbox::PiImage,
+    sandbox::{HostResource, PiImage},
 };
 use crate::{
     failover::Sha256Hex,
@@ -38,7 +38,7 @@ pub struct Start {
     pub base_url: String,
     pub workspace: PathBuf,
     pub sessions: PathBuf,
-    pub resources: Vec<PathBuf>,
+    pub resources: Vec<HostResource>,
     pub session_id: Uuid,
 }
 
@@ -138,6 +138,35 @@ struct Live {
 pub struct Attempt {
     first: EffectTarget,
     live: Option<Live>,
+    #[cfg(test)]
+    fixture: Option<Fixture>,
+}
+
+#[cfg(test)]
+struct Fixture {
+    blocked: tokio::sync::oneshot::Receiver<()>,
+    sent: tokio::sync::mpsc::UnboundedSender<String>,
+    session_id: Uuid,
+}
+
+#[cfg(test)]
+impl Attempt {
+    pub(super) fn fixture(
+        target: &EffectTarget,
+        blocked: tokio::sync::oneshot::Receiver<()>,
+        sent: tokio::sync::mpsc::UnboundedSender<String>,
+        session_id: Uuid,
+    ) -> Self {
+        Self {
+            first: target.clone(),
+            live: None,
+            fixture: Some(Fixture {
+                blocked,
+                sent,
+                session_id,
+            }),
+        }
+    }
 }
 
 impl Attempt {
@@ -184,6 +213,8 @@ impl Attempt {
             Self {
                 first: target.clone(),
                 live: Some(Live { placement, stream }),
+                #[cfg(test)]
+                fixture: None,
             },
             proof,
         ))
@@ -217,6 +248,16 @@ impl Attempt {
             ) && digest(text.as_bytes())? == challenge.target.payload_digest,
             "Input grant mismatch"
         );
+        #[cfg(test)]
+        if let Some(peer) = &self.fixture {
+            ensure!(current(), "Expired fixture");
+            peer.sent.send(text)?;
+            return Ok(EffectProof::Input {
+                incarnation: self.first.attempt_id,
+                session_id: peer.session_id,
+                disposition: crate::protocol::coding::CodingInputDisposition::Started,
+            });
+        }
         self.apply(challenge, Command::Input(text), current).await
     }
 
@@ -257,6 +298,18 @@ impl Attempt {
     }
 
     pub async fn observe(&mut self) -> Result<Observation> {
+        #[cfg(test)]
+        if let Some(peer) = &mut self.fixture {
+            (&mut peer.blocked).await?;
+            return Ok(Observation {
+                session_id: peer.session_id,
+                can_correct: false,
+                corrected: false,
+                edited: false,
+                settled: false,
+                held: false,
+            });
+        }
         let mut live = self.live.take().context("Lost foreground link")?;
         let view = timeout(CALL_LIMIT, async {
             live.placement.revalidate(&live.stream).await?;

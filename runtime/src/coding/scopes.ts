@@ -8,7 +8,7 @@ import type { CodingReservation } from "../generated/CodingReservation.js";
 import type { CodingScope } from "../generated/CodingScope.js";
 import type { TaskStore } from "../tasks.js";
 import type { CodingAuthority } from "./authority.js";
-import { CodingError, codingClaims, codingDigest, codingOpen, parseCoding } from "./records.js";
+import { CodingError, codingClaims, codingDigest, codingOpen, parseCoding, quotaPrefix } from "./records.js";
 
 export function canonicalName(name: string): string {
   if (name !== name.trim() || /\p{Cc}/u.test(name)) throw new CodingError("Invalid coding scope");
@@ -48,7 +48,7 @@ export function checkScopeClaim(key: string, claim: CodingClaim) {
   if (gate && (!/^[0-9a-f]{64}$/u.test(gate.batch) || !claim.revision || (gate.type === "managed" && gate.observedAt < gate.since))) {
     throw new CodingError("Invalid coding inventory");
   }
-  if (claim.key !== key || claim.link || claim.revision < claim.reservations.length || claim.reservations.some(entry =>
+  if (claim.key !== key || claim.link || claim.quota || key.startsWith(quotaPrefix) || claim.revision < claim.reservations.length || claim.reservations.some(entry =>
     claimKey(entry.scope) !== key || codingDigest(normalizedScope(entry.scope)) !== codingDigest(entry.scope) ||
     (entry.holder.type === "assignment" && entry.holder.readOnlyRef && (entry.holder.role !== "review" || entry.scope.type !== "repository")))) {
     throw new CodingError("Inconsistent coding claim");

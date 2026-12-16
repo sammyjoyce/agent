@@ -285,6 +285,31 @@ for (const reason of ["expired", "changed-route", "revoked", "stopped", "drainin
   });
 }
 
+test("a reconnect during inspection preserves the receipt for the route that was queried", async t => {
+  const directory = await sandbox(t);
+  const consumed = deferred<EffectReceipt>();
+  const old = await counterFixture(directory, { consumed: receipt => consumed.resolve(receipt) });
+  await old.admit(old.input);
+  const receipt = await consumed.promise;
+  old.hosts.finish(1);
+  await old.parked(old.assignmentId);
+  await old.close();
+
+  const route = counterRoute(2);
+  const next = await counterFixture(directory, { route, inspectOnly: true, frame(command, respond) {
+    assert.equal(command.type, "inspect_effect");
+    route.connection_id = randomUUID();
+    respond();
+  } });
+  try {
+    await wake(next, 1);
+    const dispatch = (await held(next)).ordinals[0]; assert.ok(dispatch);
+    assert.equal(dispatch.disposition, "observed");
+    assert.deepEqual(dispatch.receiptRefs, [receipt.receipt_id]);
+    assert.deepEqual(next.log().receipts, [receipt]);
+  } finally { await next.close(); }
+});
+
 test("a late old-owner Apply after a negative inspection can still be observed only once", async t => {
   const directory = await sandbox(t);
   const pending = deferred<() => void>();

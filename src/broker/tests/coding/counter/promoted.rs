@@ -117,6 +117,9 @@ async fn promoted_owner_can_read_the_prior_receipt_but_cannot_inherit_the_next_g
     current.connection_id = Uuid::new_v4();
     current.owner_epoch = Some(epoch(5));
     let promoted = connect(&receiver, &node, &policy, &current).unwrap();
+    let mut fenced = old.clone();
+    fenced.connection_id = Uuid::new_v4();
+    assert!(connect(&receiver, &node, &policy, &fenced).is_err());
     first.route = current.clone();
     next.route = current.clone();
     assert!(

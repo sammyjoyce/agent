@@ -4,6 +4,7 @@ import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { admitChange, changeScopes, codingTaskId } from "../../src/coding/admission.js";
 import { intakeProducer, signalCodingChangeIn } from "../../src/coding/facts.js";
+import type { QuotaRequest } from "../../src/coding/quota.js";
 import { assignmentIn, codingDigest, codingOperations, parseCoding } from "../../src/coding/records.js";
 import { beginCodingDrain, completeCodingDrain } from "../../src/coding/scopes.js";
 import { digest, uuid, writerPayloadDigest, WriterPolicy, writerTargets, type WriterAccess, type WriterAction, type WriterOffer } from "../../src/coding/writer.js";
@@ -51,17 +52,24 @@ export function writerPlan(route: CodingRoute, input: WriterPlan) {
     revision: 1, activation: 1, writerGeneration: 1, factRev: 1, budgetRef: admission.budgetRef, expiresAt: plan.expires_at_ms,
     cause: codingDigest(admission.cause), destination: admission.destination, isolation: admission.isolation,
     checkout: codingDigest({ type: "checkout", key: change.checkout }), launchId: plan.launch_id,
+    quota: { pool: { pool: "writers", route: "primary", hard: true, agingMs: 1000, limit: 100 },
+      grant: { assignmentId, attempt: plan.launch_id, grantRef: admission.grantRef, budgetRef: admission.budgetRef, requestedModel: "writer-fixture",
+        effort: "medium", reviewer: "independent", reserve: 60, expiresAt: plan.expires_at_ms } },
     ...(plan.session_id && { sessionId: plan.session_id }), place_link: writerPayloadDigest(plan.place_link),
     start_pi: writerPayloadDigest(plan.start_pi), pi_prompt: writerPayloadDigest(plan.pi_prompt), ...correction });
   return { admission, change, scopes, parentId, assignmentId, offer, targets: writerTargets(structuredClone(route), offer) };
 }
 
+type Capacity = Pick<QuotaRequest, "observation" | "contenders">;
+
 type Options = {
   route: CodingRoute;
   plan: WriterPlan;
   mode: "fresh" | "reopen" | "inspect";
+  meter?: WriterAccess["meter"];
   action?: WriterAction;
   approve?: (action: WriterAction) => EffectTarget | undefined;
+  capacity?: (view: Capacity) => Capacity | undefined;
   emit: ConstructorParameters<typeof HostRequests>[0];
   requestId: number;
   gate?: OwnerGate;
@@ -79,14 +87,22 @@ export async function openWriter(directory: string, options: Options) {
   const plan = writerPlan(options.route, options.plan);
   const { mode, action, approve } = options;
   const grants = structuredClone(plan.targets);
+  const { pool, grant } = plan.offer.quota;
+  const observedAt = options.clock?.now() ?? Date.now();
+  const capacity: Capacity = {
+    observation: { pool: pool.pool, route: pool.route, attempt: grant.attempt, budgetRef: grant.budgetRef,
+      effectiveModel: grant.requestedModel, available: grant.reserve, enforced: true, observedAt, expiresAt: observedAt + 120_000 },
+    contenders: [{ assignmentId: plan.assignmentId, waitingSince: observedAt, blocker: false, eligible: true }],
+  };
   const writer = new WriterPolicy(options.route, plan.offer, step => {
     if (mode === "inspect" || (action && action !== step)) return;
     return approve ? approve(step) : grants.find(target => target.action === step);
-  });
+  }, () => options.capacity ? options.capacity(capacity) : capacity);
   const stopped = new AbortController();
   const hosts = new HostRequests(options.emit, undefined, options.gate);
   const app = await openCoding(directory, options.clock ?? new WallClock(), options.ready, undefined, (tasks): WriterAccess => ({
     tasks, get route() { return options.route; }, attemptId: plan.offer.launchId, closed: stopped.signal, grant: undefined, writer,
+    ...(options.meter && { meter: options.meter }),
     call(command, signal, handoff) { return hosts.call(options.requestId, command, signal, handoff); },
   }), options.storage);
   let ordinal = 1;

@@ -10,6 +10,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { admitChange, protectOutside } from "../src/coding/admission.js";
 import { controlCoding } from "../src/coding/decisions.js";
+import { coolQuotaIn, quotaKey, recordQuotaUsageIn } from "../src/coding/quota.js";
 import { codingClaims, CodingError, codingOperations, parseCoding } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
 import { beginCodingDrain } from "../src/coding/scopes.js";
@@ -22,6 +23,7 @@ import { protocolLines, validEvent, validRequest } from "../src/protocol.js";
 import { pump } from "./fixtures/background-runtime.js";
 import { openCoding } from "./fixtures/coding-runtime.js";
 import { openWriter, parseWriterPlan, writerPlan } from "./fixtures/coding-writer.js";
+import { latch } from "./fixtures/failover-fault-proxy.js";
 import { writerPeer as peer } from "./fixtures/writer-peer.js";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -119,6 +121,9 @@ for (const correction of ["pi_steer", "pi_follow_up"] as const) {
         assert.deepEqual(dispatch.receiptRefs, [receipt.receipt_id]);
         assert.deepEqual(dispatch.verificationRefs, []);
       }
+      const ledger = await codingClaims.get(app.session, quotaKey(app.offer.quota.pool));
+      assert.equal(ledger?.quota?.charges.length, 1);
+      assert.deepEqual(ledger.quota.charges[0]?.grant, app.offer.quota.grant);
       const assignment = await app.assignment(app.assignmentId);
       for (const key of assignment.claimKeys) {
         const claim = await codingClaims.get(app.session, key);
@@ -145,6 +150,130 @@ async function report(directory: string) {
   const recovery = await inspectCoding(storage).finally(() => storage.close(context));
   return recovery.holds.map(hold => hold.reason);
 }
+
+for (const blocked of ["unavailable", "soft limit", "wrong model", "insufficient", "higher priority"] as const) {
+  test(`a writer with ${blocked} capacity cannot claim or prepare placement`, async t => {
+    const node = peer();
+    const app = await open(await sandbox(t), node, { capacity(view) {
+      const { observation, contenders } = view;
+      switch (blocked) {
+        case "unavailable": return;
+        case "soft limit": return { contenders, observation: { ...observation, enforced: false } };
+        case "wrong model": return { contenders, observation: { ...observation, effectiveModel: "unapproved" } };
+        case "insufficient": return { contenders, observation: { ...observation, available: 1 } };
+        case "higher priority": return { observation, contenders: [...contenders,
+          { assignmentId: hash("blocking"), waitingSince: node.clock.now(), eligible: true, blocker: true }] };
+        default: blocked satisfies never; assert.fail();
+      }
+    } });
+    try {
+      await app.start();
+      await app.settled();
+      assert.deepEqual(app.sent, []);
+      assert.deepEqual(await app.operations(), []);
+      assert.equal(await codingClaims.get(app.session, quotaKey(app.offer.quota.pool)), undefined);
+    } finally { await app.close(); }
+  });
+}
+
+test("the existing supervisor wakes a waiting writer when age gives it priority", async t => {
+  const node = peer(), now = node.clock.now();
+  const app = await open(await sandbox(t), node, { action: "place_link", capacity({ observation, contenders }) {
+    const [self] = contenders; assert.ok(self);
+    return { observation, contenders: [{ ...self, waitingSince: now - 1 },
+      { assignmentId: hash("newer blocker"), waitingSince: now, eligible: true, blocker: true }] };
+  } });
+  try {
+    await app.start();
+    assert.equal((await app.settled()).state.until, now + 999);
+    assert.deepEqual(app.sent, []);
+    node.clock.advance(999);
+    await app.accept(0);
+    await app.parked(app.assignmentId, 1, 2);
+    assert.deepEqual(app.sent, ["prepare", "apply"]);
+  } finally { await app.close(); }
+});
+
+test("a provider reset hint wakes the supervisor for evidence, not another attempt", async t => {
+  const node = peer(), now = node.clock.now();
+  const app = await open(await sandbox(t), node);
+  try {
+    assert.ok(await app.session.commit(tx => coolQuotaIn(tx, app.offer.quota.pool, {
+      type: "rate_limit", observedAt: now, resetAt: now + 7000, evidenceRef: "trusted-limit",
+    }, now), context));
+    await app.start();
+    assert.equal((await app.settled()).state.until, now + 7000);
+    node.clock.advance(7000);
+    const waiting = await app.parked(app.assignmentId, 1, 2);
+    assert.equal(waiting.state.until, node.plan.expires_at_ms);
+    assert.deepEqual(await app.operations(), []);
+    assert.deepEqual(app.sent, []);
+  } finally { await app.close(); }
+});
+
+for (const change of ["throttle", "budget exhausted", "revoked"] as const) {
+  test(`a writer ${change} during ownership confirmation cannot emit after reserving spend`, async t => {
+    const directory = await sandbox(t), node = peer();
+    node.route.owner_epoch = 1;
+    const pending = latch();
+    let confirms = 0, live = true;
+    const gate = enrolled(1, async () => { if (++confirms === 2) await pending.released; });
+    const app = await open(directory, node, { gate, capacity: view => live ? view : undefined });
+    try {
+      await app.start();
+      assert.ok((await app.prepare(0)).respond());
+      await pump(() => confirms === 2);
+      const { pool, grant } = app.offer.quota;
+      if (change === "revoked") live = false;
+      else if (change === "throttle") {
+        const now = node.clock.now();
+        assert.ok(await app.session.commit(tx => coolQuotaIn(tx, pool, {
+          type: "rate_limit", observedAt: now, evidenceRef: "provider-rate-limit", resetAt: now + 5000,
+        }, now), context));
+      } else {
+        assert.equal(await app.session.commit(tx => recordQuotaUsageIn(tx, pool, grant.attempt, 1, grant.reserve), context), "recorded");
+      }
+      pending.release();
+      await app.settled();
+      assert.deepEqual(app.sent, ["prepare"]);
+      assert.equal((await app.operations())[0]?.ordinals[0]?.disposition, "unknown");
+      const claim = await codingClaims.get(app.session, quotaKey(pool));
+      assert.deepEqual(claim?.quota?.charges.map(charge => charge.grant.attempt), [grant.attempt]);
+    } finally { pending.release(); await app.close(); }
+    const reopened = await open(directory, node, { mode: "reopen", gate: enrolled(1) });
+    try {
+      await reopened.start();
+      await reopened.inspect(null);
+      assert.deepEqual(node.applied, []);
+    } finally { await reopened.close(); }
+  });
+}
+
+test("the first dispatch reserves one account slice before delivering placement and never refunds a lost receipt", async t => {
+  const directory = await sandbox(t), node = peer();
+  const app = await open(directory, node);
+  try {
+    await app.start();
+    await app.apply(0);
+    const dispatch = (await app.operations())[0]?.ordinals[0];
+    assert.ok(dispatch?.quotaKey);
+    const claim = await codingClaims.get(app.session, dispatch.quotaKey);
+    assert.deepEqual(claim?.quota?.charges.map(charge => [charge.grant.attempt, charge.dispatchId, charge.state.type]),
+      [[node.plan.launch_id, dispatch.dispatchId, "reserved"]]);
+    app.hosts.finish(1);
+    await app.settled();
+  } finally { app.hosts.finish(1); await app.close(); }
+  const reopened = await open(directory, node, { mode: "reopen" });
+  try {
+    await reopened.start();
+    await reopened.inspect(null);
+    const dispatch = (await reopened.operations())[0]?.ordinals[0];
+    assert.ok(dispatch?.quotaKey);
+    const claim = await codingClaims.get(reopened.session, dispatch.quotaKey);
+    assert.deepEqual(claim?.quota?.charges.map(charge => charge.state.type), ["reserved"]);
+    assert.equal(dispatch.disposition, "unknown");
+  } finally { await reopened.close(); }
+});
 
 test("one grant per open cannot skip a step, replace the plan, or add an alternate correction", async t => {
   const directory = await sandbox(t), node = peer();

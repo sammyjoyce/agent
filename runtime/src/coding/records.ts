@@ -11,6 +11,7 @@ import { PartitionedRecords } from "../partitioned-records.js";
 import { validCoding } from "../protocol.js";
 import type { TaskStore } from "../tasks.js";
 
+export const quotaPrefix = "quota:";
 export const codingKind = "agent.coding.reconcile";
 export const codingSupervisorVersion = 1;
 export type ReconcileTask = Task<CodingSupervisorInput, CodingCheckpoint, null, object>;
@@ -27,7 +28,7 @@ export const codingOpen = defineDoc<CodingOpen>({
 export class CodingError extends Error {}
 
 export const factBytes = 64 * 1024;
-const documentBytes = 256 * 1024;
+export const documentBytes = 256 * 1024;
 
 export function parseCoding<K extends keyof CodingStorage>(kind: K, value: unknown): CodingStorage[K] {
   if (!validCoding(kind, value) || (kind !== "offer" && "version" in value && value.version !== 1)) {

@@ -3,6 +3,8 @@ use std::{
     ffi::CString,
     fs::File,
     io::{self, Read, Write},
+    net::Ipv4Addr,
+    num::NonZeroU16,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -15,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
+    net::TcpSocket,
     process::{ChildStdin, ChildStdout, Command},
     sync::oneshot,
     task::JoinHandle,
@@ -76,11 +79,35 @@ impl PinnedFile {
     }
 }
 
-/// A private checkout snapshot, a new session directory and any exclusive host resources.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HostResource {
+    ToolLock {
+        path: PathBuf,
+        device: u64,
+        inode: u64,
+    },
+    LoopbackTcp {
+        port: NonZeroU16,
+    },
+}
+
+impl HostResource {
+    pub fn tool_lock(path: PathBuf) -> Result<Self> {
+        let meta = private_directory(&path)?.metadata()?;
+        Ok(Self::ToolLock {
+            path,
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+}
+
 pub struct Allocation {
     workspace: File,
     sessions: File,
-    resources: Vec<File>,
+    locks: Vec<File>,
+    ports: Vec<TcpSocket>,
 }
 
 fn private_directory(path: &Path) -> Result<File> {
@@ -121,43 +148,65 @@ fn private_directory(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn disjoint(left: &Path, right: &Path) -> bool {
+    !left.starts_with(right) && !right.starts_with(left)
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = private_directory(path)?;
+    fs2::FileExt::try_lock_exclusive(&file).context("A coding resource is already in use")?;
+    Ok(file)
+}
+
 impl Allocation {
-    pub fn acquire(workspace: &Path, sessions: &Path, resources: Vec<File>) -> Result<Self> {
+    pub fn acquire(workspace: &Path, sessions: &Path, resources: &[HostResource]) -> Result<Self> {
+        ensure!(resources.len() <= 32, "Too many host resources");
         ensure!(
-            !workspace.starts_with(sessions) && !sessions.starts_with(workspace),
+            disjoint(workspace, sessions),
             "Session and workspace overlap"
         );
-        let allocation = Self {
-            workspace: private_directory(workspace)?,
-            sessions: private_directory(sessions)?,
-            resources,
+        let mut allocation = Self {
+            workspace: lock(workspace)?,
+            sessions: lock(sessions)?,
+            locks: Vec::new(),
+            ports: Vec::new(),
         };
-        for file in [&allocation.workspace, &allocation.sessions]
-            .into_iter()
-            .chain(&allocation.resources)
-        {
-            fs2::FileExt::try_lock_exclusive(file)
-                .context("A coding resource is already in use")?;
-        }
         let session_dir = format!("/proc/self/fd/{}", allocation.sessions.as_raw_fd());
         ensure!(
             std::fs::read_dir(session_dir)?.next().is_none(),
             "Existing session needs inspection, not a fresh start"
         );
+        let mut directories = vec![workspace, sessions];
+        for resource in resources {
+            match resource {
+                HostResource::ToolLock {
+                    path,
+                    device,
+                    inode,
+                } => {
+                    ensure!(
+                        directories.iter().all(|other| disjoint(other, path)),
+                        "Overlapping coding resources"
+                    );
+                    let held = lock(path)?;
+                    let meta = held.metadata()?;
+                    ensure!(
+                        (meta.dev(), meta.ino()) == (*device, *inode),
+                        "Host lock was replaced"
+                    );
+                    directories.push(path);
+                    allocation.locks.push(held);
+                }
+                HostResource::LoopbackTcp { port } => {
+                    let socket = TcpSocket::new_v4()?;
+                    socket
+                        .bind((Ipv4Addr::LOCALHOST, port.get()).into())
+                        .context("Loopback port is busy")?;
+                    allocation.ports.push(socket);
+                }
+            }
+        }
         Ok(allocation)
-    }
-
-    pub(super) fn private_resources(
-        workspace: &Path,
-        sessions: &Path,
-        resources: &[PathBuf],
-    ) -> Result<Self> {
-        ensure!(resources.len() <= 32, "Too many host resources");
-        let locks = resources
-            .iter()
-            .map(|path| private_directory(path))
-            .collect::<Result<_>>()?;
-        Self::acquire(workspace, sessions, locks)
     }
 
     fn inspect_mounts(&self) -> io::Result<(std::fs::Metadata, std::fs::Metadata)> {

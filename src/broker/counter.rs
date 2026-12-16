@@ -313,12 +313,18 @@ enum Claim {
 impl Link {
     fn open(receiver: &Arc<Receiver>, target: EffectTarget) -> Result<Arc<Self>> {
         let connection = target.route.connection_id;
-        receiver
+        let mut state = receiver
             .state
             .lock()
             .ok()
-            .context("Effect receiver unavailable")?
-            .reconnect(Some(connection));
+            .context("Effect receiver unavailable")?;
+        ensure!(
+            receiver
+                .floor
+                .permits(target.route.coordinator_id, target.route.owner_epoch),
+            "Counter registration is below the owner floor"
+        );
+        state.reconnect(Some(connection));
         Ok(Arc::new(Self {
             receiver: receiver.clone(),
             connection,
