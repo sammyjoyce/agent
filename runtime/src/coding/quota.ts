@@ -16,7 +16,6 @@ export type QuotaRequest = {
   pool: CodingQuotaPool;
   grant: CodingQuotaGrant;
   observation: CodingQuotaObservation;
-  contenders: readonly { assignmentId: string; waitingSince: number; blocker: boolean; eligible: boolean }[];
 };
 
 type Ledger = CodingClaim & { quota: CodingQuota };
@@ -49,20 +48,6 @@ export function quotaAuthorized({ pool, grant, observation }: Pick<QuotaRequest,
     units(observation.available) && observation.available >= grant.reserve && instant(observation.observedAt) &&
     observation.observedAt <= now && instant(observation.expiresAt) && observation.expiresAt > now &&
     observation.expiresAt - observation.observedAt <= backstop;
-}
-
-function wins({ pool, grant, contenders }: QuotaRequest, now: number) {
-  if (!Array.isArray(contenders) || contenders.length > 64) return false;
-  const ids = new Set<string>();
-  for (const entry of contenders) {
-    if (!entry || typeof entry.assignmentId !== "string" || !digest.test(entry.assignmentId) || ids.has(entry.assignmentId) || typeof entry.blocker !== "boolean" ||
-        typeof entry.eligible !== "boolean" || !instant(entry.waitingSince) || entry.waitingSince > now) return false;
-    ids.add(entry.assignmentId);
-  }
-  const priority = (item: QuotaRequest["contenders"][number]) => Number(item.blocker || now - item.waitingSince >= pool.agingMs);
-  const [first] = contenders.filter(item => item.eligible).sort((a, b) => priority(b) - priority(a) || a.waitingSince - b.waitingSince ||
-    (a.assignmentId < b.assignmentId ? -1 : 1));
-  return first?.assignmentId === grant.assignmentId;
 }
 
 function checksum({ key, revision, quota: { pool, charges, cooldown } }: Ledger) {
@@ -154,7 +139,6 @@ function eligible(ledger: Ledger | undefined, request: QuotaRequest, now: number
     committed += charge.state.type === "settled" ? spent : Math.max(charge.grant.reserve, spent);
   }
   const own = charges.find(item => item.grant.attempt === grant.attempt || (item.grant.assignmentId === grant.assignmentId && item.state.type !== "settled"));
-  if (phase !== "held" && !wins(request, now)) return false;
   if (phase === "held" || (phase === "probe" && own)) {
     return !!own && own.state.type === "reserved" && codingDigest(own.grant) === codingDigest(grant) && committed <= pool.limit &&
       observation.observedAt >= own.observation.observedAt && spend(own) < grant.reserve;
@@ -162,20 +146,16 @@ function eligible(ledger: Ledger | undefined, request: QuotaRequest, now: number
   return !own && committed + grant.reserve <= pool.limit && fits(charges, request);
 }
 
-export async function quotaInspectionAtIn(tx: Tx, request: QuotaRequest, now: number): Promise<number | undefined> {
+export async function quotaInspectionAtIn(tx: Tx, request: QuotaRequest, now: number, waitingSince?: number): Promise<number | undefined> {
   if (!quotaAuthorized(request, now)) return;
-  const { pool, grant, observation, contenders } = request;
+  const { pool, grant, observation } = request;
   const ledger = (await ledgerIn(tx, pool))?.quota;
   let until = Math.min(grant.expiresAt, observation.expiresAt);
   if (ledger?.cooldown?.type === "cooling") {
     const { eligibleAt, probe } = ledger.cooldown;
     if (!probe && eligibleAt > now) until = Math.min(until, eligibleAt);
-  } else if (!ledger?.charges.some(charge => charge.grant.assignmentId === grant.assignmentId && charge.state.type !== "settled") && !wins(request, now)) {
-    const self = contenders.find(item => item.assignmentId === grant.assignmentId && item.eligible && !item.blocker);
-    if (self && instant(self.waitingSince) && self.waitingSince <= now) {
-      const aged = self.waitingSince + pool.agingMs;
-      if (aged > now) until = Math.min(until, aged);
-    }
+  } else if (waitingSince !== undefined && waitingSince + pool.agingMs > now) {
+    until = Math.min(until, waitingSince + pool.agingMs);
   }
   return until;
 }

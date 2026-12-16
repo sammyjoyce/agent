@@ -6,7 +6,7 @@ import type { CodingQuotaFence } from "../generated/CodingQuotaFence.js";
 import type { CodingQuotaRead } from "../generated/CodingQuotaRead.js";
 import type { CodingQuotaReport } from "../generated/CodingQuotaReport.js";
 import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
-import { bindingMatches, canProbeIn, type Subject } from "./operations.js";
+import { bindingMatches, canProbeIn, wakeQueuedWriterIn, type Subject } from "./operations.js";
 import { claimQuotaProbeIn, coolQuotaIn, freshEvidence, ledgerIn, quotaAuthorized, recordQuotaUsageIn, resetQuotaIn, settleQuotaIn } from "./quota.js";
 import { codingDigest, codingOperations, parseCoding } from "./records.js";
 import { writerTargets, type WriterAccess } from "./writer.js";
@@ -98,7 +98,15 @@ export async function inspectQuota(runtime: Runtime, context: Context, access: W
   const { read, revision, lastDispatch } = snapshot, since = runtime.now();
   const report = await observe("quota_report", read, signal, (target, stop) => meter.observe(target, stop));
   if (!report || report.evidence.observerDigest !== meter.providerDigest || report.evidence.observedAt < since ||
-      !freshEvidence(report.evidence, runtime.now()) || (!read.dispatchId && report.deltas.length)) return false;
+      !freshEvidence(report.evidence, runtime.now()) || (!read.dispatchId && report.deltas.length)) {
+    if (!read.dispatchId) await runtime.commit(async tx => {
+      const subject = await current(tx);
+      if (!subject || subject.assignment.writerGeneration !== read.writerGeneration || subject.operations(read.assignmentId) !== access) return;
+      delete subject.assignment.quotaWaitingSince;
+      await wakeQueuedWriterIn(tx, subject, pool, runtime.now());
+    }, context);
+    return false;
+  }
   const { result, evidence } = report;
   const proof = result.type === "final" && lastDispatch !== undefined ?
     await observe("quota_fence", { ...read, through: result.through }, signal, (target, stop) => meter.quiescence(target, stop)) : undefined;
@@ -117,7 +125,9 @@ export async function inspectQuota(runtime: Runtime, context: Context, access: W
     }
     switch (result.type) {
       case "unknown": case "final":
-        await settleQuotaIn(tx, pool, report, signal.aborted ? undefined : fence, now);
+        if (read.dispatchId) await settleQuotaIn(tx, pool, report, signal.aborted ? undefined : fence, now);
+        else delete subject.assignment.quotaWaitingSince;
+        await wakeQueuedWriterIn(tx, subject, pool, now);
         return;
       case "rateLimit":
         await coolQuotaIn(tx, pool, { type: "rate_limit", observedAt: evidence.observedAt, evidenceRef: evidence.digest,

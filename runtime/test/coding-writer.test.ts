@@ -151,18 +151,16 @@ async function report(directory: string) {
   return recovery.holds.map(hold => hold.reason);
 }
 
-for (const blocked of ["unavailable", "soft limit", "wrong model", "insufficient", "higher priority"] as const) {
+for (const blocked of ["unavailable", "soft limit", "wrong model", "insufficient"] as const) {
   test(`a writer with ${blocked} capacity cannot claim or prepare placement`, async t => {
     const node = peer();
     const app = await open(await sandbox(t), node, { capacity(view) {
-      const { observation, contenders } = view;
+      const { observation } = view;
       switch (blocked) {
         case "unavailable": return;
-        case "soft limit": return { contenders, observation: { ...observation, enforced: false } };
-        case "wrong model": return { contenders, observation: { ...observation, effectiveModel: "unapproved" } };
-        case "insufficient": return { contenders, observation: { ...observation, available: 1 } };
-        case "higher priority": return { observation, contenders: [...contenders,
-          { assignmentId: hash("blocking"), waitingSince: node.clock.now(), eligible: true, blocker: true }] };
+        case "soft limit": return { observation: { ...observation, enforced: false } };
+        case "wrong model": return { observation: { ...observation, effectiveModel: "unapproved" } };
+        case "insufficient": return { observation: { ...observation, available: 1 } };
         default: blocked satisfies never; assert.fail();
       }
     } });
@@ -175,24 +173,6 @@ for (const blocked of ["unavailable", "soft limit", "wrong model", "insufficient
     } finally { await app.close(); }
   });
 }
-
-test("the existing supervisor wakes a waiting writer when age gives it priority", async t => {
-  const node = peer(), now = node.clock.now();
-  const app = await open(await sandbox(t), node, { action: "place_link", capacity({ observation, contenders }) {
-    const [self] = contenders; assert.ok(self);
-    return { observation, contenders: [{ ...self, waitingSince: now - 1 },
-      { assignmentId: hash("newer blocker"), waitingSince: now, eligible: true, blocker: true }] };
-  } });
-  try {
-    await app.start();
-    assert.equal((await app.settled()).state.until, now + 999);
-    assert.deepEqual(app.sent, []);
-    node.clock.advance(999);
-    await app.accept(0);
-    await app.parked(app.assignmentId, 1, 2);
-    assert.deepEqual(app.sent, ["prepare", "apply"]);
-  } finally { await app.close(); }
-});
 
 test("a provider reset hint wakes the supervisor for evidence, not another attempt", async t => {
   const node = peer(), now = node.clock.now();

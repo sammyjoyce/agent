@@ -6,6 +6,7 @@ import type { CodingCheckpoint } from "../generated/CodingCheckpoint.js";
 import type { CodingDispatch } from "../generated/CodingDispatch.js";
 import type { CodingOperation } from "../generated/CodingOperation.js";
 import type { CodingParent } from "../generated/CodingParent.js";
+import type { CodingQuotaPool } from "../generated/CodingQuotaPool.js";
 import type { CodingRoute } from "../generated/CodingRoute.js";
 import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
 import type { EffectReceipt } from "../generated/EffectReceipt.js";
@@ -18,10 +19,11 @@ import { counterTarget, type CounterAccess } from "./counter.js";
 import { admittedWriterIn, currentWriterRecords, digest, uuid, writerHistoryMatches, writerOperation, writerSlot, writerTargets, type WriterAccess } from "./writer.js";
 import { checkQuotaIn, quotaAuthorized, quotaKey, reserveQuotaIn } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
-import { codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, reservationIn, retainOperationIn } from "./records.js";
+import { signalCodingChangeIn } from "./facts.js";
+import { assignmentIn, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, piTaskId, reservationIn, retainOperationIn } from "./records.js";
 
 export type OperationAccess = (CounterAccess & { readonly writer?: never }) | WriterAccess;
-export type Subject = { tasks: TaskStore; assignment: CodingAssignment; parent: CodingParent };
+export type Subject = { tasks: TaskStore; assignment: CodingAssignment; parent: CodingParent; operations(id: string): OperationAccess | undefined };
 type Snapshot = Subject & { observed: string };
 type Runtime = TaskRuntime<CodingSupervisorInput, CodingCheckpoint, null, object>;
 type Checkpoint = Extract<CodingCheckpoint, { phase: "act" }>;
@@ -58,7 +60,7 @@ async function historyIn(tx: Tx, assignment: CodingAssignment) {
   return history;
 }
 
-async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access: OperationAccess, now: number, key?: string, mode: "dispatch" | "probe" = "dispatch") {
+async function targetIn(tx: Tx, { tasks, assignment, parent }: Subject, access: OperationAccess, now: number, key?: string, mode: "dispatch" | "probe" = "dispatch") {
   const { writer } = access;
   const grant = writer?.offer ?? access.grant;
   const member = parent.assignments.find(item => item.id === assignment.id);
@@ -105,8 +107,7 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
     const history = currentWriterRecords(assignment, records);
     const placement = history[0]?.ordinals[0];
     const request = writer.currentQuota();
-    if (!request || (placement && placement.quotaKey !== quotaKey(request.pool)) ||
-        !await checkQuotaIn(tx, request, now, mode === "probe" ? "probe" : placement ? "held" : "admit")) return;
+    if (!request || (placement && placement.quotaKey !== quotaKey(request.pool))) return;
     const index = history.length - (key ? 1 : 0);
     const targets = writerTargets(access.route, offer), target = targets[mode === "probe" ? 0 : index];
     if (!target || !writerHistoryMatches(history, parent, assignment) ||
@@ -117,9 +118,50 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
           (i < index && dispatch?.disposition !== "accepted") ||
           (dispatch && (!bindingMatches(operation, dispatch) || codingDigest(dispatch.effect?.target) !== codingDigest(expected)))) return;
     }
-    return authorized(access, target, now) ? target : undefined;
+    if (!authorized(access, target, now)) return;
+    if (!placement && !key && !history.length) assignment.quotaWaitingSince ??= now;
+    if (assignment.quotaWaitingSince !== undefined && assignment.quotaWaitingSince > now) return;
+    if (await checkQuotaIn(tx, request, now, mode === "probe" ? "probe" : placement ? "held" : "admit")) return target;
+    return;
   }
   return counterTarget(access, parent, assignment, scopes);
+}
+
+async function queueHeadIn(tx: Tx, { tasks, operations }: Subject, pool: CodingQuotaPool, now: number, mode: "dispatch" | "probe") {
+  const open = parseCoding("open", await tx.doc(codingOpen));
+  const poolDigest = codingDigest(pool);
+  const waiting = [];
+  for (const id of open.assignments) {
+    const access = operations(id);
+    if (!access?.writer || access.closed.aborted || codingDigest(access.writer.offer.quota.pool) !== poolDigest) continue;
+    const assignment = await assignmentIn(tx, id), { quotaWaitingSince: since, route } = assignment;
+    if (since === undefined || since > now || route.type !== "current") continue;
+    const task = await tx.task(piTaskId(route.taskId));
+    if (!task || task.state.status === "terminal" || task.state.status === "completing") continue;
+    const checkpoint = parseCoding("checkpoint", task.state.checkpoint);
+    const key = checkpoint.phase === "act" ? checkpoint.key : undefined;
+    const priority = key ? 2 : Number(access.writer.offer.quota.blocker || now - since >= pool.agingMs);
+    waiting.push({ assignment, access, since, priority, key });
+  }
+  waiting.sort((a, b) => b.priority - a.priority || a.since - b.since || (a.assignment.id < b.assignment.id ? -1 : 1));
+  for (const { assignment, access, key } of waiting) {
+    const owner = await tasks.codingIn(tx, assignment.parentId);
+    if (!owner) throw new CodingError("Missing queued writer parent");
+    const subject = { assignment, tasks, parent: owner.parent, operations };
+    if ((await targetIn(tx, subject, access, now, key, mode))?.action === "place_link") return assignment;
+  }
+}
+
+export async function wakeQueuedWriterIn(tx: Tx, subject: Subject, pool: CodingQuotaPool, now: number) {
+  const next = await queueHeadIn(tx, subject, pool, now, "dispatch");
+  if (next) await signalCodingChangeIn(tx, next);
+}
+
+async function eligibleIn(tx: Tx, subject: Subject, access: OperationAccess, now: number, key?: string, mode: "dispatch" | "probe" = "dispatch") {
+  const target = await targetIn(tx, subject, access, now, key, mode);
+  if (target?.action !== "place_link" || !access.writer || key || subject.assignment.quotaWaitingSince === undefined) return target;
+  const winner = await queueHeadIn(tx, subject, access.writer.offer.quota.pool, now, mode);
+  if (winner?.id === subject.assignment.id) return target;
 }
 
 /** A non-billable probe still requires a live, approved writer and all current exclusions. */
@@ -258,7 +300,11 @@ export async function actOperation(runtime: Runtime, context: Context, checkpoin
     if (dispatch.effect && !await matchesHistoryIn(tx, subject, operation, dispatch)) return;
     const quota = access.writer?.currentQuota();
     if (access.writer && !quota) return;
-    if (quota && expected.action === "place_link" && !await reserveQuotaIn(tx, quota, dispatch, now)) return;
+    if (quota && expected.action === "place_link") {
+      if (!await reserveQuotaIn(tx, quota, dispatch, now)) return;
+      delete subject.assignment.quotaWaitingSince;
+      await wakeQueuedWriterIn(tx, subject, quota.pool, now);
+    }
     operation.ordinals.push(dispatch);
     parseCoding("operation", operation);
     const claimed = await read(tx);

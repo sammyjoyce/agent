@@ -53,8 +53,7 @@ function candidate(id: string, now = START, config = pool): QuotaRequest {
   return { pool: config, grant: { assignmentId, attempt, budgetRef, grantRef: "grant-" + id, requestedModel: "fixture-model",
     effort: "medium", reviewer: "independent", reserve: 60, expiresAt: now + 60_000 },
     observation: { pool: config.pool, route: config.route, attempt, budgetRef, effectiveModel: "fixture-model", available: 60,
-      enforced: true, observedAt: now, expiresAt: now + 10_000 },
-    contenders: [{ assignmentId, eligible: true, blocker: false, waitingSince: now }] };
+      enforced: true, observedAt: now, expiresAt: now + 10_000 } };
 }
 
 async function planned(app: App, id: string, config = pool, reserve = 60) {
@@ -75,7 +74,7 @@ async function planned(app: App, id: string, config = pool, reserve = 60) {
   assert.ok(result.type === "created");
   const { assignmentId } = result;
   await app.parked(assignmentId);
-  const offer = { ...quota, grant: { ...quota.grant, assignmentId }, contenders: [{ assignmentId, waitingSince: START, blocker: false, eligible: true }] };
+  const offer = { ...quota, grant: { ...quota.grant, assignmentId } };
   const identity = { assignmentId, coordinator: route.coordinator_id, cause: codingDigest(input.cause), slot: "place_link",
     target: codingDigest({ type: "checkout", key: change.checkout }) };
   const operation: CodingOperation = { ...identity, version: 1, key: operationKey(identity), ordinals: [], payloadDigest: codingDigest(id),
@@ -127,7 +126,6 @@ test("a settled source at the 64-assignment limit leaves quota space for its suc
   assert.equal(charges[0]?.state.type, "settled");
   const next = candidate("successor", START, config);
   next.grant.assignmentId = app.assignmentId;
-  next.contenders = [{ assignmentId: app.assignmentId, waitingSince: START, blocker: false, eligible: true }];
   next.grant.reserve = 37;
   assert.ok(await app.session.commit(tx => checkQuotaIn(tx, next, START, "admit"), context));
   next.grant.reserve++;
@@ -233,24 +231,6 @@ test("explicit, current grant and observed budget, route, attempt, enforcement a
   }
   assert.ok(await allows({ ...good, pool: { ...pool, hard: false }, observation: { ...observation, enforced: false } }));
   assert.equal(await codingClaims.get(app.session, key), undefined);
-});
-
-test("only eligible contenders compete; blockers win initially, bounded aging promotes ordinary work, IDs break ties", async t => {
-  const { app } = await fixture(t), ordinary = candidate("ordinary"), blocker = candidate("blocker");
-  const old = { assignmentId: ordinary.grant.assignmentId, eligible: true, blocker: false, waitingSince: START - 1 };
-  const urgent = { assignmentId: blocker.grant.assignmentId, eligible: true, blocker: true, waitingSince: START };
-  const stale = { ...urgent, assignmentId: codingDigest("stale"), eligible: false, waitingSince: 1 };
-  const allows = (offer: QuotaRequest, now: number, contenders = [old, urgent, stale]) =>
-    app.session.commit(tx => checkQuotaIn(tx, { ...offer, contenders }, now, "admit"), context);
-  assert.equal(await allows(ordinary, START), false);
-  assert.ok(await allows(blocker, START));
-  assert.ok(await allows(ordinary, START + pool.agingMs));
-  assert.equal(await allows(blocker, START + pool.agingMs), false);
-  const equal = [{ ...old, waitingSince: START }, { ...urgent, blocker: false }];
-  assert.equal(await allows(ordinary, START, equal), old.assignmentId < urgent.assignmentId);
-  assert.equal(await allows(ordinary, START, [old, old]), false);
-  assert.equal(await allows(ordinary, START, [urgent]), false);
-  assert.equal(await allows(ordinary, START, [old, ...Array.from({ length: 64 }, (_, i) => ({ ...stale, assignmentId: codingDigest(i) }))]), false);
 });
 
 const throttle = { type: "rate_limit", observedAt: START, evidenceRef: "provider-limit" } as const;

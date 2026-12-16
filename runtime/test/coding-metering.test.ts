@@ -19,8 +19,8 @@ async function fixture(t: TestContext) {
   plan.expires_at_ms = clock.now() + 4_000_000;
   async function open(mode: "fresh" | "reopen") {
     return openWriter(directory, { route, plan, requestId: 1, clock, mode, meter: readings.meter,
-      capacity({ observation, contenders }) {
-        return { observation: { ...observation, observedAt: clock.now(), expiresAt: clock.now() + 600_000 }, contenders };
+      capacity({ observation }) {
+        return { observation: { ...observation, observedAt: clock.now(), expiresAt: clock.now() + 600_000 } };
       },
       emit(id, call, frame) {
         assert.ok(frame.type === "on_node");

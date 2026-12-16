@@ -317,6 +317,16 @@
             "type": "string"
           }
         },
+        "quotaWaitingSince": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "revision": {
           "type": "integer",
           "format": "uint32",
