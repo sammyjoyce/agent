@@ -64,6 +64,7 @@ struct Authority {
 
 impl Authority {
     fn open(script: &Path, config: &FailoverConfig, coordinator_id: CoordinatorId) -> Result<Self> {
+        crate::runtime::check_runtime_package(script)?;
         Ok(Self {
             operator: FailoverOperator::locate(script)?,
             session: FailoverSession {
@@ -141,7 +142,7 @@ fn lock_state(state: &Path) -> Result<(WriterLock, CoordinatorId)> {
         state.display()
     );
     let lock = WriterLock::acquire(state)?;
-    let coordinator_id = CoordinatorId::read(state)?.with_context(|| {
+    let coordinator_id = CoordinatorId::open_and_upgrade(&lock)?.with_context(|| {
         format!(
             "{} has no coordinator-id. A coordinator writes it at its first start, and `beep-boop failover join` writes it into a standby",
             state.display()
@@ -790,6 +791,7 @@ pub(crate) async fn post_released(
 
 /// Inspect a consistent copy without an authority session, an epoch claim or a writer lock.
 pub fn inspect_state(state: &Path, script: &Path) -> Result<Inspected> {
+    CoordinatorId::ensure_readable(state)?;
     let super::InspectionReport {
         tools,
         deliveries,
@@ -797,7 +799,8 @@ pub fn inspect_state(state: &Path, script: &Path) -> Result<Inspected> {
         recovery,
     } = super::script::inspect(script, state)?;
     ensure!(
-        recovery.reader_version == 1 && recovery.versions.application == env!("CARGO_PKG_VERSION"),
+        recovery.reader_version == crate::store_reader::READER_VERSION
+            && recovery.versions.application == env!("CARGO_PKG_VERSION"),
         "Incompatible recovery reader or application version"
     );
     Ok(Inspected {

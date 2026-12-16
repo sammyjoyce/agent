@@ -434,6 +434,7 @@ pub enum AuthorityRefusal {
     NotCaughtUp,
     /// The checkpoint is behind the current one or beyond the head.
     CheckpointOutOfRange,
+    UnsupportedReader,
 }
 
 /// The authority's answer to a command. A refusal carries the record, so the
@@ -454,6 +455,10 @@ pub enum AuthorityReply {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityRecord {
+    /// Below this floor (absent means `LEGACY_READER`), commands get `UnsupportedReader`, or `Fenced` for append and confirm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub minimum_reader: Option<u32>,
     pub state: AuthorityState,
     pub checkpoint: CheckpointRecord,
 }
@@ -929,7 +934,7 @@ mod tests {
                 "at": 1,
                 "epoch": 1,
                 "digest": "ab".repeat(32),
-                "versions": { "application": "0.1.0", "pi_durable": "1.4.0", "chord": "1.4.0" },
+                "versions": { "application": crate::store_reader::LEGACY_APPLICATION_VERSION, "pi_durable": "1.4.0", "chord": "1.4.0" },
                 "files": [],
                 "removed": [],
             });

@@ -2,7 +2,8 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { AuthorityStorageFull, AuthorityUnreachable, type AuthorityLink } from "./authority-link.js";
 export { AuthorityStorageFull } from "./authority-link.js";
-import { parseAuthorityRecord, parseAuthorityReply, parseLogPage } from "./authority-wire.js";
+import { authorityPath, parseAuthorityRecord, parseAuthorityReply, parseLogPage } from "./authority-wire.js";
+import { READER_VERSION } from "../generated/failover-operator.js";
 import type { AuthorityCommand } from "../generated/AuthorityCommand.js";
 import type { AuthorityRecord } from "../generated/AuthorityRecord.js";
 import type { AuthorityReply } from "../generated/AuthorityReply.js";
@@ -46,7 +47,7 @@ export class AuthorityClient implements AuthorityLink {
   private readonly signal: AbortSignal | undefined;
 
   constructor({ url, coordinatorId, token, timeoutMs = 30_000, signal }: AuthorityClientOptions) {
-    this.base = `${url.replace(/\/+$/, "")}/v1/coordinators/${coordinatorId}`;
+    this.base = `${url.replace(/\/+$/, "")}${authorityPath(READER_VERSION, coordinatorId)}`;
     this.token = token;
     this.timeoutMs = timeoutMs;
     this.signal = signal;

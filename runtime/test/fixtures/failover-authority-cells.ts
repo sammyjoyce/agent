@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { LEGACY_APPLICATION_VERSION } from "../../src/generated/failover-operator.js";
 import type { AuthorityCommand } from "../../src/generated/AuthorityCommand.js";
 import type { AuthorityRecord } from "../../src/generated/AuthorityRecord.js";
 import type { AuthorityRefusal } from "../../src/generated/AuthorityRefusal.js";
@@ -14,7 +15,7 @@ export const digests = ["a".repeat(64), "b".repeat(64)] as const;
 /** An invented backup manifest. A test stores it as a blob before it enrolls or checkpoints through an authority with a blob store. */
 export const manifestBytes = Buffer.from(JSON.stringify({ invented: "backup manifest", files: [] }));
 export const manifest = createHash("sha256").update(manifestBytes).digest("hex");
-export const versions = { application: "0.1.0", pi_durable: "1.4.0", chord: "1.4.0" };
+export const versions = { application: LEGACY_APPLICATION_VERSION, pi_durable: "1.4.0", chord: "1.4.0" };
 
 /** An entry with the digest of its fields, which the Worker requires of every append. */
 export const digested = (fields: Omit<LogEntry, "digest">): LogEntry => ({ ...fields, digest: logEntryDigest(fields) });

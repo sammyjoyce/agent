@@ -11,9 +11,29 @@ import type { LoggedBatch } from "../generated/LoggedBatch.js";
 import type { LogPage } from "../generated/LogPage.js";
 import type { StopEvidence } from "../generated/StopEvidence.js";
 import type { Versions } from "../generated/Versions.js";
+import { LEGACY_READER, READER_VERSION } from "../generated/failover-operator.js";
 import { REPLICATED_FILE_ROOTS } from "../generated/replicated-file-roots.js";
 
 export const COMMAND_BODY_LIMIT_BYTES = 1024 * 1024;
+
+export interface AuthorityPath {
+  readonly reader: number;
+  readonly coordinator: string;
+  readonly resource: string;
+  readonly sha256: string | undefined;
+}
+
+export function authorityPath(reader: number, coordinator: string): string {
+  return `/v${reader}/coordinators/${coordinator}`;
+}
+
+export function parseAuthorityPath(path: string): AuthorityPath | undefined {
+  const [, version, coordinator, resource, sha256] = /^\/v([1-9]\d*)\/coordinators\/([^/]+)\/(commands|record|log|blobs\/([^/]*))$/.exec(path) ?? [];
+  if (version === undefined || coordinator === undefined || resource === undefined) return undefined;
+  const reader = Number(version);
+  if (reader < LEGACY_READER || reader > READER_VERSION) return undefined;
+  return { reader, coordinator, resource, sha256 };
+}
 
 /** Parses one value of untrusted JSON, or throws an Error that names `path`. */
 export type Field<T> = (value: unknown, path: string) => T;
@@ -125,14 +145,23 @@ const authorityState = tagged<AuthorityState, "kind">("kind", {
 
 const refusals = { not_enrolled: null, enrolled: null, sealed: null, fenced: null, gap: null, conflict: null, missing_blob: null, epoch_moved: null,
   already_owner: null, self_attestation: null, not_sealed: null, not_sealed_holder: null, not_candidate: null, not_caught_up: null,
-  checkpoint_out_of_range: null } satisfies Record<AuthorityRefusal, null>;
+  checkpoint_out_of_range: null, unsupported_reader: null } satisfies Record<AuthorityRefusal, null>;
 
 const authorityReply = tagged<AuthorityReply, "result">("result", {
   accepted: { state: authorityState },
   refused: { reason: oneOf(...Object.keys(refusals) as AuthorityRefusal[]), state: nullable(authorityState) },
 });
 
-const authorityRecord = object<AuthorityRecord>({ state: authorityState, checkpoint: checkpointRecord });
+const recordFields = { state: authorityState, checkpoint: checkpointRecord };
+const authorityRecord: Field<AuthorityRecord> = (value, path) => {
+  const fields = members(value, path);
+  if (!fields.has("minimum_reader")) return readFields(fields, recordFields, path);
+  const record = readFields(fields, { ...recordFields, minimum_reader: counter }, path);
+  if (record.minimum_reader < LEGACY_READER || record.minimum_reader > READER_VERSION) {
+    invalid(join(path, "minimum_reader"), `requires reader ${record.minimum_reader}, this build supports ${READER_VERSION}`);
+  }
+  return record;
+};
 
 const logPage = object<LogPage>({ record: authorityRecord, entries: list(logEntry) });
 

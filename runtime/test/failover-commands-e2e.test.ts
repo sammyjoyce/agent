@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readCoordinatorId } from "../src/failover/state-directory.js";
+import { LEGACY_APPLICATION_VERSION, MINIMUM_READER_PREFIX, READER_VERSION } from "../src/generated/failover-operator.js";
 import type { CheckpointManifest } from "../src/generated/CheckpointManifest.js";
 import { OWNER_FENCED_EXIT } from "../src/generated/owner-fenced-exit.js";
 import { blobs, startFaultProxy } from "./fixtures/failover-fault-proxy.js";
@@ -24,7 +26,7 @@ test("the failover commands enroll an owner and keep a standby of it", { timeout
     assert.equal(enrolled.checkpoint.through, 0);
     assert.ok(enrolled.uploaded !== null && enrolled.uploaded.files >= 3, JSON.stringify(enrolled));
     const record = await owner.record();
-    assert.deepEqual(record, { state: { kind: "active", epoch: 1, holder: OWNER, head: 0 }, checkpoint: enrolled.checkpoint });
+    assert.deepEqual(record, { minimum_reader: READER_VERSION, state: { kind: "active", epoch: 1, holder: OWNER, head: 0 }, checkpoint: enrolled.checkpoint });
     const { beep_boop_failover: stamped, ...rest } = tables(owner.state);
     assert.deepEqual(stamped, [JSON.stringify({ singleton: 1, position: 0 })]);
     assert.deepEqual(rest, before, "enrollment changes nothing else in the session database");
@@ -43,6 +45,36 @@ test("the failover commands enroll an owner and keep a standby of it", { timeout
     assert.match(refused.stderr, new RegExp(`holder ${OWNER} owns it at epoch 1`));
     assert.deepEqual(await owner.record(), record);
     assert.equal(tables(other.state).beep_boop_failover, undefined, "a refused enrollment stamps nothing");
+  });
+
+  await t.test("a mismatched runtime cannot open the store or change the active epoch", async () => {
+    const coordinator = world.coordinator(), owner = await world.host(coordinator, OWNER);
+    await owner.create();
+    await owner.receipt("enroll");
+    const before = await owner.record();
+    const root = join(owner.home, "old-runtime"), runtime = join(root, "dist", "src");
+    await mkdir(runtime, { recursive: true });
+    await writeFile(join(root, "package.json"), JSON.stringify({ name: "beep-boop-runtime", version: LEGACY_APPLICATION_VERSION }));
+    await writeFile(join(runtime, "bridge.js"), "process.exit(0)");
+    const result = await owner.serve({ runtime }).done;
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /Incompatible runtime package/);
+    assert.deepEqual(await owner.record(), before);
+  });
+
+  await t.test("a newer directory blocks startup and promotion before even an existing owner can claim", async () => {
+    const coordinator = world.coordinator(), owner = await world.host(coordinator, OWNER);
+    await owner.create();
+    await owner.receipt("enroll");
+    const before = await owner.record();
+    const future = READER_VERSION + 1;
+    await writeFile(join(owner.state, "coordinator-id"), `${coordinator}${MINIMUM_READER_PREFIX}${future}`);
+    for (const run of [await owner.serve().done, await owner.failover("promote", "--replace-epoch", "1")]) {
+      assert.notEqual(run.code, 0);
+      assert.ok(run.stderr.includes(`requires reader ${future}`), run.stderr);
+    }
+    assert.equal(await exists(join(owner.state, "agent.sock")), false);
+    assert.deepEqual(await owner.record(), before);
   });
 
   await t.test("enroll refuses a directory without a coordinator-id and one whose writer lock is held", async () => {
@@ -74,7 +106,7 @@ test("the failover commands enroll an owner and keep a standby of it", { timeout
     assert.equal(joined.through, 0);
     assert.equal(joined.replaced, null);
     assert.deepEqual(tables(standby.state), atCheckpoint, "the standby's tables equal the owner's at the checkpoint");
-    assert.equal(await readFile(join(standby.state, "coordinator-id"), "utf8"), coordinator);
+    assert.equal(await readCoordinatorId(standby.state), coordinator);
     assert.equal(await exists(join(standby.state, "restore-hold.json")), true, "a joined standby is held");
 
     const occupied = await fingerprint(standby.state);

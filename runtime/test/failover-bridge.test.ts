@@ -77,6 +77,17 @@ test("the Pi bridge as a replicated owner, against the Worker on local workerd",
     assert.deepEqual((await filesUnder(directory)).filter((path) => path in left), [], bridge.errors());
   });
 
+  await t.test("an old executable cannot start this bridge on a legacy identity", async (t) => {
+    const directory = await unstampedDirectory(t);
+    await writeFile(join(directory, "coordinator-id"), randomUUID());
+    const bridge = await startBridge(t, { directory });
+    bridge.send(1, { type: "status" });
+    bridge.child.stdin.end();
+    assert.notEqual((await bridge.exited()).code, 0);
+    assert.match(bridge.errors(), /matching executable/);
+    assert.equal((await filesUnder(directory)).includes("session.sqlite"), false);
+  });
+
   await t.test("without a session the bridge asks the authority nothing and keeps no replication position", async (t) => {
     const coordinator = await failoverCoordinator(t), directory = await unstampedDirectory(t);
     const bridge = await startBridge(t, { directory, queue: { "fixture-local": [{ text: "The local owner answered." }] } });

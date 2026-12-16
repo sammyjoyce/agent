@@ -1581,7 +1581,9 @@ mod tests {
         let service = Running::start().await;
         let identity = format!(
             "{{\"type\":\"identity\",\"coordinator_id\":\"{}\"}}\n",
-            fs::read_to_string(service.directory.path().join("coordinator-id")).unwrap()
+            crate::coordinator_id::CoordinatorId::read(service.directory.path())
+                .unwrap()
+                .unwrap()
         );
         let observe = || {
             native(Observe {
@@ -2990,7 +2992,8 @@ mod tests {
     }
 
     fn runtime_coordinator_id(state: &std::path::Path) -> String {
-        crate::coordinator_id::CoordinatorId::load_or_mint(state)
+        crate::coordinator_id::CoordinatorId::read(state)
+            .unwrap()
             .unwrap()
             .to_string()
     }

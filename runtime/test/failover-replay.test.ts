@@ -329,6 +329,13 @@ for (const [name, connect] of Object.entries(authorities)) {
     }
   });
 
+  test(`${name}: a newer application cannot advance the replica`, async t => {
+    const link = await connect(), epoch = await enroll(link), standby = await stateDirectory(t);
+    await appendStamped(link, epoch, 1, { application: "99.0.0" });
+    await assert.rejects(follow(standby, link), /application/);
+    assert.equal(await position(standby), 0);
+  });
+
   test(`${name}: an entry that does not match its digest is refused`, async (t) => {
     const link = await connect(), epoch = await enroll(link), directory = await stateDirectory(t), standby = await stateDirectory(t);
     const owner = await openOwner(directory, link, { epoch });

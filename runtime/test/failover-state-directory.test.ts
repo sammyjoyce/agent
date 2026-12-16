@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily } from "@earendil-works/pi-durable";
+import { LEGACY_APPLICATION_VERSION } from "../src/generated/failover-operator.js";
 import { storeCheckpoint } from "../src/failover/checkpoint-store.js";
 import { sha256Hex } from "../src/failover/log-entry.js";
 import { unfinishedEffects } from "../src/failover/inspect.js";
@@ -62,6 +63,8 @@ test("promotion rechecks the checkpoint and complete prefix even after catch-up"
   const original = link.entries.get(1);
   assert.ok(original?.batch && link.entries.size >= 2);
   const good = await verifyStandby(link, directory);
+  link.entries.set(1, digested({ ...original, versions: { ...original.versions, application: LEGACY_APPLICATION_VERSION } }));
+  assert.deepEqual(await verifyStandby(link, directory), good);
   link.entries.delete(1);
   await assert.rejects(verifyStandby(link, directory), /expected position 1/);
   link.entries.set(1, { ...original, digest: "0".repeat(64) });

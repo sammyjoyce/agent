@@ -18,10 +18,10 @@ test("coordinator startup fails fast when the authority database is full, and re
   await owner.create();
   const enrolled = await owner.receipt<EnrolledReceipt>("enroll");
 
-  const installed = { ...await versions(), application: "x".repeat(4096) };
+  const installed = await versions();
   let head = (await owner.authorityState()).head;
   let filled = false;
-  for (let index = 0; index < 100; index += 1) {
+  for (let index = 0; index < 512; index += 1) {
     const body = { at: head + 1, epoch: enrolled.epoch, versions: installed, files: [], removed: [], batch: null };
     const entry = { ...body, digest: logEntryDigest(body) };
     try {
@@ -35,21 +35,6 @@ test("coordinator startup fails fast when the authority database is full, and re
     }
   }
   assert.equal(filled, true, "the local authority must reach its database size ceiling");
-  // Fill any remaining space on the last allocated SQLite page with small entries so
-  // even the coordinator's first small startup commit exceeds the ceiling.
-  const small = await versions();
-  for (let index = 0; index < 100; index += 1) {
-    const body = { at: head + 1, epoch: enrolled.epoch, versions: small, files: [], removed: [], batch: null };
-    const entry = { ...body, digest: logEntryDigest(body) };
-    try {
-      const reply = await owner.link.command({ op: "append", holder: OWNER, entry });
-      assert.equal(reply.result, "accepted", JSON.stringify(reply));
-      head = entry.at;
-    } catch (error) {
-      assert.ok(error instanceof AuthorityStorageFull, String(error));
-      break;
-    }
-  }
 
   // Changing instructions forces a startup commit during environment_configure before agent.sock binds.
   await writeFile(join(owner.home, "AGENTS.md"), "Use only invented test data. Updated for startup commit.\n");

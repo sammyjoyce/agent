@@ -10,7 +10,8 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { AuthorityClient, AuthorityDenied, AuthorityProtocolError, AuthorityRejected, AuthorityStorageFull } from "../src/failover/authority-client.js";
 import { AuthorityUnreachable, repeatUntilAnswered } from "../src/failover/authority-link.js";
 import { CoordinatorAuthority } from "../src/failover/authority-worker.js";
-import { commandHolder } from "../src/failover/authority-wire.js";
+import { authorityPath, commandHolder, parseAuthorityReply } from "../src/failover/authority-wire.js";
+import { LEGACY_READER, READER_VERSION } from "../src/generated/failover-operator.js";
 import type { AuthorityCommand } from "../src/generated/AuthorityCommand.js";
 import type { AuthorityReply } from "../src/generated/AuthorityReply.js";
 import type { LogEntry } from "../src/generated/LogEntry.js";
@@ -81,7 +82,7 @@ test("the authority Worker on local workerd", { timeout: 180_000 }, async (t) =>
       const coordinator = await fresh();
       if (setup !== undefined) {
         await play(coordinator, setup);
-        assert.deepEqual(await link(coordinator).record(), { state: cellStates[setups.indexOf(setup)], checkpoint: cellCheckpoint });
+        assert.deepEqual(await link(coordinator).record(), { minimum_reader: READER_VERSION, state: cellStates[setups.indexOf(setup)], checkpoint: cellCheckpoint });
         assert.deepEqual(await logDigests(coordinator), cellLog);
       }
       return outcome(await link(coordinator, caller).command(cellCommand(name, caller)));
@@ -97,11 +98,36 @@ test("the authority Worker on local workerd", { timeout: 180_000 }, async (t) =>
     assert.deepEqual(observed, cells);
   });
 
+  await t.test("the old owner can release, but cannot claim, seal or activate after a reader upgrade", async () => {
+    const coordinator = await fresh();
+    const legacy = async (command: AuthorityCommand) => {
+      const response = await fetch(`${authority.url}${authorityPath(LEGACY_READER, coordinator)}/commands`, {
+        method: "POST", headers: { authorization: `Bearer ${token(coordinator, commandHolder(command))}` }, body: JSON.stringify(command),
+      });
+      assert.equal(response.status, 200);
+      return parseAuthorityReply(await response.json());
+    };
+    assert.equal((await legacy(enroll)).result, "accepted");
+    const candidate = link(coordinator, standbyHolder);
+    await candidate.command({ op: "promote", candidate: standbyHolder, expected_epoch: 1, attestation: null });
+    assert.equal((await candidate.record())?.minimum_reader, undefined);
+    assert.equal((await legacy({ op: "release", holder: primaryHolder, epoch: 1, evidence: "released" })).result, "accepted");
+    const activate = { op: "activate", candidate: standbyHolder, applied: 0 } as const;
+    assert.equal((await candidate.command(activate)).result, "accepted");
+    const record = await candidate.record();
+    assert.equal(record?.minimum_reader, READER_VERSION);
+    for (const command of [activate, { op: "claim", holder: standbyHolder, expected_epoch: 2 },
+      { op: "promote", candidate: primaryHolder, expected_epoch: 2, attestation: "The old owner stopped" }] as const) {
+      assert.deepEqual(await legacy(command), { result: "refused", reason: "unsupported_reader", state: record.state });
+    }
+    assert.deepEqual(await candidate.record(), record);
+  });
+
   await t.test("the rules' scripted sequences end in the same record and log", async () => {
     for (const [name, sequence] of Object.entries(scriptedSequences)) {
       const coordinator = await fresh();
       await play(coordinator, sequence.steps);
-      assert.deepEqual(await link(coordinator).record(), sequence.record, name);
+      assert.deepEqual(await link(coordinator).record(), sequence.record && { ...sequence.record, minimum_reader: READER_VERSION }, name);
       if (sequence.record === undefined) await assert.rejects(link(coordinator).log(0, 64), status(404, AuthorityRejected), name);
       else assert.deepEqual(await logDigests(coordinator), sequence.log, name);
     }
@@ -202,7 +228,7 @@ test("the authority Worker on local workerd", { timeout: 180_000 }, async (t) =>
     const claimed = sha256(Buffer.from("invented original"));
     await assert.rejects(link(coordinator).putBlob(claimed, Buffer.from("invented substitute")), status(422, AuthorityRejected));
     await assert.rejects(link(coordinator).getBlob(claimed), status(404, AuthorityRejected));
-    const probe = (sha: string) => fetch(`${authority.url}/v1/coordinators/${coordinator}/blobs/${sha}`,
+    const probe = (sha: string) => fetch(`${authority.url}${authorityPath(LEGACY_READER, coordinator)}/blobs/${sha}`,
       { method: "HEAD", headers: { authorization: `Bearer ${token(coordinator, primaryHolder)}` } });
     assert.equal((await probe(sha256(large))).status, 200);
     assert.equal((await probe(claimed)).status, 404);
@@ -228,7 +254,7 @@ test("the authority Worker on local workerd", { timeout: 180_000 }, async (t) =>
     assert.equal(await link(second).record(), undefined);
     await assert.rejects(link(second).getBlob(sha256(bytes)), status(404, AuthorityRejected));
     await play(second, [[{ op: "enroll", holder: standbyHolder, checkpoint: { through: 0, manifest } }, "accepted"]]);
-    assert.deepEqual(await link(first).record(), { state: { kind: "active", epoch: 1, holder: primaryHolder, head: 1 }, checkpoint: { through: 0, manifest } });
+    assert.deepEqual(await link(first).record(), { minimum_reader: READER_VERSION, state: { kind: "active", epoch: 1, holder: primaryHolder, head: 1 }, checkpoint: { through: 0, manifest } });
     const borrowed = new AuthorityClient({ url: authority.url, coordinatorId: second, token: token(first, primaryHolder) });
     await assert.rejects(borrowed.record(), status(401, AuthorityDenied));
     await assert.rejects(borrowed.command({ op: "claim", holder: primaryHolder, expected_epoch: 1 }), status(401, AuthorityDenied));
@@ -236,7 +262,7 @@ test("the authority Worker on local workerd", { timeout: 180_000 }, async (t) =>
 
   await t.test("credentials: tokens are checked, holders run only their own commands, and read-only reads only the record", async () => {
     const coordinator = readOnlyCoordinator;
-    const anonymous = await fetch(`${authority.url}/v1/coordinators/${coordinator}/record`);
+    const anonymous = await fetch(`${authority.url}${authorityPath(LEGACY_READER, coordinator)}/record`);
     assert.equal(anonymous.status, 401);
     assert.equal(typeof (await anonymous.json() as { error: unknown }).error, "string");
     const wrong = new AuthorityClient({ url: authority.url, coordinatorId: coordinator, token: "invented-wrong-token" });
@@ -283,9 +309,11 @@ test("the authority Worker on local workerd", { timeout: 180_000 }, async (t) =>
       assert.equal(typeof error, "string", path);
       return String(error);
     };
-    const base = `/v1/coordinators/${coordinator}`;
-    await refusal("/v1/coordinators/not-a-uuid/record");
-    await refusal("/v1/coordinators/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/record");
+    const base = authorityPath(LEGACY_READER, coordinator);
+    await refusal(`${authorityPath(READER_VERSION + 1, coordinator)}/record`);
+    await refusal("/not-an-authority-path");
+    await refusal(`${authorityPath(LEGACY_READER, "not-a-uuid")}/record`);
+    await refusal(`${authorityPath(LEGACY_READER, "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE")}/record`);
     await refusal(`${base}/blobs/not-a-digest`);
     await refusal(`${base}/log?after=-1&limit=5`);
     await refusal(`${base}/log?after=0`);

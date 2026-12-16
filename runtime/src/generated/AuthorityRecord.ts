@@ -5,4 +5,8 @@ import type { CheckpointRecord } from "./CheckpointRecord.js";
 /**
  * What the authority holds for one enrolled coordinator, besides the log entries.
  */
-export type AuthorityRecord = { state: AuthorityState, checkpoint: CheckpointRecord, };
+export type AuthorityRecord = {
+/**
+ * Below this floor (absent means `LEGACY_READER`), commands get `UnsupportedReader`, or `Fenced` for append and confirm.
+ */
+minimum_reader?: number, state: AuthorityState, checkpoint: CheckpointRecord, };

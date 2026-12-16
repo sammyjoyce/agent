@@ -7,6 +7,7 @@ import type { BatchBody } from "../generated/BatchBody.js";
 import type { FileRecord } from "../generated/FileRecord.js";
 import type { LogEntry } from "../generated/LogEntry.js";
 import type { Versions } from "../generated/Versions.js";
+import { LEGACY_APPLICATION_VERSION } from "../generated/failover-operator.js";
 import type { AuthorityLink } from "./authority-link.js";
 import { commitLoggedBatch, logEntryDigest, parseBatch, replays, sha256Hex, versions } from "./log-entry.js";
 import type { ScopedDatabase } from "./scoped-database.js";
@@ -70,6 +71,9 @@ export async function followLog(follower: LogFollower, storage: SqliteStorage): 
 
 export function verifyLogEntry(installed: Versions, entry: LogEntry): void {
   const { at, versions: written } = entry;
+  if (written.application !== installed.application && written.application !== LEGACY_APPLICATION_VERSION) {
+    throw new Error(`Incompatible application ${written.application} at log position ${at}`);
+  }
   if (!replays(installed, written)) {
     throw new Error(`Log entry ${at} was written by Pi Durable ${written.pi_durable} and Chord ${written.chord}, and this host runs Pi Durable ${installed.pi_durable} and Chord ${installed.chord}`);
   }

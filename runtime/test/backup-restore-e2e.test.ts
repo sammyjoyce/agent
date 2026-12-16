@@ -8,12 +8,14 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { readCoordinatorId } from "../src/failover/state-directory.js";
 import { AttachmentStore } from "../src/attachments.js";
 import { FeedbackStore } from "../src/feedback.js";
 import { HistoryStore } from "../src/history.js";
 import { protocolLines, validEvent } from "../src/protocol.js";
 import { ResourceStore } from "../src/resources.js";
 import { runScheduled } from "../src/scheduled.js";
+import { BACKUP_FORMAT } from "../src/generated/failover-operator.js";
 import type { AttachmentRef } from "../src/generated/AttachmentRef.js";
 import type { HistoryItem } from "../src/generated/HistoryItem.js";
 import type { HostCommand } from "../src/generated/HostCommand.js";
@@ -267,7 +269,7 @@ test("an offline backup restores into a new directory that the production coordi
     const chatGptShown = baseline.chatGpt.flatMap((event) => event.type === "history" ? event.messages.map((message) => `${message.role}: ${message.text}`) : []);
     assert.deepEqual(chatGptShown, ["notice: 1 other version of this message is retained as evidence and not shown.", "user: Plan a picnic for eight",
       "assistant: A plan for eight."], "the original store shows the ChatGPT conversation's selected branch and counts the retained one");
-    const coordinatorId = await readFile(join(original, "coordinator-id"), "utf8");
+    const coordinatorId = await readCoordinatorId(original);
 
     refused(await cli(["--state-dir", original, "backup", "create", archive]), /Another agent process owns this state directory/, "backup of a live coordinator");
     assert.equal(await exists(archive), false, "a refused backup publishes nothing");
@@ -314,7 +316,7 @@ test("an offline backup restores into a new directory that the production coordi
     }
     const manifest = JSON.parse(await readFile(join(archive, "manifest.json"), "utf8")) as { format: number; coordinator_id: string;
       database_integrity: string; sqlite_schema_version: number; files: { path: string; kind: string; size: number; sha256: string }[] };
-    assert.equal(manifest.format, 1); assert.equal(manifest.coordinator_id, coordinatorId); assert.equal(manifest.database_integrity, "ok");
+    assert.equal(manifest.format, BACKUP_FORMAT); assert.equal(manifest.coordinator_id, coordinatorId); assert.equal(manifest.database_integrity, "ok");
     assert.ok(manifest.sqlite_schema_version >= 1);
     assert.deepEqual([...new Set(manifest.files.map((file) => file.kind))].sort(),
       ["attachment", "coordinator_id", "database", "feedback", "history_asset"]);
@@ -403,7 +405,7 @@ test("an offline backup restores into a new directory that the production coordi
     assert.equal(restore.code, 0, restore.stderr);
     assert.match(restore.stdout, new RegExp(coordinatorId)); assert.match(restore.stdout, /backup release/);
     assert.equal((await stat(restored)).mode & 0o777, 0o700);
-    assert.equal(await readFile(join(restored, "coordinator-id"), "utf8"), coordinatorId, "restore keeps the coordinator identity");
+    assert.equal(await readCoordinatorId(restored), coordinatorId, "restore keeps the coordinator identity");
     for (const absent of ["auth.json", "search.sqlite", "diagnostics", "invented-unknown.txt", "writer.lock", "agent.sock"]) {
       assert.equal(await exists(join(restored, absent)), false, `${absent} is not restored`);
     }

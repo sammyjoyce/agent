@@ -9,6 +9,7 @@ import { StringDecoder } from "node:string_decoder";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { readCoordinatorId } from "../src/failover/state-directory.js";
 import type { NativeRequest } from "../src/generated/NativeRequest.js";
 import { protocolLines } from "../src/protocol.js";
 
@@ -349,7 +350,7 @@ test("two production coordinators behind recording proxies", { timeout: 300_000 
       t.signal.throwIfAborted();
       await sleep(10);
     }
-    return { name, socket, id: await readFile(join(state, "coordinator-id"), "utf8") };
+    return { name, socket, id: await readCoordinatorId(state) };
   }
   try {
     await mkdir(bin, { mode: 0o700 });

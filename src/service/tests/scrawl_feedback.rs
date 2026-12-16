@@ -35,7 +35,10 @@ impl Running {
     }
 
     fn coordinator_id(&self) -> String {
-        fs::read_to_string(self.directory.path().join("coordinator-id")).unwrap()
+        crate::coordinator_id::CoordinatorId::read(self.directory.path())
+            .unwrap()
+            .unwrap()
+            .to_string()
     }
 
     fn delivered(&self) -> Vec<Value> {

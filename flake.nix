@@ -28,6 +28,7 @@
         url = "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/370f27d7550e0def9b39c1f16d3fbaa13aa67728/Qwen3-Embedding-0.6B-Q8_0.gguf";
         hash = "sha256-BlB8e0JohGnE5ymLCh4W3v8GyvKRzwpbJ4wwgknD5Dk=";
       };
+      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
       runtimeFiles = pkgs.lib.fileset.unions [
         ./runtime/src
         ./runtime/scripts
@@ -37,7 +38,7 @@
       ];
       runtime = pkgs.buildNpmPackage {
         pname = "beep-boop-runtime";
-        version = "0.1.0";
+        version = assert (builtins.fromJSON (builtins.readFile ./runtime/package.json)).version == version; version;
         src = pkgs.lib.fileset.toSource {
           root = ./runtime;
           fileset = runtimeFiles;
@@ -70,7 +71,7 @@
       });
       cli = pkgs.rustPlatform.buildRustPackage {
         pname = "beep-boop";
-        version = "0.1.0";
+        inherit version;
         src = pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.unions [

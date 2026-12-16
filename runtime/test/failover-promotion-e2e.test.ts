@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { READER_VERSION } from "../src/generated/failover-operator.js";
 import { OWNER_FENCED_EXIT } from "../src/generated/owner-fenced-exit.js";
 import { versions } from "../src/failover/log-entry.js";
 import { NotificationDeliveries } from "../src/notifications.js";
@@ -98,7 +99,7 @@ test("promotion moves ownership to a standby only on stop evidence", { timeout: 
 
     const promoted = await standby.receipt<PromotedReceipt>("promote", "--replace-epoch", String(epoch));
     assert.deepEqual(promoted, { coordinator_id: coordinator, holder: STANDBY, epoch: epoch + 1, sealed_head: head, evidence: { kind: "lock_held" },
-      recovery: { reader_version: 1, versions: await versions(), applied: head, pi_seq: nextPiSequence(owner.state) - 1, uncertain_rex_documents: [],
+      recovery: { reader_version: READER_VERSION, versions: await versions(), applied: head, pi_seq: nextPiSequence(owner.state) - 1, uncertain_rex_documents: [],
         coding: { assignments: 0, claims: 0, operations: 0, holds: [] } },
       coding_quarantined: true, missing_credentials: ["auth.json", "[apns]"], unfinished_tools: [], unfinished_deliveries: [], unreadable: [] });
     assert.deepEqual(await owner.authorityState(), { kind: "active", epoch: epoch + 1, holder: STANDBY, head });
@@ -135,7 +136,7 @@ test("promotion moves ownership to a standby only on stop evidence", { timeout: 
 
     const promoted = await standby.receipt<PromotedReceipt>("promote", "--replace-epoch", String(epoch), "--old-owner-stopped", STATEMENT);
     assert.deepEqual(promoted, { coordinator_id: coordinator, holder: STANDBY, epoch: epoch + 1, sealed_head: head,
-      recovery: { reader_version: 1, versions: await versions(), applied: head, pi_seq: nextPiSequence(owner.state) - 1, uncertain_rex_documents: [],
+      recovery: { reader_version: READER_VERSION, versions: await versions(), applied: head, pi_seq: nextPiSequence(owner.state) - 1, uncertain_rex_documents: [],
         coding: { assignments: 0, claims: 0, operations: 0, holds: [] } },
       coding_quarantined: true, evidence: { kind: "operator_attested", statement: STATEMENT }, missing_credentials: ["[apns]"],
       unfinished_tools: [{ conversation_id: "1", tool: "hold", call_id: callId, replay_safe: false }],

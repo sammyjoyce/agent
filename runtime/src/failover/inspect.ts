@@ -11,6 +11,7 @@ import type { InspectionReport } from "../generated/InspectionReport.js";
 import type { UnfinishedDelivery } from "../generated/UnfinishedDelivery.js";
 import type { UnfinishedToolCall } from "../generated/UnfinishedToolCall.js";
 import { versions } from "./log-entry.js";
+import { READER_VERSION } from "../generated/failover-operator.js";
 import { appliedPosition, lastPiSequence, readOnly, sessionDatabasePath } from "./state-directory.js";
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -94,7 +95,7 @@ async function inspectCopy(directory: string) {
     for await (const doc of sessionDocuments(storage, "agent.rex.owned")) {
       if (doc.value.uncertain !== null || !Array.isArray(doc.value.pending) || doc.value.pending.length > 0) rex.push(doc.record.id);
     }
-    const recovery = { reader_version: 1, versions: await versions(), applied: appliedPosition(directory) ?? null, pi_seq: lastPiSequence(directory), uncertain_rex_documents: rex,
+    const recovery = { reader_version: READER_VERSION, versions: await versions(), applied: appliedPosition(directory) ?? null, pi_seq: lastPiSequence(directory), uncertain_rex_documents: rex,
       coding: await inspectCoding(storage) };
     return { tools, deliveries, unreadable, recovery };
   } finally { await storage.close(BACKGROUND_CONTEXT); }

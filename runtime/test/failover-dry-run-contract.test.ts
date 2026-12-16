@@ -5,6 +5,7 @@ import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { defineDoc, type Seq, type Storage, type StorageWrite } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { openConversationDatabase } from "../src/conversation-database.js";
+import { APPLICATION_VERSION } from "../src/generated/failover-operator.js";
 import { commitBatch, commitLoggedBatch, versions } from "../src/failover/log-entry.js";
 import { PositionMissing, UnloggedWrite, type EntryApplication } from "../src/failover/scoped-database.js";
 import { note, openPi, openScoped, sessionPath, stamp, stateDirectory, tables, unstampedDirectory } from "./fixtures/failover-state.js";
@@ -45,7 +46,7 @@ test("the dry-run contract was written for the installed Pi Durable and Chord", 
   const installed = await versions();
   assert.equal(installed.pi_durable, "1.10.0", "Pi Durable changed: reread SqliteStorage.commit and rerun this file before trusting the barrier");
   assert.equal(installed.chord, "1.10.0", "Chord changed: reread its transaction contract before trusting the barrier");
-  assert.equal(installed.application, "0.1.0");
+  assert.equal(installed.application, APPLICATION_VERSION);
 });
 
 test("a dry run returns the sequence the commit then assigns, changes no table, and each batch committed on its own is one transaction", async (t) => {

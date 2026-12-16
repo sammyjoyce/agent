@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -24,7 +24,6 @@ use crate::{
 /// Proof that this process may run a coordinator. `Runtime::start` requires
 /// one, and only `acquire` makes one.
 pub struct OwnerClaim {
-    state: PathBuf,
     lock: WriterLock,
     /// Declared after `lock`, so the writer lock is freed first and a release
     /// that takes it finds this share still held until this process is done.
@@ -43,12 +42,8 @@ enum Authority {
 }
 
 impl OwnerClaim {
-    /// Takes `writer.lock`, then the coordinator identity. With a `[failover]`
-    /// section, asks the authority for the next epoch through the runtime's
-    /// helper and never mints an identity. A state directory that holds no
-    /// log position is refused before any epoch is asked for. Without the
-    /// section, a state directory that holds a log position is refused.
     pub fn acquire(state: &Path, script: &Path, failover: Option<&FailoverConfig>) -> Result<Self> {
+        super::check_runtime_package(script)?;
         let Some(failover) = failover else {
             let lock = WriterLock::acquire(state)?;
             refuse_replicated_directory(state)?;
@@ -58,8 +53,7 @@ impl OwnerClaim {
                 .inspect_err(|error| eprintln!("Local effect processes are not tracked: {error:#}"))
                 .ok();
             return Ok(Self {
-                state: state.to_owned(),
-                coordinator_id: CoordinatorId::load_or_mint(state)?,
+                coordinator_id: CoordinatorId::load_or_mint(&lock)?,
                 lock,
                 _effects: effects,
                 authority: Authority::Local,
@@ -69,7 +63,7 @@ impl OwnerClaim {
             "This host's [failover] section has no holder, so it only watches the owner record and is not a coordinator",
         )?;
         let lock = WriterLock::acquire(state)?;
-        let coordinator_id = CoordinatorId::read(state)?.with_context(|| {
+        let coordinator_id = CoordinatorId::open_and_upgrade(&lock)?.with_context(|| {
             format!(
                 "{} has no coordinator-id, and a failover coordinator never mints one. Run `beep-boop failover enroll` to enroll this state directory as a replicated coordinator, or `beep-boop failover join` to make it a standby of an enrolled one",
                 state.display()
@@ -90,7 +84,6 @@ impl OwnerClaim {
         // claim that newer epoch, and fence the coordinator that replaced it.
         match FailoverHelper::locate(script)?.run_holding(&lock, &session, &claim)? {
             FailoverReport::Claimed { epoch, .. } => Ok(Self {
-                state: state.to_owned(),
                 _effects: Some(EffectsLock::share(state)?),
                 lock,
                 coordinator_id,
@@ -134,7 +127,7 @@ impl OwnerClaim {
     }
 
     pub fn state(&self) -> &Path {
-        &self.state
+        &self.lock.state
     }
 
     pub fn coordinator_id(&self) -> CoordinatorId {
