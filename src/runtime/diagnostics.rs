@@ -1433,8 +1433,12 @@ mod tests {
             {
                 continue;
             }
-            for line in fs::read_to_string(path).unwrap().lines() {
-                records.push(serde_json::from_str::<Record>(line).unwrap());
+            let bytes = fs::read(&path).unwrap();
+            for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+                if !line.ends_with(b"\n") && path.ends_with("runtime.jsonl") {
+                    break;
+                }
+                records.push(serde_json::from_slice::<Record>(line).unwrap());
             }
         }
         records.sort_unstable_by_key(|record| record.request_id);

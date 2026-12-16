@@ -246,6 +246,17 @@ test("only an exact, fresh independent observation can finish a managed producer
   assert.equal((await next.parent(parentId)).resolution, undefined);
 });
 
+test("the requesting principal cannot attest to writer quiescence", async t => {
+  const f = await inventory(t);
+  const { observation, resolve } = await verified(f);
+  const independent = observation.observer;
+  observation.observer = (await f.parent(f.parentId)).cause.principal;
+  await assert.rejects(resolve(), /Missing independent writer quiescence/);
+  assert.equal((await f.tasks.get(f.parentId)).state.state, "open");
+  observation.observer = independent;
+  assert.equal(await resolve(), "removalPending");
+});
+
 test("resolution retires a supervisor once, keeps claim conflicts and cannot be reopened by new facts", async t => {
   const f = await inventory(t), { parentId, assignmentId } = f;
   const { resolve } = await verified(f);
@@ -469,7 +480,8 @@ const inventoryDoc = defineDoc<{ resources: { record: ResourceRecord; plan: Clea
   kind: "agent.resources", scope: "session", version: 1, initial: () => ({ resources: [] }), checkpointWhen: () => true,
 });
 
-for (const fault of ["lost", "wrong-receipt", "wrong-proof", "revoked", "expired", "changed-task", "owner-unconfirmed", "closed",
+const sentFaults = ["lost", "wrong-receipt", "wrong-proof", "partial", "refused"] as const;
+for (const fault of [...sentFaults, "revoked", "expired", "changed-task", "owner-unconfirmed", "closed",
   "new-consumer", "changed-identity", "changed-plan"] as const) {
   test("retirement is not repeatable after " + fault, async t => {
     const f = await fixture(t);
@@ -503,6 +515,7 @@ for (const fault of ["lost", "wrong-receipt", "wrong-proof", "revoked", "expired
         assert.ok(result && result.report.type === "collected" && result.report.receipt);
         if (fault === "lost") throw new Error("Lost acknowledgement");
         if (fault === "wrong-receipt") result.report.receipt.worktree_removed = false;
+        if (fault === "partial" || fault === "refused") result.report.receipt.status = fault;
         if (fault === "wrong-proof") result.permissionDigest = codingDigest("unrelated");
         return result;
       } };
@@ -511,7 +524,7 @@ for (const fault of ["lost", "wrong-receipt", "wrong-proof", "revoked", "expired
     if (fault === "lost") await assert.rejects(collect(), /Lost acknowledgement/);
     else await collect();
     assert.equal(invoked, 1);
-    const sent = fault === "lost" || fault === "wrong-receipt" || fault === "wrong-proof";
+    const sent = sentFaults.some(name => name === fault);
     assert.equal(f.trees.has(f.active.id), !sent);
     if (fault === "lost") await assert.rejects(f.release(), /uncertain removal/);
     const next = await f.reopen();
