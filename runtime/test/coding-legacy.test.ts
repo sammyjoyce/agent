@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { CodingError } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain, protectOutside } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain, protectOutside } from "../src/coding/scopes.js";
 import type { WorktreeAllocation } from "../src/generated/WorktreeAllocation.js";
 import { ResourceStore, createResourceTools } from "../src/resources.js";
 import { TaskError, type HostCall } from "../src/tasks.js";
@@ -52,7 +52,7 @@ async function fixture(t: TestContext, reopen?: string) {
     return { type: "spawned", binding };
   };
   const ordinary = () => tasks.create({ title: "Calendar", outcome: "Review the invitation" });
-  const drain = () => beginCodingDrain(tasks, authority, alias);
+  const drain = () => beginFenceDrain(tasks, authority, alias);
   const finish = (value: Awaited<ReturnType<typeof drain>>) => completeCodingDrain(tasks, authority, value,
     { token: value.token, inventoryRef: "fixture", observedAt: Date.now(), quiescent: true });
   async function tool(id: string) {

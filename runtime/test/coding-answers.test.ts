@@ -16,7 +16,7 @@ import { actAnswer, type AnswerAccess } from "../src/coding/answers.js";
 import { controlCoding, offerCodingDecision, readCodingWork, recordLegacyResolution, respondCodingDecision } from "../src/coding/decisions.js";
 import { assignmentIn, codingClaims, codingDigest, CodingError, codingOperations, parseCoding, piTaskId } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingDecisionOffer } from "../src/generated/CodingDecisionOffer.js";
@@ -46,7 +46,7 @@ async function fixture(t: TestContext) {
   const input = request("answer", "base");
   input.cause.origin = "chat";
   const scopes = changeScopes(input, change);
-  const drain = await beginCodingDrain(app.tasks, app.authority, scopes);
+  const drain = await beginFenceDrain(app.tasks, app.authority, scopes);
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "fixture", quiescent: true, observedAt: Date.now() });
   const lead = await admitChange(app.tasks, app.authority, input, change);
   assert.equal(lead.type, "created");
@@ -336,7 +336,7 @@ test("a draining scope or a draining attempt cannot prepare", async t => {
   await f.app.session.commit(async tx => { (await assignmentIn(tx, f.offer.assignmentId)).drainingAttemptRefs.push(producer.attempt); }, context);
   await run(access);
   await f.app.session.commit(async tx => { (await assignmentIn(tx, f.offer.assignmentId)).drainingAttemptRefs = []; }, context);
-  await beginCodingDrain(f.app.tasks, f.app.authority, f.scopes);
+  await beginFenceDrain(f.app.tasks, f.app.authority, f.scopes);
   await run(access);
   assert.deepEqual(events, []);
   assert.deepEqual((await f.operation()).ordinals, []);
@@ -388,7 +388,7 @@ for (const fault of ["revoked", "expired", "offer", "target", "pause", "stop", "
         case "offer": f.offer.nativeRequestId = "different"; break;
         case "target": c.target.head = "c".repeat(40); break;
         case "pause": case "stop": await c.control(fault); break;
-        case "drain": await beginCodingDrain(f.app.tasks, f.app.authority, f.scopes); break;
+        case "drain": await beginFenceDrain(f.app.tasks, f.app.authority, f.scopes); break;
         case "superseded": await offerCodingDecision(f.app.tasks, f.access(), { ...f.offer, version: 2 }); break;
         default: fault satisfies never;
       }

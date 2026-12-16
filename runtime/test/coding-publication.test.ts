@@ -10,7 +10,7 @@ import { recordCodingFact } from "../src/coding/facts.js";
 import { stagePublication, type PublisherAccess } from "../src/coding/publisher.js";
 import { codingDigest, CodingError, codingOperations } from "../src/coding/records.js";
 import { releaseCodingScope } from "../src/coding/release.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingProof } from "../src/generated/CodingProof.js";
 import type { CodingPublication } from "../src/generated/CodingPublication.js";
@@ -43,7 +43,7 @@ async function fixture(t: TestContext, action: CodingPublication["action"]["type
   const member = input.assignments[0]; assert.ok(member);
   member.subject = head;
   for (const scope of member.scopes) if (scope.type === "repository") scope.pulls = change.pullNumber ? [change.pullNumber] : [];
-  const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+  const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "fixture", quiescent: true, observedAt: Date.now() });
   const lead = await admitChange(app.tasks, app.authority, input, change);
   assert.equal(lead.type, "created");

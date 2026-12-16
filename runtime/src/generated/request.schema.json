@@ -829,6 +829,35 @@
         {
           "type": "object",
           "properties": {
+            "action": {
+              "$ref": "#/$defs/CodingOperatorAction"
+            },
+            "coordinator": {
+              "type": "string"
+            },
+            "epoch": {
+              "type": "string"
+            },
+            "lane": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "operate"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "coordinator",
+            "lane",
+            "epoch",
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "coordinator": {
               "type": "string"
             },
@@ -1080,6 +1109,110 @@
         "queued"
       ]
     },
+    "CodingOperatorAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "disable"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "enable"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "requestIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "type": {
+              "type": "string",
+              "const": "beginDrain"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "requestIds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inventory": {
+              "$ref": "#/$defs/CodingScopeInventory"
+            },
+            "requestIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "type": {
+              "type": "string",
+              "const": "completeDrain"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "requestIds",
+            "inventory"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inventory": {
+              "$ref": "#/$defs/CodingScopeInventory"
+            },
+            "requestIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "type": {
+              "type": "string",
+              "const": "release"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "requestIds",
+            "inventory"
+          ]
+        }
+      ]
+    },
     "CodingProfile": {
       "type": "string",
       "enum": [
@@ -1129,6 +1262,35 @@
         "endpoint",
         "connection_id",
         "coordinator_id"
+      ]
+    },
+    "CodingScopeInventory": {
+      "type": "object",
+      "properties": {
+        "inventoryRef": {
+          "type": "string"
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "quiescent": {
+          "type": "boolean"
+        },
+        "since": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "token": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "token",
+        "since",
+        "observedAt",
+        "inventoryRef",
+        "quiescent"
       ]
     },
     "ContextMatch": {

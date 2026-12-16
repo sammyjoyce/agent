@@ -13,7 +13,7 @@ import { assignmentIn, codingClaims, codingDigest, CodingError, codingOpen, piTa
 import { codingDeliveryStatus } from "../src/coding/resolution.js";
 import { RetirementAccess, type RetirementHost, type RetirementRoute } from "../src/coding/retirement.js";
 import { releaseCodingScope } from "../src/coding/release.js";
-import { beginCodingDrain, completeCodingDrain, protectOutside, reserveLegacy } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain, protectOutside, reserveLegacy } from "../src/coding/scopes.js";
 import type { CleanupPlan } from "../src/generated/CleanupPlan.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingResourceDisposition } from "../src/generated/CodingResourceDisposition.js";
@@ -58,7 +58,7 @@ async function inventory(t: TestContext, ready?: (signal: AbortSignal) => Promis
   const app = await database(t, ready);
   const input = request("retirement", "base");
   input.outcome = "Verify the isolated worktree inventory against the saved resources";
-  const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+  const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
   const prior = await app.resources.list();
   assert.equal(prior.length, 0);
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, quiescent: true,
@@ -85,7 +85,7 @@ async function inventory(t: TestContext, ready?: (signal: AbortSignal) => Promis
 test("rollback needs a fresh managed inventory and refuses outside reservations", async t => {
   const f = await database(t);
   const scopes = spec("base").scopes;
-  const drain = await beginCodingDrain(f.tasks, f.authority, scopes);
+  const drain = await beginFenceDrain(f.tasks, f.authority, scopes);
   const proof = { token: drain.token, inventoryRef: "first", observedAt: Date.now(), quiescent: true } as const;
   const release = (patch: Partial<typeof proof> = {}) => releaseCodingScope(f.tasks, f.authority, drain, { ...proof, ...patch });
   await assert.rejects(release(), /not managed/);
@@ -100,7 +100,7 @@ test("rollback needs a fresh managed inventory and refuses outside reservations"
 test("rollback checks both directions of the claim index and the whole inventory batch", async t => {
   const f = await database(t);
   const scopes = [...spec("base").scopes, ...spec("other").scopes];
-  const drain = await beginCodingDrain(f.tasks, f.authority, scopes);
+  const drain = await beginFenceDrain(f.tasks, f.authority, scopes);
   const proof = { token: drain.token, observedAt: Date.now(), inventoryRef: "fixture", quiescent: true } as const;
   await completeCodingDrain(f.tasks, f.authority, drain, proof);
   const fresh = { ...proof, inventoryRef: "rollback", observedAt: Date.now() };
@@ -410,7 +410,7 @@ test("a new scope drain fences a reviewed removal even when its independent gran
   const f = await fixture(t);
   await f.plan();
   const member = (await f.parent(f.parentId)).assignments[0]; assert.ok(member);
-  await beginCodingDrain(f.tasks, f.authority, member.spec.scopes);
+  await beginFenceDrain(f.tasks, f.authority, member.spec.scopes);
   await f.resources.collect(host, f.install({ authorizedIn: async () => true }));
   assert.deepEqual(f.trace, ["resource_inspect", "resource_plan_cleanup"]);
   assert.equal(f.trees.size, 2);

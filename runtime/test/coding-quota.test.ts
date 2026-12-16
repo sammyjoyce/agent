@@ -13,7 +13,7 @@ import { checkQuotaIn, claimQuotaProbeIn, coolQuotaIn, quotaKey, recordQuotaUsag
 import type { CodingQuotaPool } from "../src/generated/CodingQuotaPool.js";
 import { codingClaims, codingDigest, CodingError, codingOperations, operationKey, retainOperationIn } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
-import { beginCodingDrain, claimKey, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, claimKey, completeCodingDrain } from "../src/coding/scopes.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import type { CodingDispatch } from "../src/generated/CodingDispatch.js";
 import type { CodingOperation } from "../src/generated/CodingOperation.js";
@@ -68,7 +68,7 @@ async function planned(app: App, id: string, config = pool, reserve = 60) {
   const change = { forge: "example.invalid", baseRepositoryId: id, headRepositoryId: id, baseRef: "main", branch: "feature",
     checkout: "checkout-" + id, pullNumber: 12, head: "a".repeat(40), partition: "private", intent: "repair", evidenceId: id,
     evidenceVersion: "1", state: "open" } as const;
-  const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+  const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: id, observedAt: Date.now(), quiescent: true });
   const result = await admitChange(app.tasks, app.authority, input, change);
   assert.ok(result.type === "created");

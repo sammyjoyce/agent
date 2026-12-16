@@ -10,7 +10,7 @@ import { BackgroundScheduler } from "../src/background.js";
 import { changeScopes } from "../src/coding/admission.js";
 import { CodingIntake } from "../src/coding/intake.js";
 import { assignmentIn, codingDigest, CodingError } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { CoordinatorEnvironment } from "../src/environment.js";
 import { LocalFiles } from "../src/failover/retained-files.js";
 import { FeedbackDispatcher } from "../src/feedback-dispatch.js";
@@ -51,11 +51,26 @@ async function fixture(t: TestContext) {
   const startup: CodingStartup = { lane: lane.lane, epoch: lane.epoch, policy: { coordinator: lane.coordinator, plans: [plan] } };
   const command = { ...lane, type: "request", project: "demo", effect: "repair", head, requestId: "original",
     digest: codingDigest(["agent.coding.plan", 1, plan.origin, input, plan.change]) } as const;
-  const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, plan.change));
+  const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, plan.change));
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, quiescent: true, inventoryRef: "test-only", observedAt: Date.now() });
   const open = () => CodingIntake.install(app.tasks, app.authority, startup);
   return { ...app, registry, directory, plan, startup, command, open, reopen };
 }
+
+test("scope commands require explicit local owner policy, the current lane and an authorized plan", async t => {
+  const app = await fixture(t), ordinary = await app.open();
+  const command = { type: "operate", ...lane, action: { type: "disable" } } as const;
+  await assert.rejects(ordinary.run(owner, command), CodingError);
+  app.startup.policy.localOperator = true;
+  const service = await app.open();
+  await assert.rejects(service.run(peer, command), CodingError);
+  await assert.rejects(service.run(owner, { ...command, epoch: "other" }), CodingError);
+  await assert.rejects(service.run(owner, { ...command, action: { type: "beginDrain", requestIds: ["other"] } }), CodingError);
+  const accepted = await service.run(owner, app.command);
+  assert.ok(accepted.type === "request" && accepted.match.type === "created");
+  app.clock.advance(120_000);
+  assert.deepEqual(await service.run(owner, command), { type: "operate", outcome: { type: "disabled" } });
+});
 
 test("admissions stay disabled on reopen while holds and scope drains stay live", async t => {
   const app = await fixture(t), service = await app.open();
@@ -66,7 +81,7 @@ test("admissions stay disabled on reopen while holds and scope drains stay live"
   const next = await app.reopen(), reopened = await app.open();
   assert.deepEqual(await reopened.run(peer, app.command), held);
   assert.deepEqual(await next.tasks.list(), []);
-  const drain = await beginCodingDrain(next.tasks, next.authority, request("new", "unrelated").assignments.flatMap(member => member.scopes));
+  const drain = await beginFenceDrain(next.tasks, next.authority, request("new", "unrelated").assignments.flatMap(member => member.scopes));
   await completeCodingDrain(next.tasks, next.authority, drain, { token: drain.token, quiescent: true, inventoryRef: "empty", observedAt: Date.now() });
   await next.authority.setAdmissions(true);
   const result = await reopened.run(owner, app.command);

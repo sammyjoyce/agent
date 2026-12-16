@@ -13,7 +13,7 @@ import { controlCoding } from "../src/coding/decisions.js";
 import { coolQuotaIn, quotaKey, recordQuotaUsageIn } from "../src/coding/quota.js";
 import { codingClaims, CodingError, codingOperations, parseCoding } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
-import { beginCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain } from "../src/coding/scopes.js";
 import { recordWriterExit, writerExitSubject } from "../src/coding/writer-exit.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import { ConfirmGate } from "../src/failover/owner-gate.js";
@@ -355,7 +355,7 @@ for (const reason of ["denied", "pause", "stop", "drain", "changed head", "expir
           destination: app.offer.destination, isolation: app.offer.isolation }) }, { ...lane, parentId: app.parentId, requestId: reason,
           expectedRevision: 1, expectedActivation: 1, expectedControlVersion: 0, action: reason });
       }
-      if (reason === "drain") await beginCodingDrain(app.tasks, app.authority, app.scopes);
+      if (reason === "drain") await beginFenceDrain(app.tasks, app.authority, app.scopes);
       if (reason === "changed head") {
         const input = structuredClone(app.admission);
         input.cause.requestId = "another-change";
@@ -495,7 +495,7 @@ test("draining after the claim but before the owner confirms prevents handoff an
     assert.ok((await app.prepare(0)).respond());
     await pump(() => !!release);
     assert.equal((await app.operations())[0]?.ordinals[0]?.disposition, "attempting");
-    await beginCodingDrain(app.tasks, app.authority, app.scopes);
+    await beginFenceDrain(app.tasks, app.authority, app.scopes);
     assert.ok(release);
     release();
     await app.settled();

@@ -14,6 +14,7 @@ import type { AnswerAccess, NativeReceiver } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
 import { controlCoding, readCodingWork, respondCodingDecision, type CodingAccess } from "./decisions.js";
 import { signalCodingChangeIn } from "./facts.js";
+import { operateCoding } from "./operator.js";
 import { offerCodingNotice, resumeCodingNotices } from "./notices.js";
 import { assignmentIn, codingAssignments, codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
 import type { JobDecision } from "./job-intake.js";
@@ -45,6 +46,7 @@ function routeKeys({ origin, request }: CodingAdmissionPlan): string[] {
 
 export class CodingIntake {
   private readonly lane: Lane | undefined;
+  private readonly localOperator: boolean = false;
   private readonly plans = new Map<string, CodingAdmissionPlan>();
   private readonly holds = new Set<string>();
   private native?: AnswerAccess;
@@ -70,6 +72,7 @@ export class CodingIntake {
     if (startup === undefined) return;
     const { policy, lane, epoch } = parseCoding("startup", structuredClone(startup));
     this.lane = { coordinator: policy.coordinator, lane, epoch };
+    this.localOperator = policy.localOperator === true;
     const pins = new Set<string>();
     for (const plan of policy.plans) {
       const { request, change, origin } = plan;
@@ -174,6 +177,18 @@ export class CodingIntake {
     const access = this.access(caller);
     const { coordinator, lane, epoch } = caller;
     switch (command.type) {
+      case "operate": {
+        if (!this.localOperator || caller.identity.type !== "unixOwner" || !sameLane(caller, command)) {
+          throw new CodingError("Coding scope control requires the local operator");
+        }
+        const resolveScope = (id: string) => {
+          const selected = [...this.plans.values()].filter(plan => plan.request.cause.requestId === id);
+          const [plan] = selected;
+          if (!plan || selected.length !== 1 || !access.current(codingTaskId(plan.request.cause))) throw new CodingError("Unauthorized coding scope");
+          return changeScopes(plan.request, plan.change);
+        };
+        return { type: "operate", outcome: await operateCoding(this.tasks, this.authority, command.action, resolveScope) };
+      }
       case "inspect": {
         const work = await readCodingWork(this.tasks, access);
         if (work.some(item => !access.current(item.parentId))) throw new CodingError("Coding audience expired");

@@ -3,12 +3,11 @@ import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { changeScopes } from "../src/coding/admission.js";
 import { codingDigest } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import type { CodingOperatorAction } from "../src/generated/CodingOperatorAction.js";
 import type { CodingCommand } from "../src/generated/CodingCommand.js";
 import type { CodingAdmissionPlan } from "../src/generated/CodingAdmissionPlan.js";
-import { openCoding, request } from "./fixtures/coding-runtime.js";
+import { request } from "./fixtures/coding-runtime.js";
 import { coordinatorWorld } from "./fixtures/coordinator-world.js";
 
 function table(value: unknown): string {
@@ -29,12 +28,7 @@ test("service and bridge bind the native request to the same plan as the owner w
   const world = await coordinatorWorld(t, async ([home]) => {
     const state = join(home, "state");
     await writeFile(join(state, "coordinator-id"), coordinator);
-    await appendFile(join(home, "agent.toml"), "coding_intake = " + table({ coordinator, plans: [plan] }) + "\n");
-    const app = await openCoding(state);
-    try {
-      const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, plan.change));
-      await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "isolated", observedAt: Date.now(), quiescent: true });
-    } finally { await app.close(); }
+    await appendFile(join(home, "agent.toml"), "coding_intake = " + table({ coordinator, plans: [plan], localOperator: true }) + "\n");
   });
   const run = async (command: CodingCommand, native = false) => {
     const frames = await world.exchange(native ? { type: "native", request: { type: "coding", command } } : { type: "coding", command });
@@ -47,14 +41,43 @@ test("service and bridge bind the native request to the same plan as the owner w
   assert.equal(view.result.coordinator, coordinator);
   assert.deepEqual(view.result.work, []);
   const { lane, epoch } = view.result;
+  const operate = async (action: CodingOperatorAction) => {
+    const event = await run({ type: "operate", coordinator, lane, epoch, action });
+    assert.ok(event?.type === "coding_result" && event.result.type === "operate", JSON.stringify(event));
+    return event.result.outcome;
+  };
+  const requestIds = [requestId];
+  const drain = async () => {
+    const start = await operate({ type: "beginDrain", requestIds });
+    assert.equal(start.type, "draining");
+    const { token, since } = start;
+    const inventory = { token, since, inventoryRef: "isolated", observedAt: Date.now(), quiescent: true };
+    const complete = (patch: Partial<typeof inventory>) => operate({ type: "completeDrain", requestIds, inventory: { ...inventory, ...patch } });
+    assert.deepEqual(await complete({ quiescent: false }), { type: "blocked", reason: "Inventory does not prove quiescence" });
+    assert.deepEqual(await complete({ token: randomUUID() }), { type: "blocked", reason: "Stale coding drain" });
+    assert.deepEqual(await complete({ observedAt: since - 1 }), { type: "blocked", reason: "Scope inventory predates the drain" });
+    assert.deepEqual(await complete({ observedAt: Date.now() + 60_000 }), { type: "blocked", reason: "Scope inventory is from the future" });
+    assert.deepEqual(await operate({ type: "completeDrain", requestIds, inventory }), { type: "managed" });
+    return () => operate({ type: "release", requestIds, inventory: { ...inventory, observedAt: Date.now(), inventoryRef: "verified" } });
+  };
+  assert.equal((await run({ type: "operate", coordinator, lane: randomUUID(), epoch, action: { type: "disable" } }))?.type, "failure");
+  assert.deepEqual(await operate({ type: "disable" }), { type: "disabled" });
+  const release = await drain();
+  assert.deepEqual(await release(), { type: "legacy" });
+  const releaseLive = await drain();
   const command = { type: "request", coordinator, lane, epoch, project: "demo", head, effect: "repair", requestId,
     digest: codingDigest(["agent.coding.plan", 1, plan.origin, input, plan.change]) } as const;
   assert.equal((await run({ ...command, digest: "f".repeat(64) }))?.type, "failure");
   assert.equal((await run({ ...command, lane: randomUUID() }, true))?.type, "failure");
+  assert.deepEqual(await run(command), { type: "coding_result", result: { type: "request", match: { type: "held" } } });
+  assert.deepEqual(await operate({ type: "enable" }), { type: "enabled" });
   const [accepted, retry] = await Promise.all([run(command), run(command, true)]);
   assert.ok(accepted?.type === "coding_result" && accepted.result.type === "request" && accepted.result.match.type === "created", JSON.stringify(accepted));
   assert.deepEqual(retry, accepted);
   const { parentId } = accepted.result.match;
+  assert.deepEqual(await operate({ type: "disable" }), { type: "disabled" });
+  assert.deepEqual(await releaseLive(), { type: "blocked", reason: "Cannot release a live coding lead" });
+  assert.deepEqual(await operate({ type: "beginDrain", requestIds }), { type: "blocked", reason: "Coding scope is already managed" });
   const pause = await run({ type: "control", input: { coordinator, lane, epoch, parentId, requestId: randomUUID(),
     expectedActivation: 1, expectedControlVersion: 0, expectedRevision: 1, action: "pause" } }, true);
   assert.deepEqual(pause, { type: "coding_result", result: { type: "control", controlVersion: 1 } });

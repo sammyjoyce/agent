@@ -13,7 +13,7 @@ import { recordCodingFact, signalCodingChangeIn } from "../src/coding/facts.js";
 import { quotaKey } from "../src/coding/quota.js";
 import { assignmentIn, codingClaims, codingDigest, CodingError, reservationIn } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { freezeWriter, transferWriter, type TransferAccess } from "../src/coding/transfer.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import type { CodingTransferManifest } from "../src/generated/CodingTransferManifest.js";
@@ -388,7 +388,7 @@ test("a withdrawn native question still holds until its reserved answer is indep
     const member = admission.assignments[0]; assert.ok(member);
     const producer = { id: "fixture", attempt: source.attemptId, incarnation: randomUUID() };
     member.producers = [producer];
-    const drain = await beginCodingDrain(tasks, authority, scopes);
+    const drain = await beginFenceDrain(tasks, authority, scopes);
     await completeCodingDrain(tasks, authority, drain, { token: drain.token, inventoryRef: "verified", observedAt: Date.now(), quiescent: true });
     assert.equal((await admitChange(tasks, authority, admission, change)).type, "created");
     await app.parked(assignmentId);

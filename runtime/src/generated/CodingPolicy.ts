@@ -2,4 +2,4 @@
 import type { CodingAdmissionPlan } from "./CodingAdmissionPlan.js";
 import type { CodingNativeRule } from "./CodingNativeRule.js";
 
-export type CodingPolicy = { coordinator: string, plans: Array<CodingAdmissionPlan>, nativeRules?: Array<CodingNativeRule>, };
+export type CodingPolicy = { coordinator: string, localOperator?: boolean, plans: Array<CodingAdmissionPlan>, nativeRules?: Array<CodingNativeRule>, };

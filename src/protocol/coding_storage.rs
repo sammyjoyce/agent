@@ -98,6 +98,9 @@ pub struct CodingAdmissionPlan {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingPolicy {
     pub coordinator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_operator: Option<bool>,
     #[schemars(length(min = 1, max = 64))]
     pub plans: Vec<CodingAdmissionPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

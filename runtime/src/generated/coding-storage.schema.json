@@ -2288,6 +2288,12 @@
         "coordinator": {
           "type": "string"
         },
+        "localOperator": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "nativeRules": {
           "type": [
             "array",
