@@ -6,20 +6,33 @@ import { MessageChannel, Worker } from "node:worker_threads";
 import { test } from "node:test";
 import { SearchIndex, type Embed, type PublishedSearch, type SearchRecord, type SearchResult } from "../src/search.js";
 import type { EmbeddingSpace } from "../src/generated/EmbeddingSpace.js";
+import { seedPublishedConversation } from "./fixtures/search-seed.js";
 
 const space: EmbeddingSpace = { id: "file-reader-fixture", model_revision: "synthetic", model_digest: "synthetic",
   dimensions: 1024, pooling: "last", normalization: "l2", instruction_version: 1 };
-const embed: Embed = async (texts) => ({ space, vectors: texts.map(() => [1, ...Array<number>(1023).fill(0)]) });
+const unitVector = [1, ...Array<number>(1023).fill(0)];
+const unitVectorBytes = new Uint8Array(new Float32Array(unitVector).buffer);
+const embed: Embed = async (texts) => ({ space, vectors: texts.map(() => unitVector) });
 async function* records(count: number): AsyncIterable<SearchRecord> {
   for (let ordinal = 0; ordinal < count; ordinal++) yield { entry_id: `entry-${ordinal}`, ordinal,
     text: `Automobile service evidence ${ordinal}`, source_refs: ["mail:synthetic:service"] };
 }
+function seedService(path: string, count: number): Promise<void> {
+  return seedPublishedConversation({
+    path, conversationId: "service", watermark: "one", space, count,
+    text: (ordinal) => `Automobile service evidence ${ordinal}`,
+    sourceRefs: ["mail:synthetic:service"],
+    embedding: () => unitVectorBytes,
+  });
+}
 
 test("warm file-backed dense search services queued coordinator I/O before returning and closes pending reads", { timeout: 20_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-file-search-"));
-  const index = new SearchIndex(join(directory, "search.sqlite")), channel = new MessageChannel();
+  const directory = await mkdtemp(join(tmpdir(), "agent-file-search-")), path = join(directory, "search.sqlite");
+  const channel = new MessageChannel();
+  let index: SearchIndex | undefined;
   try {
-    await index.upsert("service", "one", records(4096), embed);
+    await seedService(path, 4096);
+    index = new SearchIndex(path);
     await index.search("Automobile", embed); // Exercise the existing warm reader, not just worker startup.
     await index.search("Automobile", undefined, [], 1, "keyword");
     let finished = false;
@@ -33,22 +46,23 @@ test("warm file-backed dense search services queued coordinator I/O before retur
     assert.equal((await reading).candidates[0]?.conversation_id, "service");
 
     const closed = new Promise<void>((resolve, reject) => channel.port1.once("message", () => {
-      void Promise.resolve(index.close()).then(resolve, reject);
+      void Promise.resolve(index?.close()).then(resolve, reject);
     }));
     channel.port2.postMessage("coordinator shutdown");
     const first = assert.rejects(index.search("Automobile", embed), /closed/);
     const second = assert.rejects(index.search("Automobile", undefined, [], 1, "keyword"), /closed/);
     await closed; await Promise.all([first, second]);
     await assert.rejects(index.search("Automobile", embed), /closed/);
-  } finally { channel.port1.close(); channel.port2.close(); await index.close(); await rm(directory, { recursive: true, force: true }); }
+  } finally { channel.port1.close(); channel.port2.close(); await index?.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("literal chat context does not queue behind a burst of real vector scans", { timeout: 20_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-search-reader-lanes-"));
-  const index = new SearchIndex(join(directory, "search.sqlite"));
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-reader-lanes-")), path = join(directory, "search.sqlite");
   const scans: Promise<SearchResult>[] = [];
+  let index: SearchIndex | undefined;
   try {
-    await index.upsert("service", "one", records(8192), embed);
+    await seedService(path, 8192);
+    index = new SearchIndex(path);
     await index.search("Automobile", embed);
     await index.search("Automobile", undefined, [], 1, "keyword");
     let completed = 0;
@@ -63,7 +77,7 @@ test("literal chat context does not queue behind a burst of real vector scans", 
     for (const result of await Promise.all(scans)) assert.equal(result.candidates[0]?.conversation_id, "service");
   } finally {
     await Promise.allSettled(scans);
-    await index.close(); await rm(directory, { recursive: true, force: true });
+    await index?.close(); await rm(directory, { recursive: true, force: true });
   }
 });
 

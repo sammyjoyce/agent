@@ -6,20 +6,20 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { test } from "node:test";
 import { SearchIndex, type Embed, type SearchRecord } from "../src/search.js";
+import { seedPublishedConversation } from "./fixtures/search-seed.js";
 
 const dimensions = 1024;
+const space = { id: "candidate-lifecycle", model_revision: "synthetic", model_digest: "synthetic",
+  dimensions, pooling: "last", normalization: "l2", instruction_version: 1 };
 const vector = Array<number>(dimensions).fill(1 / Math.sqrt(dimensions));
-const embed: Embed = async texts => ({ space: { id: "candidate-lifecycle", model_revision: "synthetic", model_digest: "synthetic",
-  dimensions, pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(text => {
-    if (text.startsWith("Target")) return vector;
-    let state = Number(/\d+/u.exec(text)?.[0] ?? "0") + 1;
-    return Array.from({ length: dimensions }, () => { state = Math.imul(state, 1664525) + 1013904223 | 0; return state < 0 ? -1 / 32 : 1 / 32; });
-  }) });
+function backgroundVector(ordinal: number): number[] {
+  let state = ordinal + 1;
+  return Array.from({ length: dimensions }, () => { state = Math.imul(state, 1664525) + 1013904223 | 0; return state < 0 ? -1 / 32 : 1 / 32; });
+}
+const embed: Embed = async texts => ({ space, vectors: texts.map(text =>
+  text.startsWith("Target") ? vector : backgroundVector(Number(/\d+/u.exec(text)?.[0] ?? "0"))) });
 async function* target(version: string): AsyncIterable<SearchRecord> {
   yield { entry_id: version, ordinal: 0, text: `Target maintenance evidence ${version}`, source_refs: [`synthetic:${version}`], gaps: [`Coverage ${version}`] };
-}
-async function* background(): AsyncIterable<SearchRecord> {
-  for (let ordinal = 0; ordinal < 32768; ordinal++) yield { entry_id: `entry-${ordinal}`, ordinal, text: `Background ${ordinal}`, source_refs: [] };
 }
 
 // The retained vectors, publisher, read worker and publication lock are real.
@@ -34,8 +34,12 @@ test("large projections close blocked candidate preparation, reopen retained vec
   try {
     await index.upsert("target", "one", target("original"), embed);
     const expected = await index.search("Target", embed, [], 1);
-    await index.upsert("background", "one", background(), embed);
     await index.close();
+    await seedPublishedConversation({
+      path, conversationId: "background", watermark: "one", space, count: 32768,
+      text: ordinal => `Background ${ordinal}`,
+      embedding: ordinal => new Uint8Array(new Float32Array(backgroundVector(ordinal)).buffer),
+    });
     // Reopen the retained float-only format from before this optimization.
     db.exec("DROP TABLE IF EXISTS chunk_candidates; DELETE FROM metadata WHERE key='binary_candidates_v1'");
     index = new SearchIndex(path);
