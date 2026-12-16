@@ -500,6 +500,8 @@ mod tests {
         Terminal, TerminalOptions, Viewport, backend::TestBackend, buffer::Buffer, layout::Position,
     };
 
+    const MAIN_BANNER: &str = concat!("Beep Boop (v", env!("CARGO_PKG_VERSION"), ") · Main agent");
+
     fn state() -> State {
         let mut state = State::new(TuiInfo {
             title: "Main agent".into(),
@@ -1765,7 +1767,7 @@ mod tests {
         state.working(true);
         terminal.draw(|frame| state.draw(frame)).unwrap();
         let rendered = output(&terminal);
-        let banner = rendered.find("Beep Boop (v0.1.0) · Main agent").unwrap();
+        let banner = rendered.find(MAIN_BANNER).unwrap();
         let saved = rendered.find("Saved question").unwrap();
         let answer = rendered.find("Saved answer").unwrap();
         let pending = rendered.find("Continue this task").unwrap();
@@ -1775,10 +1777,7 @@ mod tests {
             saved < answer && answer < pending && pending < composer,
             "{rendered}"
         );
-        assert_eq!(
-            rendered.matches("Beep Boop (v0.1.0) · Main agent").count(),
-            1
-        );
+        assert_eq!(rendered.matches(MAIN_BANNER).count(), 1);
         assert_eq!(rendered.matches("Working").count(), 1, "{rendered}");
     }
 
@@ -1824,14 +1823,8 @@ mod tests {
         assert_eq!(retained.matches("Previous command").count(), 1);
         assert_eq!(retained.matches("Previous connection error").count(), 1);
         let rendered = output(&terminal);
-        assert!(
-            rendered.find("Previous command").unwrap()
-                < rendered.find("Beep Boop (v0.1.0) · Main agent").unwrap()
-        );
-        assert!(
-            rendered.find("Beep Boop (v0.1.0) · Main agent").unwrap()
-                < rendered.find("Saved answer").unwrap()
-        );
+        assert!(rendered.find("Previous command").unwrap() < rendered.find(MAIN_BANNER).unwrap());
+        assert!(rendered.find(MAIN_BANNER).unwrap() < rendered.find("Saved answer").unwrap());
     }
 
     #[test]
@@ -1883,10 +1876,7 @@ mod tests {
         state.event(RuntimeEventKind::Done);
         state.flush_output(&mut terminal, false).unwrap();
         let rendered = output(&terminal);
-        assert!(
-            rendered.find("Beep Boop (v0.1.0) · Main agent").unwrap()
-                < rendered.find("Saved question").unwrap()
-        );
+        assert!(rendered.find(MAIN_BANNER).unwrap() < rendered.find("Saved question").unwrap());
         assert!(
             rendered.find("Saved question").unwrap()
                 < rendered.find("New actionable update").unwrap()
@@ -1911,7 +1901,7 @@ mod tests {
         assert!(loading.contains("Saved question"));
         state.event(RuntimeEventKind::Done);
         let restored = draw_inline(&mut state, &mut terminal);
-        assert!(restored.contains("Beep Boop (v0.1.0) · Main agent"));
+        assert!(restored.contains(MAIN_BANNER));
         assert!(restored.contains("Saved question") && restored.contains("Saved answer"));
         let saved = output(&terminal);
         for _ in 0..3 {
