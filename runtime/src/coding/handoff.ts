@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AssistantEntry } from "@earendil-works/pi-durable";
+import { AssistantEntry, GenerationTask, type ConversationId, type EntryId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
 import type { CodingAssignment } from "../generated/CodingAssignment.js";
 import type { CodingParent } from "../generated/CodingParent.js";
 import type { CodingCondition } from "../generated/CodingCondition.js";
@@ -99,6 +99,23 @@ export async function recordHandoff(tasks: TaskStore, authority: CodingAuthority
     return { value: true, input };
   });
   if (queued) await tasks.ensureActor({ task_id: parentId });
+}
+
+/** A done submission can precede native after-run work. Require the correlated terminal generation as well. */
+export async function completedHandoff(reader: Pick<Tx, "submissionByRequest" | "task"> & {
+  entry(id: EntryId): Promise<EntryRecord | undefined>;
+}, conversationId: ConversationId, inputId: string): Promise<boolean> {
+  const native = await reader.submissionByRequest(conversationId, inputId);
+  if (native?.type !== "input" || native.status !== "done" || native.conversationId !== conversationId || native.requestId !== inputId) return false;
+  const answer = await reader.entry(native.answer);
+  if (!answer || !AssistantEntry.is(answer) || answer.conversationId !== conversationId || !answer.byTaskId ||
+      !answer.model?.some(message => message.role === "assistant" && message.stopReason === "stop" &&
+        message.content.some(part => part.type === "text" && part.text.trim()))) return false;
+  const generation = await reader.task(answer.byTaskId);
+  if (generation?.kind !== GenerationTask.definition.name || generation.conversationId !== conversationId ||
+      generation.state.status !== "terminal" || generation.state.outcome.status !== "completed") return false;
+  const result = generation.state.outcome.result;
+  return typeof result === "object" && result !== null && !Array.isArray(result) && result.entryId === answer.id;
 }
 
 export async function handoffStatus(tasks: TaskStore, condition: CodingCondition) {

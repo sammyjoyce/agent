@@ -90,6 +90,15 @@ async function checkReservationBacklinks(tx: Tx, open: CodingOpen, claims: Map<s
 
 type Lead = Awaited<ReturnType<typeof leadIn>>;
 
+export function holdsLeadClaims({ member, claims, holder }: Lead): boolean {
+  const owner = codingDigest(holder);
+  return member.spec.scopes.every(scope => {
+    const claim = claims.get(claimKey(scope));
+    return claim?.gate?.type === "managed" && claim.reservations.every(row => codingDigest(row.holder) === owner ?
+      !row.releaseEvidence.length : !conflicts(row, scope, holder));
+  });
+}
+
 function withinLeadScopes(lead: Lead, member: CodingMember) {
   const canAddCheckoutAlias = lead.member.spec.scopes.length < 16;
   return member.spec.scopes.every(scope => {

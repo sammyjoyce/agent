@@ -15,16 +15,23 @@ import type { CodingOutside } from "./CodingOutside.js";
 import type { CodingParent } from "./CodingParent.js";
 import type { CodingPickup } from "./CodingPickup.js";
 import type { CodingProof } from "./CodingProof.js";
+import type { CodingPublication } from "./CodingPublication.js";
+import type { CodingPublicationGrant } from "./CodingPublicationGrant.js";
+import type { CodingPublicationReceipt } from "./CodingPublicationReceipt.js";
 import type { CodingQuiescence } from "./CodingQuiescence.js";
 import type { CodingQuotaFence } from "./CodingQuotaFence.js";
 import type { CodingQuotaReport } from "./CodingQuotaReport.js";
+import type { CodingRemovalProof } from "./CodingRemovalProof.js";
 import type { CodingRequest } from "./CodingRequest.js";
+import type { CodingRetirement } from "./CodingRetirement.js";
 import type { CodingScope } from "./CodingScope.js";
+import type { CodingSettlement } from "./CodingSettlement.js";
 import type { CodingStartup } from "./CodingStartup.js";
 import type { CodingSupervisorInput } from "./CodingSupervisorInput.js";
 import type { CodingTransferPlan } from "./CodingTransferPlan.js";
+import type { ResourceRecord } from "./ResourceRecord.js";
 
 /**
  * Entry points for the generated storage validators, separate from the wire schemas.
  */
-export type CodingStorage = { startup: CodingStartup, request: CodingRequest, change: CodingChange, scope: CodingScope, parent: CodingParent, assignment: CodingAssignment, transfer_plan: CodingTransferPlan, quiescence: CodingQuiescence, pickup: CodingPickup, quota_report: CodingQuotaReport, quota_fence: CodingQuotaFence, open: CodingOpen, claim: CodingClaim, operation: CodingOperation, outside: CodingOutside, fact: CodingFact, handoff: CodingHandoff, proof: CodingProof, audience: CodingAudience, offer: CodingDecisionOffer, reply: CodingDecisionReply, control: CodingControlCommand, input: CodingSupervisorInput, checkpoint: CodingCheckpoint, };
+export type CodingStorage = { startup: CodingStartup, request: CodingRequest, change: CodingChange, scope: CodingScope, parent: CodingParent, settlement: CodingSettlement, retirement: CodingRetirement, resource: ResourceRecord, removal: CodingRemovalProof, assignment: CodingAssignment, transfer_plan: CodingTransferPlan, quiescence: CodingQuiescence, pickup: CodingPickup, quota_report: CodingQuotaReport, quota_fence: CodingQuotaFence, open: CodingOpen, claim: CodingClaim, operation: CodingOperation, publication: CodingPublication, publication_grant: CodingPublicationGrant, publication_receipt: CodingPublicationReceipt, outside: CodingOutside, fact: CodingFact, handoff: CodingHandoff, proof: CodingProof, audience: CodingAudience, offer: CodingDecisionOffer, reply: CodingDecisionReply, control: CodingControlCommand, input: CodingSupervisorInput, checkpoint: CodingCheckpoint, };

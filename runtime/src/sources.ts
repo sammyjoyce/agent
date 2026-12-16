@@ -214,6 +214,14 @@ export class SourceJournal {
     if (record.outcome?.state.state !== "progress" && record.outcome?.state.state !== "failed") return false;
     return record.decision?.type !== "dismissed" || record.decision.reason !== PARENT_DELIVERY_REASON;
   }
+  async hasPendingOutcomeIn(tx: Tx, task: Pick<TaskRecord, "id" | "agents">): Promise<boolean> {
+    const pending = await tx.doc(Pending, streamKey(OUTCOMES), null);
+    if (pending.items.some(item => item.task_id === task.id)) return true;
+    for (const agent of task.agents) {
+      if (await this.hasPendingResultIn(tx, task.id, agent.conversation_id)) return true;
+    }
+    return false;
+  }
   async deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void> {
     const key = outcomeKey(outcome.task_id, outcome.conversation_id);
     (await tx.doc(Related, key, null)).pendingParentResult = false;

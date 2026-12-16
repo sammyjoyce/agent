@@ -1,22 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, defineExtension, defineTool, type Extension, type Harness, type Tx } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type Extension, type Harness, type Tx } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import type { CleanupPlan } from "./generated/CleanupPlan.js";
-import type { CleanupReceipt } from "./generated/CleanupReceipt.js";
+import { resourceEntryIn, Resources, type OwnedResource } from "./resource-records.js";
+import type { CodingRemovalProof } from "./generated/CodingRemovalProof.js";
+import { codingDigest, CodingError, codingOpen, parseCoding } from "./coding/records.js";
+import { protectedWorktreeIn, retirementPermissionIn, settleRemovalIn, type RetirementAccess } from "./coding/retirement.js";
 import type { ResourceRecord } from "./generated/ResourceRecord.js";
 import type { ResourceReport } from "./generated/ResourceReport.js";
 import type { WorktreeAllocation } from "./generated/WorktreeAllocation.js";
 import type { HostCommand } from "./generated/HostCommand.js";
 import { TaskError, TaskStore, type HostCall } from "./tasks.js";
 import { Executions } from "./tools.js";
-
-// Receipts a later settlement replaced, oldest first, so cleanup history stays auditable.
-type OwnedResource = { record: ResourceRecord; plan: CleanupPlan | null; receipt: CleanupReceipt | null; superseded?: CleanupReceipt[] };
-const Resources = defineDoc<{ resources: OwnedResource[] }>({
-  kind: "agent.resources", scope: "session", version: 1,
-  initial: () => ({ resources: [] }), checkpointWhen: () => true,
-});
 
 /** Pi owns the intent and consumers; the host verifies the actual Git identity. */
 export class ResourceStore {
@@ -26,7 +22,7 @@ export class ResourceStore {
     return (await this.session.snapshot(Resources, BACKGROUND_CONTEXT))?.resources.map((item) => item.record) ?? [];
   }
   private async entry(tx: Tx, id: string): Promise<OwnedResource> {
-    const item = (await tx.doc(Resources)).resources.find((item) => item.record.id === id);
+    const item = await resourceEntryIn(tx, id);
     if (item === undefined) throw new TaskError("Unknown resource");
     return item;
   }
@@ -35,6 +31,32 @@ export class ResourceStore {
     const item = state?.resources.find((item) => item.record.id === id);
     if (item === undefined) throw new TaskError("Unknown resource");
     return item;
+  }
+  async recordCodingResourceIn(tx: Tx, input: ResourceRecord): Promise<void> {
+    const record = parseCoding("resource", structuredClone(input));
+    const owner = await this.tasks.codingIn(tx, record.task_id);
+    const { state } = record;
+    if (!owner || state.state !== "ready" || state.identity.branch !== record.branch || state.identity.top === state.identity.primary ||
+        state.identity.git_dir === state.identity.common_dir || record.consumers.length > 1 || record.consumers.some(id => id !== record.task_id)) {
+      throw new CodingError("Expected an owned coding worktree");
+    }
+    record.consumers = [record.task_id];
+    const { resources } = await tx.doc(Resources);
+    const existing = resources.find(item => item.record.id === record.id);
+    if (existing) {
+      if (codingDigest(existing.record) !== codingDigest(record)) throw new CodingError("Conflicting coding worktree replay");
+      return;
+    }
+    if (resources.some(({ record: other }) => other.host_id === record.host_id && other.state.state !== "allocating" &&
+        other.state.state !== "removed" && other.state.identity && (other.state.identity.top === state.identity.top ||
+          other.state.identity.git_dir === state.identity.git_dir))) throw new CodingError("Coding worktree already recorded");
+    if (owner.parent.retirements || (await this.tasks.findIn(tx, record.task_id))?.state.state === "resolved") {
+      throw new CodingError("Coding worktree inventory is sealed");
+    }
+    resources.push({ record, plan: null, receipt: null });
+  }
+  async retirementPlan(resourceId: string): Promise<CleanupPlan | null> {
+    return (await this.owned(resourceId)).plan;
   }
   async attach(taskId: string): Promise<void> {
     await this.tasks.prepare();
@@ -81,7 +103,7 @@ export class ResourceStore {
         emitted = true;
         const result = await call({ type: "resource_allocate", request });
         if (result.type !== "resource") throw new TaskError("Worktree allocation was not confirmed; inspect the recorded allocation before retrying");
-        await this.adopt(result.report);
+        await this.adopt(allocation_id, result.report);
       } catch (error) {
         await this.session.commit(async (tx) => {
           const item = await this.entry(tx, allocation_id);
@@ -96,9 +118,14 @@ export class ResourceStore {
     }
     return (await this.owned(allocation_id)).record;
   }
-  private async adopt(report: ResourceReport): Promise<void> {
+  private async adopt(id: string, report: ResourceReport, proof?: CodingRemovalProof, expected?: ResourceRecord): Promise<void> {
+    if (report.record.id !== id) throw new TaskError("The host returned a different resource allocation");
     await this.session.commit(async (tx) => {
-      const item = await this.entry(tx, report.record.id);
+      const item = await this.entry(tx, id);
+      if (expected && (codingDigest(item.record) !== codingDigest(expected) || !await this.tasks.canReleaseIn(tx, expected.task_id))) {
+        throw new CodingError("Coding resource changed during retirement");
+      }
+      if (proof) await settleRemovalIn(tx, this.tasks, item, proof);
       const before = item.record;
       if (before.task_id !== report.record.task_id || before.host_id !== report.record.host_id ||
           before.repository !== report.record.repository || before.branch !== report.record.branch) {
@@ -129,42 +156,64 @@ export class ResourceStore {
       }
     }, BACKGROUND_CONTEXT);
   }
-  async collect(hostId: string, call: HostCall, signal?: AbortSignal): Promise<ResourceRecord[]> {
+  async collect(hostId: string, call: HostCall | RetirementAccess, signal?: AbortSignal): Promise<ResourceRecord[]> {
     signal?.throwIfAborted();
-    for (const initial of await this.list()) {
+    const inventory = await this.list();
+    const checkPins = typeof call === "function" && inventory.length > 0 && !!await this.session.snapshot(codingOpen, BACKGROUND_CONTEXT);
+    for (const initial of inventory) {
       signal?.throwIfAborted();
       if (initial.host_id !== hostId || this.collecting.has(initial.id) || initial.state.state === "removed" || initial.state.state === "partial") continue;
+      if (typeof call !== "function" && initial.id !== call.resourceId) continue;
       this.collecting.add(initial.id);
       try {
-        await this.session.commit(async (tx) => {
-          const item = await this.entry(tx, initial.id);
-          if (await this.tasks.canReleaseIn(tx, item.record.task_id)) {
-            item.record.consumers = item.record.consumers.filter((consumer) => consumer !== item.record.task_id);
+        const eligible = await this.session.commit(async (tx) => {
+          const { record } = await this.entry(tx, initial.id);
+          const releasable = await this.tasks.canReleaseIn(tx, record.task_id);
+          if (typeof call === "function") {
+            if (await protectedWorktreeIn(tx, record, checkPins)) return false;
+          } else {
+            const subject = await retirementPermissionIn(tx, this.tasks, call, record);
+            if (!subject || subject.entry.attempt || record.consumers.some(id => id !== record.task_id)) return false;
           }
+          if (releasable && record.consumers.includes(record.task_id)) {
+            record.consumers = record.consumers.filter(consumer => consumer !== record.task_id);
+          }
+          return true;
         }, BACKGROUND_CONTEXT);
+        if (!eligible) continue;
         const current = await this.owned(initial.id);
         if (current.record.consumers.length > 0) continue;
-        // A persisted retiring plan is replayable only through the backend's exact identity checks.
         if (current.record.state.state === "retiring" && current.plan !== null) {
-          await this.adopt(await this.report({ type: "resource_collect", record: current.record, plan: current.plan }, call, signal));
+          await this.report({ type: "resource_collect", record: current.record, plan: current.plan }, call, signal);
           continue;
         }
         const inspected = await this.report({ type: "resource_inspect", record: current.record }, call, signal);
-        await this.adopt(inspected);
-        if (inspected.record.state.state !== "ready") continue;
+        if (inspected?.record.state.state !== "ready") continue;
         const planned = await this.report({ type: "resource_plan_cleanup", record: inspected.record }, call, signal);
-        await this.adopt(planned);
-        if (planned.type !== "planned") continue;
-        await this.adopt(await this.report({ type: "resource_collect", record: planned.record, plan: planned.plan }, call, signal));
+        if (planned?.type !== "planned") continue;
+        await this.report({ type: "resource_collect", record: planned.record, plan: planned.plan }, call, signal);
       } finally { this.collecting.delete(initial.id); }
     }
     signal?.throwIfAborted();
     return this.list();
   }
-  private async report(command: HostCommand, call: HostCall, signal?: AbortSignal): Promise<ResourceReport> {
+  private async report(command: Extract<HostCommand, { type: "resource_inspect" | "resource_plan_cleanup" | "resource_collect" }>,
+    call: HostCall | RetirementAccess, signal?: AbortSignal): Promise<ResourceReport | undefined> {
     signal?.throwIfAborted();
+    const { id } = command.record;
+    if (typeof call !== "function") {
+      const result = await call.dispatch(this.tasks, command, signal);
+      if (!result) return;
+      if ("report" in result) {
+        await this.adopt(id, result.report, result, command.record);
+        return result.report;
+      }
+      await this.adopt(id, result, undefined, command.record);
+      return result;
+    }
     const result = await call(command);
     if (result.type !== "resource") throw new TaskError(`${command.type} was not confirmed: ${result.type === "failed" ? result.message : `unexpected ${result.type} result`}. Resource state is retained.`);
+    await this.adopt(id, result.report);
     return result.report;
   }
 }

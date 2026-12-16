@@ -6,6 +6,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { admitChange, changeScopes } from "../src/coding/admission.js";
+import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { SourceJournal } from "../src/sources.js";
+import { settlement } from "./fixtures/coding-settlement.js";
+import { localForge } from "./fixtures/publication-forge.js";
+import { stagePublication } from "../src/coding/publisher.js";
 import { assignmentIn, codingDigest, CodingError } from "../src/coding/records.js";
 import { handoffStatus, recordHandoff } from "../src/coding/handoff.js";
 import type { CodingProof } from "../src/generated/CodingProof.js";
@@ -17,7 +23,7 @@ import { fixtureModel } from "./model.js";
 
 const armed = { type: "armed", next: "draftReply" } as const;
 
-async function setup(t: TestContext, mixed = true) {
+async function setup(t: TestContext, mode: "mixed" | "codingOnly" | "repair" = "mixed") {
   const directory = await mkdtemp(join(tmpdir(), "coding-handback-"));
   let app = await openCoding(directory);
   t.after(async () => {
@@ -25,9 +31,23 @@ async function setup(t: TestContext, mixed = true) {
     finally { await rm(directory, { recursive: true, force: true }); }
   });
   const input = request();
-  if (mixed) input.mode = "mixed";
-  for (const spec of input.assignments) spec.subject = codingDigest("artifact");
-  const parentId = await app.admit(input);
+  input.mode = mode === "codingOnly" ? mode : "mixed";
+  const forge = mode === "repair" ? localForge(directory, app.clock.now, "mergePull") : undefined;
+  const git = forge ? { head: forge.head, base: forge.base } : undefined;
+  const target = { forge: "example.invalid", baseRepositoryId: "first", headRepositoryId: "first", baseRef: "main", branch: "feature" };
+  for (const spec of input.assignments) spec.subject = git?.head ?? codingDigest("artifact");
+  async function create() {
+    if (!git) return app.admit(input);
+    const change = { ...target, checkout: "fixture:checkout", pullNumber: 12, head: git.head, partition: "team", intent: "repair",
+      evidenceId: "fixture-test", evidenceVersion: "v1", state: "open" } as const;
+    const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+    await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, quiescent: true,
+      observedAt: Date.now(), inventoryRef: codingDigest([]) });
+    const created = await admitChange(app.tasks, app.authority, input, change);
+    assert.ok(created.type === "created");
+    return created.parentId;
+  }
+  const parentId = await create();
   const [producer] = (await app.parent(parentId)).assignments; assert.ok(producer);
   await app.parked(producer.id);
   const condition: CodingCondition = { parentId, producerId: producer.id, revision: 1, activation: 1, writerGeneration: 1,
@@ -35,20 +55,20 @@ async function setup(t: TestContext, mixed = true) {
     subject: producer.spec.subject, predicate: producer.spec.predicate };
   const installed = { assignmentId: producer.id, writer: "writer", verifier: "independent", predicate: condition.predicate,
     predicateVersion: 1, environment: "fixture", procedure: "artifact-check" };
-  const bytes = Buffer.from("artifact"), digest = createHash("sha256").update(bytes).digest("hex");
-  const proof: CodingProof = { ...installed, parentId, revision: 1, activation: 1, writerGeneration: 1, sequence: 1,
-    subject: condition.subject, artifactDigest: condition.subject, startedAt: app.clock.now(), finishedAt: app.clock.now(),
+  const bytes = forge?.inspectCandidate() ?? Buffer.from("artifact"), digest = createHash("sha256").update(bytes).digest("hex");
+  const proof: CodingProof = { ...installed, ...(git && { git }), parentId, revision: 1, activation: 1, writerGeneration: 1, sequence: 1,
+    subject: condition.subject, artifactDigest: forge ? forge.evidence(forge.head) : condition.subject, startedAt: app.clock.now(), finishedAt: app.clock.now(),
     provenance: "fixture", checks: [{ name: "digest", verdict: "pass" }], evidence: [{ ref: "retained", digest }], verdict: "pass", prerequisiteResultIds: [] };
   const trust = { valid: true };
   const policy = { ...installed, grantRef: "grant-to-verify", maxAgeMs: 60_000, checks: ["digest"] };
   const proofs = () => app.authority.installProofs({
     policy: () => trust.valid ? policy : undefined,
-    observe: () => ({ assignmentId: producer.id, verifier: installed.verifier, subject: proof.subject, artifactDigest: proof.artifactDigest,
+    observe: () => ({ ...(git && { git }), assignmentId: producer.id, verifier: installed.verifier, subject: proof.subject, artifactDigest: proof.artifactDigest,
       observedAt: proof.finishedAt, expiresAt: proof.finishedAt + 60_000, proofDigest: codingDigest(proof), policyDigest: codingDigest(policy) }),
     evidence: ref => ref === "retained" ? bytes : undefined,
   });
   return {
-    get app() { return app; }, parentId, condition, trust,
+    get app() { return app; }, parentId, condition, trust, proofs, forge, target,
     async verify() {
       const result = await proofs().record(proof);
       assert.ok(result);
@@ -89,14 +109,28 @@ for (const early of [true, false]) {
   });
 }
 
-test("a pending result resumes one actual Pi input and replays do not submit another", { timeout: 15_000 }, async t => {
-  const state = await setup(t);
-  const { change, condition, parentId } = state;
+test("a mixed repair waits for one native answer and child delivery after the conditional merge", { timeout: 15_000 }, async t => {
+  const state = await setup(t, "repair");
+  const { change, condition, parentId, forge, target } = state;
+  assert.ok(forge);
   await change(armed);
   const verified = await state.verify();
+  const { head, base } = forge, assignmentId = condition.producerId;
+  const subject = { ...target, head, base, parentId, assignmentId, fingerprint: (await state.app.parent(parentId)).fingerprint,
+    revision: 1, activation: 1, writerGeneration: 1, result: verified.result, action: forge.selection };
+  const publisher = { ...forge.receiver(subject).host, authority: state.app.authority, tasks: state.app.tasks, closed: t.signal, proofs: state.proofs() };
+  state.app.authority.connectPublisher(publisher);
+  const key = await stagePublication(publisher, subject);
+  await state.app.parked(assignmentId, 1, 2);
+  assert.equal(forge.main(), head);
+  const resolve = async () => (await settlement(state.app, parentId, state.proofs(), verified.result, "mergePull")).resolve();
+  new SourceJournal(state.app.session, state.app.tasks);
+  await assert.rejects(resolve(), CodingError);
   await change(verified);
+  await assert.rejects(resolve(), CodingError);
   await state.reopen();
   const { tasks, faux, session } = state.app;
+  new SourceJournal(session, tasks);
   const recipient = await tasks.get(parentId);
   const [input] = recipient.pending; assert.ok(input);
   const conversation = await tasks.conversation(recipient.conversation_id);
@@ -120,6 +154,28 @@ test("a pending result resumes one actual Pi input and replays do not submit ano
   } finally { await tasks.detachActors(); }
   await state.reopen();
   assert.equal(await handoffStatus(state.app.tasks, condition), "answered");
+  const journal = new SourceJournal(state.app.session, state.app.tasks);
+  const [pending] = await journal.events({ provider: "task_outcomes", thread_id: parentId, pending: true });
+  const outcome = pending?.outcome;
+  assert.ok(outcome);
+  await assert.rejects(resolve(), /Native result delivery/);
+  await state.app.session.commit(tx => journal.deliveredIn(tx, outcome), context);
+  const child = await state.app.tasks.createAgent(parentId, { id: "terms", title: "Terms", outcome: "Check the draft",
+    input: "Review the terms", inputId: "review-terms", model: fixtureModel });
+  await state.app.session.commit(tx => state.app.tasks.withdrawIn(tx, parentId, child.id, () => true), context);
+  await state.app.tasks.reportAgent(parentId, child.id, "Terms confirmed.");
+  const [report] = await journal.events({ provider: "task_outcomes", thread_id: parentId, pending: true });
+  assert.ok(report?.outcome);
+  await journal.decide([report.key], { type: "task", task_id: parentId });
+  await assert.rejects(resolve(), /Native result delivery/);
+  const childOutcome = report.outcome;
+  await state.app.session.commit(tx => journal.deliveredIn(tx, childOutcome), context);
+  assert.equal(await resolve(), "delivered");
+  await state.reopen();
+  assert.equal(state.app.authority.held, false);
+  assert.equal((await state.app.tasks.get(parentId)).state.state, "resolved");
+  assert.deepEqual(forge.consumed, [key]);
+  await assert.rejects(state.app.tasks.update(parentId, task => { task.state = { state: "open" }; }));
 });
 
 test("arming reads a committed early proof even without a delivery signal", async t => {
@@ -165,7 +221,7 @@ test("recovery holds delivery when a verified handoff loses its producer backlin
 });
 
 test("a coding-only parent never receives a native continuation", async t => {
-  const { app, change, parentId, verify } = await setup(t, false);
+  const { app, change, parentId, verify } = await setup(t, "codingOnly");
   const verified = await verify();
   await assert.rejects(change(armed), CodingError);
   await assert.rejects(change(verified), CodingError);

@@ -1,6 +1,9 @@
 //! Private session data. None of these types are part of a client task response.
+mod publication;
+
 use super::coding::{EffectProof, EffectTarget};
 use crate::{failover::Sha256Hex, jobs::UtcMillis};
+pub use publication::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -13,6 +16,10 @@ pub struct CodingStorage {
     pub change: CodingChange,
     pub scope: CodingScope,
     pub parent: CodingParent,
+    pub settlement: CodingSettlement,
+    pub retirement: CodingRetirement,
+    pub resource: crate::resources::ResourceRecord,
+    pub removal: CodingRemovalProof,
     pub assignment: CodingAssignment,
     pub transfer_plan: CodingTransferPlan,
     pub quiescence: CodingQuiescence,
@@ -22,6 +29,9 @@ pub struct CodingStorage {
     pub open: CodingOpen,
     pub claim: CodingClaim,
     pub operation: CodingOperation,
+    pub publication: CodingPublication,
+    pub publication_grant: CodingPublicationGrant,
+    pub publication_receipt: CodingPublicationReceipt,
     pub outside: CodingOutside,
     pub fact: CodingFact,
     pub handoff: CodingHandoff,
@@ -186,8 +196,120 @@ pub struct CodingParent {
     pub cleanup_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub resolution: Option<CodingResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(max = 128))]
+    pub retirements: Option<Vec<CodingRetirement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     #[schemars(length(min = 1, max = 128))]
     pub intake: Option<Vec<CodingLinkRef>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingSettlement {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub subject_digest: Sha256Hex,
+    pub observer: String,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    pub writers_quiescent: bool,
+    pub descendants_quiescent: bool,
+    pub inputs_settled: bool,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub quiescence_digest: Sha256Hex,
+    pub result: CodingVerifiedResult,
+    pub destination: String,
+    pub publication: CodingPublicationRequirement,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub delivery_digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingPublicationRequirement {
+    None,
+    Push,
+    OpenPull,
+    MergePull,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingResolution {
+    pub settlement: CodingSettlement,
+    pub resolved_at: UtcMillis,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CodingResourceDisposition {
+    Retained {
+        resource_id: String,
+        #[schemars(length(min = 1, max = 256))]
+        owner: String,
+    },
+    CleanupPending {
+        resource_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(length(min = 1, max = 256))]
+        final_removal_ref: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingRetirement {
+    pub disposition: CodingResourceDisposition,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub target_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attempt: Option<CodingRemovalAttempt>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingRemovalAttempt {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub plan_digest: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub permission_digest: String,
+    pub claimed_at: UtcMillis,
+    pub state: CodingRemovalState,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CodingRemovalState {
+    PossiblySent,
+    Proven {
+        #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+        proof_ref: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingRemovalProof {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub permission_digest: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub proof_ref: String,
+    pub report: crate::resources::ResourceReport,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -777,6 +899,13 @@ pub enum CodingSupervisorRoute {
         previous_task_id: u64,
     },
     #[serde(rename_all = "camelCase")]
+    Retired {
+        #[ts(type = "number")]
+        previous_task_id: u64,
+        ordinal: u32,
+        arm: String,
+    },
+    #[serde(rename_all = "camelCase")]
     Orphaned {
         #[ts(type = "number")]
         previous_task_id: u64,
@@ -1239,6 +1368,9 @@ pub struct CodingOperation {
     pub preconditions_digest: String,
     #[schemars(length(max = 128))]
     pub ordinals: Vec<CodingDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub publication: Option<CodingPublication>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -1276,6 +1408,9 @@ pub struct CodingDispatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub quota_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub publisher: Option<CodingPublicationBinding>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -1314,4 +1449,31 @@ pub enum CodingCheckpoint {
     Act { key: String, observed: String },
     Park { observed: String },
     Retire,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodingSettlement;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn coding_settlement_requires_both_quiescence_and_delivery_evidence() {
+        let mut receipt = json!({
+            "subjectDigest": "a".repeat(64), "observer": "independent",
+            "observedAt": 1000, "expiresAt": 2000,
+            "writersQuiescent": true, "descendantsQuiescent": true, "inputsSettled": true,
+            "quiescenceDigest": "b".repeat(64), "deliveryDigest": "c".repeat(64),
+            "destination": "1", "publication": "openPull",
+            "result": { "resultId": "d".repeat(64), "artifactDigest": "e".repeat(64) }
+        });
+        let saved = from_value::<CodingSettlement>(receipt.clone()).unwrap();
+        assert_eq!(to_value(saved).unwrap(), receipt);
+        for key in ["descendantsQuiescent", "inputsSettled", "deliveryDigest"] {
+            let mut missing = receipt.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(from_value::<CodingSettlement>(missing).is_err());
+        }
+        receipt["quiescenceDigest"] = json!("not a digest");
+        assert!(from_value::<CodingSettlement>(receipt).is_err());
+    }
 }

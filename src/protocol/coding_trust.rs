@@ -8,6 +8,7 @@ use ts_rs::TS;
 pub struct CodingTrustInputs {
     policy: CodingProofPolicy,
     observation: CodingProofObservation,
+    permission: CodingRetirementPermission,
 }
 
 #[derive(Serialize, JsonSchema, TS)]
@@ -50,4 +51,28 @@ pub struct CodingProofObservation {
     git: Option<CodingProofGit>,
     observed_at: UtcMillis,
     expires_at: UtcMillis,
+}
+
+#[derive(Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(rename = "CodingRetirementPermissionInput")]
+pub struct CodingRetirementPermission {
+    #[schemars(length(min = 1, max = 256))]
+    grant_ref: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    target_digest: String,
+    observed_at: UtcMillis,
+    expires_at: UtcMillis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    removal: Option<CodingRemovalApproval>,
+}
+
+#[derive(Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingRemovalApproval {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    plan_digest: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    challenge_digest: String,
 }

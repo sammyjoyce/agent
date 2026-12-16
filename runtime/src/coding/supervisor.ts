@@ -12,6 +12,7 @@ import { actOperation, nextOperationIn, settleOperationIn, wakeQueuedWriterIn, t
 import { reconcileDecisions } from "./decision-state.js";
 import { codingChanged } from "./facts.js";
 import { inspectQuota } from "./metering.js";
+import { actPublication, nextPublicationIn, type PublisherAccess } from "./publisher.js";
 import { quotaInspectionAtIn } from "./quota.js";
 import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, codingSupervisorVersion, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
 
@@ -121,6 +122,7 @@ export function installCodingSupervisor(registry: Registry, binding?: {
   requireTasks(): TaskStore;
   operations(id: string): OperationAccess | undefined;
   answers(): AnswerAccess | undefined;
+  publisher(): PublisherAccess | undefined;
   ready(signal: AbortSignal): Promise<void>;
 }) {
   function bound() {
@@ -167,6 +169,7 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
           const key = nextAnswer(assignment, bound().answers(), runtime.now()) ??
+            await nextPublicationIn(tx, assignment, bound().publisher()) ??
             await nextOperationIn(tx, { tasks, parent, assignment, operations }, access, runtime.now(), mayPlan);
           const observed = await parkingObservationDigest(tx, parent, assignment);
           if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
@@ -186,9 +189,11 @@ export function installCodingSupervisor(registry: Registry, binding?: {
         };
         const { checkpoint } = task.state;
         const operation = parseCoding("operation", await codingOperations.get(owner.requireTasks().session, checkpoint.key));
-        const settle = operation.slot === "answer" ? await actAnswer(runtime, context, checkpoint, owner.answers(), read) : undefined;
+        const settle = operation.publication ? await actPublication(runtime, context, checkpoint, owner.publisher(), read, operation) :
+          operation.slot === "answer" ? await actAnswer(runtime, context, checkpoint, owner.answers(), read) : undefined;
         const access = owner.operations(task.input.assignmentId);
-        const evidence = operation.slot === "answer" ? undefined : await actOperation(runtime, context, checkpoint, access, owner.requireTasks, read);
+        const evidence = operation.publication || operation.slot === "answer" ? undefined :
+          await actOperation(runtime, context, checkpoint, access, owner.requireTasks, read);
         await runtime.commit(async tx => {
           await settle?.(tx);
           const subject = await read(tx);

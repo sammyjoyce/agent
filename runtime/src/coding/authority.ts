@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, type HarnessOptions, type Registry, type Storage } from "@earendil-works/pi-durable";
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
+import type { CodingSettlement } from "../generated/CodingSettlement.js";
 import type { CodingTrustInputs } from "../generated/CodingTrustInputs.js";
 import type { ConversationModels } from "../models.js";
 import { TaskStore } from "../tasks.js";
@@ -10,6 +11,7 @@ import type { AnswerAccess } from "./answers.js";
 import type { WriterAccess } from "./writer.js";
 import type { OperationAccess } from "./operations.js";
 import { CodingProofs } from "./proofs.js";
+import type { PublisherAccess } from "./publisher.js";
 import { CodingError, parseCoding, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
 import { installCodingSupervisor } from "./supervisor.js";
@@ -40,7 +42,25 @@ class ProofTrust {
   evidence(ref: string) { return this.#reads.evidence(ref); }
 }
 
-export type { ProofTrust };
+type ResolutionReads = {
+  readonly proofs: CodingProofs;
+  readonly closed: AbortSignal;
+  current(parentId: string): CodingSettlement | undefined;
+  evidence(digest: string): Uint8Array | undefined;
+};
+
+class ResolutionAccess {
+  readonly #reads: ResolutionReads;
+
+  constructor(readonly authority: CodingAuthority, reads: ResolutionReads) { this.#reads = reads; }
+
+  get proofs() { return this.#reads.proofs; }
+  get closed() { return this.#reads.closed; }
+  current(parentId: string) { return this.#reads.current(parentId); }
+  evidence(digest: string) { return this.#reads.evidence(digest); }
+}
+
+export type { ProofTrust, ResolutionAccess };
 
 function namespaceHold({ reason }: CodingRecoveryHold): boolean {
   switch (reason) {
@@ -68,11 +88,17 @@ export class CodingAuthority {
   private constructor(private readonly tasks: TaskStore, private readonly access: Access, readonly now: () => number) {}
 
   private answers?: AnswerAccess;
+  private publisher?: PublisherAccess;
   private readonly writers = new Map<string, WriterAccess>();
 
   installProofs(reads: ProofReads) {
     this.requireSupervisor(this.tasks);
     return new CodingProofs(this.tasks, this, new ProofTrust(reads));
+  }
+
+  installResolution(reads: ResolutionReads) {
+    this.requireSupervisor(this.tasks);
+    return new ResolutionAccess(this, reads);
   }
 
   connectWriter(access: WriterAccess): void {
@@ -83,6 +109,14 @@ export class CodingAuthority {
     }
     this.writers.set(assignmentId, access);
     access.closed.addEventListener("abort", () => this.writers.delete(assignmentId), { once: true });
+  }
+
+  connectPublisher(access: PublisherAccess): void {
+    this.requireSupervisor(access.tasks);
+    if (access.authority !== this || access.closed.aborted || (this.publisher && !this.publisher.closed.aborted)) {
+      throw new CodingError("Invalid coding publisher channel");
+    }
+    this.publisher = access;
   }
 
   connectAnswers(access: AnswerAccess): void {
@@ -111,6 +145,7 @@ export class CodingAuthority {
         ready,
         operations: id => authority?.writers.get(id) ?? channel,
         answers: () => authority?.answers,
+        publisher: () => authority?.publisher,
         requireTasks() {
           if (!authority) throw new CodingError("Coding session has not opened");
           authority.requireSupervisor(authority.tasks);

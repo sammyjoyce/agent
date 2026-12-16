@@ -6,13 +6,17 @@
     "observation": {
       "$ref": "#/$defs/CodingProofObservation"
     },
+    "permission": {
+      "$ref": "#/$defs/CodingRetirementPermission"
+    },
     "policy": {
       "$ref": "#/$defs/CodingProofPolicy"
     }
   },
   "required": [
     "policy",
-    "observation"
+    "observation",
+    "permission"
   ],
   "$defs": {
     "CodingProofGit": {
@@ -173,6 +177,61 @@
         "procedure",
         "checks",
         "maxAgeMs"
+      ]
+    },
+    "CodingRemovalApproval": {
+      "type": "object",
+      "properties": {
+        "challengeDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "planDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "planDigest",
+        "challengeDigest"
+      ]
+    },
+    "CodingRetirementPermission": {
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "grantRef": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1
+        },
+        "observedAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "removal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingRemovalApproval"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "grantRef",
+        "targetDigest",
+        "observedAt",
+        "expiresAt"
       ]
     },
     "UtcMillis": {
