@@ -18,7 +18,7 @@ import type { UnfinishedDelivery } from "../../src/generated/UnfinishedDelivery.
 import type { UnfinishedToolCall } from "../../src/generated/UnfinishedToolCall.js";
 import { protocolLines } from "../../src/protocol.js";
 import { claimStart, note, openOwner, stage } from "./failover-state.js";
-import { startAuthority } from "./failover-workerd.js";
+import { startAuthority, type LocalAuthority } from "./failover-workerd.js";
 
 export const HOLDERS = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"] as const;
 const COORDINATORS = Array.from({ length: 24 }, (_, index) => `aaaaaaaa-aaaa-4aaa-8aaa-${index.toString(16).padStart(12, "0")}`);
@@ -56,10 +56,11 @@ export async function fingerprint(root: string): Promise<Map<string, string>> {
   return files;
 }
 
-export async function until(ready: () => boolean | Promise<boolean>, what: string, timeoutMs = 20_000): Promise<void> {
+export async function until(ready: () => boolean | Promise<boolean>, what: string, timeoutMs = 20_000, signal?: AbortSignal): Promise<void> {
   for (const deadline = Date.now() + timeoutMs; !await ready();) {
+    signal?.throwIfAborted();
     if (Date.now() > deadline) throw new Error(`Timed out waiting: ${what}`);
-    await delay(25);
+    await delay(25, undefined, signal === undefined ? { ref: false } : { signal, ref: false });
   }
 }
 
@@ -83,7 +84,7 @@ export class Host {
     await until(async () => {
       assert.equal(server.child.exitCode, null, "The coordinator must stay up while its state directory is made");
       return await exists(join(this.state, "agent.sock")) && await this.answers();
-    }, "the production coordinator answers on its socket");
+    }, "the production coordinator answers on its socket", 20_000, this.world.signal);
     server.child.kill("SIGINT");
     const stopped = await server.done;
     assert.equal(stopped.code, 0, stopped.stderr);
@@ -147,26 +148,63 @@ export class Host {
 export class World {
   private coordinators = 0;
   private constructor(readonly directory: string, readonly authorityUrl: string, readonly binary: string, readonly runtime: string, private readonly bin: string,
-    private readonly credentials: readonly { coordinator: string; holder: string | null; token: string }[], private readonly children: Set<ChildProcess>) {}
+    private readonly credentials: readonly { coordinator: string; holder: string | null; token: string }[], private readonly children: Set<ChildProcess>,
+    readonly signal: AbortSignal, private readonly isClosed: () => boolean) {}
 
   static async start(t: TestContext, options: { readonly maxDatabaseBytes?: number } = {}): Promise<World> {
     const directory = await mkdtemp("/tmp/bb-failover-");
     const children = new Set<ChildProcess>();
-    t.after(async () => {
-      for (const child of children) if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* It already ended. */ }
-      await rm(directory, { recursive: true, force: true });
-    });
-    const authority = await startAuthority({
+    let authority: LocalAuthority | undefined;
+    let closed = false;
+    let cleaning: Promise<void> | undefined;
+    const stopChildren = async () => {
+      const exits: Promise<unknown>[] = [];
+      for (const child of children) {
+        if (child.exitCode === null && child.signalCode === null) {
+          exits.push(new Promise<void>((resolve) => { child.once("close", () => resolve()); }));
+        }
+        if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* It already ended. */ }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+      }
+      if (exits.length > 0) {
+        await Promise.race([Promise.allSettled(exits), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
+      }
+    };
+    const cleanup = () => {
+      return cleaning ??= (async () => {
+        closed = true;
+        t.signal.removeEventListener("abort", onAbort);
+        try {
+          await stopChildren();
+        } finally {
+          try {
+            await authority?.stop();
+          } finally {
+            await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+          }
+        }
+      })();
+    };
+    const onAbort = () => { void cleanup().catch(() => {}); };
+    t.signal.addEventListener("abort", onAbort, { once: true });
+    t.after(() => cleanup());
+    authority = await startAuthority({
       context: t,
       grants: COORDINATORS.flatMap((coordinator) => HOLDERS.map((holder) => ({ coordinator, holder }))),
       ...(options.maxDatabaseBytes === undefined ? {} : { maxDatabaseBytes: options.maxDatabaseBytes }),
     });
+    if (closed || t.signal.aborted) {
+      await cleanup();
+      throw new Error("The failover test world closed during startup");
+    }
     const bin = join(directory, "bin"), runtime = join(directory, "runtime");
     await mkdir(bin, { mode: 0o700 });
     await symlink(process.execPath, join(bin, "node"));
     await linkRuntime(runtime, fileURLToPath(new URL("../../src/bridge.js", import.meta.url)));
     const binary = process.env.AGENT_TEST_BINARY ?? fileURLToPath(new URL("../../../../target/debug/beep-boop", import.meta.url));
-    return new World(directory, authority.url, binary, runtime, bin, authority.credentials, children);
+    return new World(directory, authority.url, binary, runtime, bin, authority.credentials, children, t.signal, () => closed);
   }
 
   coordinator(): string {
@@ -175,8 +213,13 @@ export class World {
     return id;
   }
 
+  private assertOpen(): void {
+    if (this.isClosed() || this.signal.aborted) throw new Error("The failover test world has closed");
+  }
+
   /** A host of `coordinatorId` with its own holder. `url` routes its commands through a fault proxy. */
   async host(coordinatorId: string, holder: string, url = this.authorityUrl): Promise<Host> {
+    this.assertOpen();
     const home = await mkdtemp(join(this.directory, "h"));
     const token = this.credentials.find((credential) => credential.coordinator === coordinatorId && credential.holder === holder)?.token;
     if (token === undefined) throw new Error(`The fixture holds no credential for holder ${holder}`);
@@ -190,15 +233,24 @@ export class World {
 
   /** A runtime directory whose `bridge.js` is `bridge`, beside the real operator and database scripts. */
   async runtimeWith(bridge: string): Promise<string> {
+    this.assertOpen();
     const runtime = await mkdtemp(join(this.directory, "r"));
     await linkRuntime(runtime, bridge);
     return runtime;
   }
 
   spawn(args: string[], home: string): Running {
+    this.assertOpen();
     const env = { PATH: this.bin, HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"), TMPDIR: this.directory,
       AGENT_SQLITE_VEC: process.env.AGENT_SQLITE_VEC };
     const child = spawn(this.binary, args, { cwd: home, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    if (this.isClosed() || this.signal.aborted) {
+      if (child.pid !== undefined) try { process.kill(-child.pid, "SIGKILL"); } catch { /* It already ended. */ }
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      throw new Error("The failover test world has closed");
+    }
     this.children.add(child);
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (value: string) => { stdout += value; });

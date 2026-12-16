@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,14 +52,49 @@ function signalGroup(group: number, signal: NodeJS.Signals | 0): boolean {
   }
 }
 
-async function stopGroup(group: number): Promise<void> {
-  signalGroup(group, "SIGTERM");
-  const force = Date.now() + 5_000, deadline = force + 10_000;
-  while (signalGroup(group, 0)) {
-    if (Date.now() > deadline) throw new Error(`Process group ${group} of wrangler dev outlived SIGKILL`);
-    if (Date.now() > force) signalGroup(group, "SIGKILL");
-    await new Promise((resolve) => setTimeout(resolve, 25));
+async function hasLiveMember(group: number): Promise<boolean> {
+  if (!signalGroup(group, 0)) return false;
+  if (process.platform !== "linux") return true;
+  try {
+    for (const entry of await readdir("/proc")) {
+      if (!/^\d+$/u.test(entry)) continue;
+      const stat = await readFile(`/proc/${entry}/stat`, "utf8").catch(() => "");
+      const close = stat.lastIndexOf(")");
+      if (close < 0) continue;
+      const fields = stat.slice(close + 2).split(" ");
+      if (Number(fields[2]) === group && fields[0] !== "Z") return true;
+    }
+    return false;
+  } catch {
+    return true;
   }
+}
+
+async function stopGroup(group: number, child: ChildProcess | undefined, forceAfterMs = 5_000): Promise<void> {
+  signalGroup(group, "SIGTERM");
+  const force = Date.now() + forceAfterMs, deadline = force + 10_000;
+  let forced = false;
+  while (signalGroup(group, 0)) {
+    if (Date.now() > force) {
+      if (!forced) {
+        forced = true;
+        child?.stdin?.destroy();
+      }
+      signalGroup(group, "SIGKILL");
+      if (!await hasLiveMember(group)) return;
+    }
+    if (Date.now() > deadline) throw new Error(`Process group ${group} of wrangler dev outlived SIGKILL`);
+    await new Promise((resolve) => setTimeout(resolve, 25).unref());
+  }
+}
+
+function detachChild(child: ChildProcess | undefined): void {
+  if (child === undefined) return;
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  if (child.connected) child.disconnect();
+  child.unref();
 }
 
 /**
@@ -69,7 +104,7 @@ async function stopGroup(group: number): Promise<void> {
  * Cloudflare.
  */
 export async function startAuthority(options: {
-  readonly context: { after(hook: () => Promise<void>): void };
+  readonly context: { after(hook: () => Promise<void>): void; readonly signal?: AbortSignal };
   readonly grants: readonly AuthorityGrant[];
   readonly maxDatabaseBytes?: number;
   readonly trimBatchRows?: number;
@@ -87,10 +122,13 @@ export async function startAuthority(options: {
   Object.assign(env, { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), WRANGLER_SEND_METRICS: "false",
     WRANGLER_HIDE_BANNER: "true", CLOUDFLARE_CF_FETCH_ENABLED: "false" });
 
+  let child: ChildProcess | undefined;
   let group: number | undefined;
   let boundUrl: string;
+  let stopping: Promise<void> | undefined;
 
   async function launch(): Promise<string> {
+    options.context.signal?.throwIfAborted();
     const vars = [`AUTHORITY_CREDENTIALS:${secret}`];
     if (options.maxDatabaseBytes !== undefined) vars.push(`AUTHORITY_MAX_DATABASE_BYTES:${options.maxDatabaseBytes}`);
     if (options.trimBatchRows !== undefined) vars.push(`AUTHORITY_TRIM_BATCH_ROWS:${options.trimBatchRows}`);
@@ -98,27 +136,29 @@ export async function startAuthority(options: {
       "--ip", "127.0.0.1", "--port", "0", "--inspector-port", "0",
       "--persist-to", join(directory, "state"), "--show-interactive-dev-session=false", "--log-level", "warn",
       ...vars.flatMap((entry) => ["--var", entry])], { cwd: directory, env, detached: true, stdio: ["pipe", "pipe", "pipe", "ipc"] });
+    child = started;
     group = started.pid;
     let output = "";
     const collect = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-20_000); };
     started.stdout?.on("data", collect);
     started.stderr?.on("data", collect);
     const startup = new AbortController();
+    const startupSignal = options.context.signal === undefined ? startup.signal : AbortSignal.any([startup.signal, options.context.signal]);
     const timer = setTimeout(() => startup.abort(new Error(`wrangler dev did not answer within 90 s:\n${output}`)), 90_000);
     started.once("error", (error) => startup.abort(error));
     started.once("exit", (code, signal) => startup.abort(new Error(code === 127 ? MISSING_WRANGLER :
       `wrangler dev exited (${code ?? signal}) before it answered:\n${output}`)));
     try {
       // Wrangler reports the port its proxy actually bound.
-      const [message] = await once(started, "message", { signal: startup.signal });
+      const [message] = await once(started, "message", { signal: startupSignal });
       const ready = JSON.parse(message);
       assert.equal(ready.event, "DEV_SERVER_READY");
       assert.equal(ready.ip, "127.0.0.1");
       assert.ok(Number.isInteger(ready.port) && ready.port > 0 && ready.port <= 65535);
       const url = `http://127.0.0.1:${ready.port}`;
       for (;;) {
-        startup.signal.throwIfAborted();
-        const signal = AbortSignal.any([startup.signal, AbortSignal.timeout(1_000)]);
+        startupSignal.throwIfAborted();
+        const signal = AbortSignal.any([startupSignal, AbortSignal.timeout(1_000)]);
         const response = await fetch(url, { signal, redirect: "manual" }).catch(() => undefined);
         if (response !== undefined) {
           assert.equal(response.status, 400, `Unexpected response from ${url}`);
@@ -129,10 +169,10 @@ export async function startAuthority(options: {
             if (error !== signal.reason) throw error;
           }
         }
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, 100).unref());
       }
     } catch (error) {
-      const failure = startup.signal.reason ?? error;
+      const failure = startupSignal.reason ?? error;
       await halt();
       throw failure;
     } finally {
@@ -140,25 +180,38 @@ export async function startAuthority(options: {
     }
   }
 
-  async function halt(): Promise<void> {
-    if (group !== undefined) await stopGroup(group);
+  async function halt(forceAfterMs = 5_000): Promise<void> {
+    const targetGroup = group, targetChild = child;
+    group = undefined;
+    child = undefined;
+    try {
+      if (targetGroup !== undefined) await stopGroup(targetGroup, targetChild, forceAfterMs);
+    } finally {
+      detachChild(targetChild);
+    }
   }
 
-  let stopped = false;
+  const onAbort = () => { void authority.stop().catch(() => {}); };
   const authority: LocalAuthority = {
     get url() { return boundUrl; },
     credentials,
-    async stop() {
-      if (stopped) return;
-      stopped = true;
-      await halt();
-      await rm(directory, { recursive: true, force: true });
+    stop() {
+      return stopping ??= (async () => {
+        options.context.signal?.removeEventListener("abort", onAbort);
+        try {
+          await halt(options.context.signal?.aborted ? 1_000 : 5_000);
+        } finally {
+          await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+        }
+      })();
     },
     async restart() {
+      if (stopping !== undefined || options.context.signal?.aborted) throw new Error("Local authority has stopped");
       await halt();
       boundUrl = await launch();
     },
   };
+  options.context.signal?.addEventListener("abort", onAbort, { once: true });
   options.context.after(() => authority.stop());
   boundUrl = await launch();
   return authority;

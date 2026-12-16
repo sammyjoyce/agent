@@ -6,7 +6,7 @@ import { constants, DatabaseSync, type StatementSync } from "node:sqlite";
 import { test } from "node:test";
 import { backfillCandidates, candidateRanks } from "../src/search-candidates.js";
 import { mutatePublished } from "../src/search-mutations.js";
-import { SearchIndex, type Embed, type SearchRecord } from "../src/search.js";
+import { seedPublishedConversation } from "./fixtures/search-seed.js";
 
 class ObservedDatabase extends DatabaseSync {
   readonly statements: StatementSync[] = [];
@@ -17,18 +17,19 @@ class ObservedDatabase extends DatabaseSync {
 
 test("candidate batches resume their durable cursor, roll back cancellation and preserve publication ownership", { timeout: 60_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "agent-candidate-checkpoint-")), path = join(directory, "search.sqlite");
-  const index = new SearchIndex(path), vector = Array<number>(256).fill(1 / 16);
-  const embed: Embed = async texts => ({ space: { id: "candidate-checkpoint", model_revision: "synthetic", model_digest: "synthetic",
-    dimensions: 256, pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => vector) });
-  async function* records(): AsyncIterable<SearchRecord> {
-    for (let ordinal = 0; ordinal < 32768; ordinal++) yield { entry_id: `entry-${ordinal}`, ordinal, text: `Synthetic record ${ordinal}`, source_refs: [] };
-  }
+  const vector = Array<number>(256).fill(1 / 16);
+  const vectorBytes = new Uint8Array(new Float32Array(vector).buffer);
+  const space = { id: "candidate-checkpoint", model_revision: "synthetic", model_digest: "synthetic",
+    dimensions: 256, pooling: "last", normalization: "l2", instruction_version: 1 };
   let db: ObservedDatabase | undefined;
   try {
-    await index.upsert("retained", "one", records(), embed); await index.close();
+    await seedPublishedConversation({
+      path, conversationId: "retained", watermark: "one", space, count: 32768,
+      text: ordinal => `Synthetic record ${ordinal}`, embedding: () => vectorBytes,
+    });
     db = new ObservedDatabase(path, { allowExtension: true });
     const database = db, extension = process.env.AGENT_SQLITE_VEC; assert.ok(extension); database.loadExtension(extension);
-    database.exec("DROP TABLE IF EXISTS chunk_candidates; DELETE FROM metadata WHERE key='binary_candidates_v1'");
+    database.exec("PRAGMA synchronous=NORMAL; DROP TABLE IF EXISTS chunk_candidates; DELETE FROM metadata WHERE key='binary_candidates_v1'");
     const cursor = () => database.prepare("SELECT value FROM metadata WHERE key='binary_candidates_v1'").get()?.value;
     const count = () => database.prepare("SELECT count(*) AS n FROM chunk_candidates").get()?.n;
     assert.equal(backfillCandidates(database, () => false), true);
@@ -71,5 +72,5 @@ test("candidate batches resume their durable cursor, roll back cancellation and 
       sql: statement.sourceSQL, plan: database.prepare("EXPLAIN QUERY PLAN " + statement.expandedSQL).all(),
     }));
     t.diagnostic(JSON.stringify({ candidatePublicationPlans: plans }));
-  } finally { db?.close(); await index.close(); await rm(directory, { recursive: true, force: true }); }
+  } finally { db?.close(); await rm(directory, { recursive: true, force: true }); }
 });

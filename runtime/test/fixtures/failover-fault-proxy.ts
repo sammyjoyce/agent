@@ -91,11 +91,15 @@ export async function startFaultProxy(t: TestContext, upstream: string) {
   }
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const stop = async () => {
+  let stopping: Promise<void> | undefined;
+  const onAbort = () => { void stop(); };
+  const stop = () => stopping ??= (async () => {
+    t.signal.removeEventListener("abort", onAbort);
     for (const response of held) response.destroy();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-  };
+  })();
+  t.signal.addEventListener("abort", onAbort, { once: true });
   t.after(stop);
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,

@@ -193,13 +193,41 @@ async function taskTerminal(t: TestContext, name: string) {
   const blockId = task.worker.binding.block_id;
   const launch = sessions(join(homes[0], "rex.json")).find((session) => session.block_id === blockId); assert.ok(launch);
   const recoveries = join(homes[0], "state", "recovery"), pidFile = join(directory, "terminal-pid");
+  const diagnostics = join(homes[0], "state", "diagnostics", "runtime.jsonl");
+  const readyAttachments = async () => {
+    const log = await readFile(diagnostics, "utf8").catch(() => "");
+    const runTasks = new Set<number>(), ready = new Set<number>();
+    for (const line of log.split("\n")) {
+      if (line.length === 0) continue;
+      let record: { request_id?: unknown; task_id?: unknown; event?: unknown; command?: unknown };
+      try { record = JSON.parse(line) as typeof record; } catch { continue; }
+      if (record.task_id !== task.id || typeof record.request_id !== "number") continue;
+      if (record.event === "command_sent" && record.command === "run_task") runTasks.add(record.request_id);
+      else if (record.event === "ready") ready.add(record.request_id);
+    }
+    let count = 0;
+    for (const id of ready) if (runTasks.has(id)) count += 1;
+    return count;
+  };
+  let initialAttachments = 0;
   return {
     ...world, task, worker: task.worker, recoveries,
     attach: async (...flags: string[]) => {
+      const before = await readyAttachments();
       const terminal = start(0, [...flags, ...launch.command.slice(1)], undefined,
         { REX_SESSION: launch.session_id, REX_BLOCK: launch.block_id, AGENT_TEST_TERMINAL_PID: pidFile }, true, true);
-      await until(async () => terminal.output().includes(title), "The task terminal must attach to its task");
+      await until(async () => terminal.output().includes(title) && (await readyAttachments()) > before,
+        "The task terminal must attach to its task");
+      initialAttachments = await readyAttachments();
       return terminal;
+    },
+    surviveReleases: async (terminal: OwnedProcess, releases: number, message: string) => {
+      const target = initialAttachments + releases;
+      await until(async () => {
+        assert.equal(terminal.child.exitCode, null, `${message}: ${terminal.errors()}`);
+        return (await readyAttachments()) >= target;
+      }, `${message} (expected ${releases} releases)`, () => terminal.output().slice(-2000),
+        Math.max(15_000, RELEASE_SECONDS * (releases + 4) * 1_000));
     },
     /** The run-task process inside the pseudo-terminal. `terminal.child` is the driver that owns the pseudo-terminal. */
     runTaskPid: async () => Number(await readFile(pidFile, "utf8")),
@@ -244,7 +272,7 @@ test("a released task terminal with nothing typed exits normally", { timeout: 60
 });
 
 test("a draft typed in a task terminal's own view outlives the release and is still there", { timeout: 90_000 }, async (t) => {
-  const { task, attach, finish, until, script, tasks, saved } = await taskTerminal(t, "Own draft");
+  const { task, attach, finish, until, script, tasks, saved, surviveReleases } = await taskTerminal(t, "Own draft");
   const draft = "fixture-own-draft: check the audit once more";
   await script("fixture-own-draft", [{ text: "Checked the own draft audit again." }]);
   const terminal = await attach();
@@ -252,8 +280,7 @@ test("a draft typed in a task terminal's own view outlives the release and is st
   await finish();
   await until(async () => terminal.output().includes("Own draft audit finished."), "The task must finish");
   assert.equal((await tasks()).find((item) => item.id === task.id)?.state.state, "resolved");
-  assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 3_000, "running")]), "running",
-    "A terminal that holds a draft for its own task must outlive the grace: " + terminal.errors());
+  await surviveReleases(terminal, 2, "A terminal that holds a draft for its own task must outlive the grace");
   assert.deepEqual(await saved().catch(() => []), [], "The draft stays in the terminal, not in a recovery file");
   terminal.child.stdin.write("\r");
   await until(async () => terminal.output().includes("Checked the own draft audit again."), "The task must answer the draft once it is sent",
@@ -312,9 +339,8 @@ for (const [held, name, then] of [
 ] as const) {
   test(`an input that a release caught does not end a terminal with ${held}, and a quit saves the input under its task and holds`,
     { timeout: 120_000 }, async (t) => {
-      const { terminal, until, saved, savedOnlyUnderItsTask } = await caughtAtRelease(t, name, then);
-      assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 3_000 + 1_000, "running")]), "running",
-        "A terminal in use must outlive three graces: " + terminal.errors());
+      const { terminal, until, saved, savedOnlyUnderItsTask, surviveReleases } = await caughtAtRelease(t, name, then);
+      await surviveReleases(terminal, 3, "A terminal in use must outlive three graces");
       assert.deepEqual(await saved().catch(() => []), [], "Nothing is saved while the terminal stays");
       await quit(terminal);
       await heldWith(terminal, until, await savedOnlyUnderItsTask());
@@ -325,7 +351,7 @@ for (const [held, name, then] of [
 
 test("an input that the task places while the terminal shows another conversation does not end the terminal and is never saved as unsent",
   { timeout: 120_000 }, async (t) => {
-    const { task, attach, finish, until, script, cli, saved } = await taskTerminal(t, "Placed elsewhere");
+    const { task, attach, finish, until, script, cli, saved, surviveReleases } = await taskTerminal(t, "Placed elsewhere");
     const note = "fixture-steer-note: also check the summary", draft = "fixture-steer-main: is the audit done?";
     await script("fixture-steer-note", [{ tool: "record_task", args: { summary: "Checked the summary.",
       state: { state: "resolved", evidence: "The synthetic summary passed." } } }, { text: "The summary is checked." }]);
@@ -338,8 +364,7 @@ test("an input that the task places while the terminal shows another conversatio
     await finish();
     await until(async () => (await cli(0, ["tasks", "read", task.id])).some((event) => event.type === "task" &&
       event.history.includes("The summary is checked.") && event.task.state.state === "resolved"), "The task must answer the note and resolve");
-    assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 3_000 + 1_000, "running")]), "running",
-      "A terminal that shows another conversation must outlive three graces: " + terminal.errors());
+    await surviveReleases(terminal, 3, "A terminal that shows another conversation must outlive three graces");
     terminal.child.stdin.write("\r");
     await until(async () => terminal.output().includes("The placed elsewhere audit is done."), "The main agent must answer the whole draft",
       () => terminal.output().slice(-2000), 30_000);
@@ -349,15 +374,14 @@ test("an input that the task places while the terminal shows another conversatio
   });
 
 test("a plain task terminal attaches again at every release, because it cannot see a line that is typed and not entered", { timeout: 120_000 }, async (t) => {
-  const { task, attach, finish, until, script, cli } = await taskTerminal(t, "Plain terminal");
+  const { task, attach, finish, until, script, cli, surviveReleases } = await taskTerminal(t, "Plain terminal");
   const line = "fixture-plain-line: check the audit once more";
   await script("fixture-plain-line", [{ text: "Checked the plain terminal audit again." }]);
   const terminal = await attach("--no-tui");
   await finish();
   await until(async () => terminal.output().includes("Plain terminal audit finished."), "The task must finish");
   terminal.child.stdin.write(line);
-  assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 3_000 + 1_000, "running")]), "running",
-    "A plain terminal must outlive three graces: " + terminal.errors());
+  await surviveReleases(terminal, 3, "A plain terminal must outlive three graces");
   const shown = terminal.output();
   assert.equal(shown.split("Plain terminal audit finished.").length - 1, 1, "Attaching again must not print the history again: " + shown.slice(-2000));
   terminal.child.stdin.write("\r");
@@ -385,13 +409,13 @@ test("a task terminal that loses its coordinator saves its own draft under its t
 
 for (const signal of ["SIGTERM", "SIGHUP"] as const) {
   test(`${signal} to a task terminal that attached again after a release saves its draft under its task and ends it without a wait`, { timeout: 60_000 }, async (t) => {
-    const { task, worker, attach, finish, until, saved, runTaskPid } = await taskTerminal(t, "Signalled draft");
+    const { task, worker, attach, finish, until, saved, runTaskPid, surviveReleases } = await taskTerminal(t, "Signalled draft");
     const draft = "An unsent note for later";
     const terminal = await attach();
     await type(terminal, draft);
     await finish();
     await until(async () => terminal.output().includes("Signalled draft audit finished."), "The task must finish");
-    assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 1_500, "running")]), "running", "The draft keeps the terminal past its release");
+    await surviveReleases(terminal, 1, "The draft keeps the terminal past its release");
     process.kill(await runTaskPid(), signal);
     assert.notEqual(await terminal.exited, 0, "A signal is not a normal end");
     const [file, ...others] = await saved(); assert.ok(file !== undefined && others.length === 0);
@@ -430,13 +454,12 @@ test("a task terminal that cannot save its unsent draft shows it and waits for E
 });
 
 test("a released task terminal that shows another conversation stays attached to its task", { timeout: 90_000 }, async (t) => {
-  const { task, homes, attach, finish, until, cli, script, tasks } = await taskTerminal(t, "Switched view");
+  const { task, homes, attach, finish, until, cli, script, tasks, surviveReleases } = await taskTerminal(t, "Switched view");
   const terminal = await attach();
   await showMain(terminal, until);
   await finish();
   await until(async () => (await tasks()).find((item) => item.id === task.id)?.state.state === "resolved", "The task must resolve");
-  assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 3_000, "running")]), "running",
-    "A terminal in use for another conversation must outlive the grace: " + terminal.errors());
+  await surviveReleases(terminal, 2, "A terminal in use for another conversation must outlive the grace");
   const rexCalls = async () => (await readFile(join(homes[0], "rex.json.calls"), "utf8")).trim().split("\n").length;
   const before = await rexCalls();
   await script("fixture-switched-followup", [{ text: "Checked the switched view audit again." }]);
@@ -458,7 +481,7 @@ test("a task terminal that came back to its task from another conversation is re
 });
 
 test("a draft typed in another conversation outlives the release of its task terminal", { timeout: 90_000 }, async (t) => {
-  const { task, attach, finish, until, script, tasks, saved } = await taskTerminal(t, "Kept draft");
+  const { task, attach, finish, until, script, tasks, saved, surviveReleases } = await taskTerminal(t, "Kept draft");
   const draft = "fixture-kept-draft: is the audit done?";
   await script("fixture-kept-draft", [{ text: "The kept draft audit is done." }]);
   const terminal = await attach();
@@ -466,8 +489,7 @@ test("a draft typed in another conversation outlives the release of its task ter
   await type(terminal, draft);
   await finish();
   await until(async () => (await tasks()).find((item) => item.id === task.id)?.state.state === "resolved", "The task must resolve");
-  assert.equal(await Promise.race([terminal.exited, sleep(RELEASE_SECONDS * 3_000, "running")]), "running",
-    "A terminal that holds a draft for another conversation must outlive the grace: " + terminal.errors());
+  await surviveReleases(terminal, 2, "A terminal that holds a draft for another conversation must outlive the grace");
   assert.deepEqual(await saved().catch(() => []), [], "The draft stays in the terminal, not in a recovery file");
   terminal.child.stdin.write("\r");
   await until(async () => terminal.output().includes("The kept draft audit is done."), "The main agent must answer the draft once it is sent",
