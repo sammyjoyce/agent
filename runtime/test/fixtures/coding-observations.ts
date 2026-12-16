@@ -16,6 +16,9 @@ const host_id = "11111111-1111-4111-8111-111111111111";
 const instance_id = "22222222-2222-4222-8222-222222222222";
 const session_id = "session:" + randomUUID(), window_id = "window:" + randomUUID(), block_id = "block:" + randomUUID();
 const server = createServer();
+const secret = "private-payload";
+const tail = ("\nerror: " + secret + "\nwarning: " + secret + "\n").padStart(64, "x");
+const output = Buffer.from("x".repeat(100_000) + tail);
 const sockets = new WebSocketServer({ server, path: "/api/control" });
 let observing: WebSocket | undefined;
 const closed = (block_id: string, seq: number) => JSON.stringify({ type: "event", seq, payload: { type: "session_event",
@@ -48,6 +51,33 @@ sockets.on("connection", (socket) => {
       inspected = true;
       if (mode() === "race") socket.send(closed(block_id, 1));
       respond({ child: { pid: 42, user_id: 123, name: "fixture", argv0: "private" }, last_exit: null });
+    } else if (method === "com.superlogical.terminal.format") {
+      assert.ok(attached);
+      assert.deepEqual(payload, { session_id, block_id, args: { format: "text", max_bytes: 16 } });
+      if (mode() === "tiny") respond({ content: secret, total: 15, eof: true });
+      else if (mode() === "empty") respond({ content: "", total: 0, eof: true });
+      else if (mode() === "max-tail") respond({ content: secret, total: 4096, id: 17, eof: false });
+      else respond({ content: secret, total: output.length, id: 17, eof: false });
+    } else if (method === "com.superlogical.terminal.blob_read") {
+      assert.ok(attached);
+      const { args } = payload;
+      assert.equal(args.id, 17);
+      if (mode() === "max-tail") {
+        assert.equal(args.offset, 0);
+        assert.ok(args.max_bytes > 0 && args.max_bytes <= 6 * 4096 + 2);
+        respond({ id: 17, total: 4096, data: "\n".repeat(4096), eof: true });
+        return;
+      }
+      assert.ok(args.max_bytes > 0 && args.max_bytes <= 6 * 64 + 2);
+      assert.ok([100_000, 100_012].includes(args.offset));
+      const ranged = ["range", "changed-total", "no-progress"].includes(mode());
+      if (ranged) assert.equal(args.max_bytes, 64);
+      const end = ranged && args.offset === 100_000 ? 100_012 : output.length;
+      const data = output.subarray(args.offset, end).toString();
+      inspected = true;
+      const total = output.length + Number(mode() === "changed-total" && args.offset === 100_012);
+      respond({ id: mode() === "wrong-blob" ? 18 : 17, total, eof: mode() !== "wrong-end" && end === total,
+        data: mode() === "overflow" ? data + secret : mode() === "split" ? "\ufffd" + data.slice(3) : mode() === "no-progress" ? "" : data });
     } else assert.fail("Unexpected Rex method: " + method);
   });
 });
@@ -68,7 +98,39 @@ async function probe(id: number): Promise<string> {
     assignment_id: "1".repeat(64), writer_generation: 1, attempt_id: randomUUID(),
   }, signal);
   if (!description) return "unavailable";
-  const snapshot = await coding.observe(description, { host_id, rex_instance_id: instance_id, session_id, window_id, block_id }, signal);
+  const binding = { host_id, rex_instance_id: instance_id, session_id, window_id, block_id };
+  const name = mode();
+  if (["tail", "range", "overflow", "wrong-blob", "wrong-end", "split", "past-end", "oversize", "tiny", "empty", "max-tail",
+    "no-progress", "changed-total"].includes(name)) {
+    const offset = ["range", "changed-total", "no-progress"].includes(name) ? 100_000 : name === "past-end" ? output.length + 1 : null;
+    const max_bytes = name === "oversize" ? 4097 : name === "max-tail" ? 4096 : 64;
+    const result = await coding.anomaly(description, binding, { offset, max_bytes }, signal);
+    if (result.type === "incomplete") return result.reason;
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 256);
+    if (name === "tiny" || name === "empty" || name === "max-tail") {
+      const total = name === "tiny" ? 15 : name === "empty" ? 0 : 4096;
+      assert.deepEqual(result.page, { start: 0, end: total, total, line_breaks: name === "max-tail" ? 4096 : 0,
+        tail: name === "tiny" ? ["partial"] : name === "empty" ? [] : Array(8).fill("redacted") });
+      return name;
+    }
+    if (name === "range" || name === "changed-total") {
+      assert.equal(result.page.start, 100_000);
+      assert.equal(result.page.end, 100_012);
+      assert.equal(result.page.total, output.length);
+      assert.ok(result.next);
+      const last = await result.next();
+      if (last.type === "incomplete") return last.reason;
+      assert.ok(!last.next);
+      assert.equal(last.page.start, 100_012);
+      assert.equal(last.page.end, output.length);
+      assert.equal(last.page.line_breaks + result.page.line_breaks, 3);
+      assert.deepEqual(await result.next(), { type: "incomplete", reason: "gap" });
+      return "pages";
+    }
+    assert.equal(result.next, undefined);
+    return JSON.stringify(result.page);
+  }
+  const snapshot = await coding.observe(description, binding, signal);
   if (snapshot.type === "incomplete") return snapshot.reason;
   assert.deepEqual(snapshot.process, { type: "running", pid: 42 });
   assert.ok(observing);
@@ -81,6 +143,7 @@ async function probe(id: number): Promise<string> {
 }
 
 for await (const line of protocolLines(process.stdin)) {
+  assert.doesNotMatch(line, /private-payload|blob_id/u);
   const frame: unknown = JSON.parse(line);
   assert.ok(validRequest(frame), JSON.stringify(validRequest.errors));
   const { id, command } = frame;

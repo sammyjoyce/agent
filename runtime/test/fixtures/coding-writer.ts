@@ -30,12 +30,16 @@ export function parseWriterPlan(input: unknown): WriterPlan {
   return Object.freeze({ ...input });
 }
 
-export function writerPlan(route: CodingRoute, input: WriterPlan) {
+export function writerPlan(route: CodingRoute, input: WriterPlan, project = "writer") {
   const plan = parseWriterPlan(input);
-  const change: CodingChange = { forge: "example.invalid", baseRepositoryId: "writer", headRepositoryId: "writer", baseRef: "main",
+  const change: CodingChange = { forge: "example.invalid", baseRepositoryId: project, headRepositoryId: project, baseRef: "main",
     branch: "feature", checkout: "private-checkout", pullNumber: 12, head: plan.head ?? "a".repeat(40), partition: "private",
     intent: "repair", evidenceId: "writer-check", evidenceVersion: "1", state: "open" };
-  const admission = request(plan.request_id ?? "writer-once", "writer");
+  const admission = request(plan.request_id ?? "writer-once", project);
+  if (project !== "writer") {
+    change.checkout = "checkout-" + project;
+    admission.budgetRef = "budget-" + project;
+  }
   admission.cause.coordinator = route.coordinator_id;
   const [member] = admission.assignments;
   assert.ok(member);
@@ -60,7 +64,7 @@ export function writerPlan(route: CodingRoute, input: WriterPlan) {
   return { admission, change, scopes, parentId, assignmentId, offer, targets: writerTargets(structuredClone(route), offer) };
 }
 
-type Capacity = Pick<QuotaRequest, "observation" | "contenders">;
+type Capacity = Pick<QuotaRequest, "observation">;
 
 type Options = {
   route: CodingRoute;
@@ -97,7 +101,6 @@ export async function openWriter(directory: string, options: Options) {
   const capacity: Capacity = {
     observation: { pool: pool.pool, route: pool.route, attempt: grant.attempt, budgetRef: grant.budgetRef,
       effectiveModel: grant.requestedModel, available: grant.reserve, enforced: true, observedAt, expiresAt: observedAt + 120_000 },
-    contenders: [{ assignmentId: plan.assignmentId, waitingSince: observedAt, blocker: false, eligible: true }],
   };
   const writer = new WriterPolicy(options.route, plan.offer, step => {
     if (mode === "inspect" || (action && action !== step)) return;

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentNode } from "../generated/AgentNode.js";
+import type { AnomalyPage } from "../generated/AnomalyPage.js";
+import type { AnomalyRead } from "../generated/AnomalyRead.js";
 import type { CodingEndpoint } from "../generated/CodingEndpoint.js";
 import type { CodingProfile } from "../generated/CodingProfile.js";
 import type { CodingRoute } from "../generated/CodingRoute.js";
@@ -14,9 +16,12 @@ import type { WorkerRef } from "../generated/WorkerRef.js";
 
 export type ObservationCall = (command: HostCommand, signal: AbortSignal) => Promise<HostResult>;
 type Description = Extract<HostResult, { type: "described" }>;
+type ReadRequest = { type: "observe"; cursor: 0 | null } | { type: "read_anomaly"; page: AnomalyRead };
 type Attempt = Pick<ObservationTarget, "assignment_id" | "writer_generation" | "attempt_id">;
 type IncompleteReason = Invalidation | "refused";
-type Observation = { type: "incomplete"; reason: IncompleteReason } |
+type Incomplete = { type: "incomplete"; reason: IncompleteReason };
+type Diagnostic = Incomplete | { type: "anomaly"; page: AnomalyPage; next?: () => Promise<Diagnostic> };
+type Observation = Incomplete |
   { type: "snapshot"; process: TerminalProcessState; invalidated: Promise<IncompleteReason> };
 const uuid = /^(?!00000000-0000-0000-0000-000000000000)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 
@@ -60,29 +65,61 @@ export class CodingObservations {
     return undefined;
   }
 
-  /** Subscribe before the snapshot. The first edge ends coverage even on a clean process exit. */
-  async observe(description: Description, binding: WorkerRef, signal: AbortSignal): Promise<Observation> {
+  private reader(description: Description, binding: WorkerRef, signal: AbortSignal) {
     const { target } = description;
     const { host_id, session_id, window_id, block_id } = binding;
     const current = () => !signal.aborted && isDeepStrictEqual(this.routes.get(host_id), target.route);
     if (!current() || !fresh(description) || binding.rex_instance_id !== target.route.endpoint.instance_id ||
         !session_id.startsWith("session:") || !uuid.test(session_id.slice(8)) ||
         !window_id.startsWith("window:") || !uuid.test(window_id.slice(7)) ||
-        !block_id.startsWith("block:") || !uuid.test(block_id.slice(6))) return { type: "incomplete", reason: "placement" };
+        !block_id.startsWith("block:") || !uuid.test(block_id.slice(6))) return;
     const subscription: ObservationSubscription = { target, subscription_id: randomUUID(), session_id, window_id, block_id };
-    const read = async (cursor: number | null) => {
-      const result = await this.call?.({ type: "on_node", host_id, command: { type: "observe", subscription, cursor } }, signal);
+    return async (request: ReadRequest) => {
+      if (!current()) return { type: "incomplete", reason: "disconnected" } as const;
+      const command = { ...request, subscription };
+      const result = await this.call?.({ type: "on_node", host_id, command }, signal);
       if (!current()) return { type: "incomplete", reason: "disconnected" } as const;
       if (result?.type === "failed" && result.delivery === "not_started") return { type: "incomplete", reason: "refused" } as const;
       if (result?.type !== "observed") return { type: "incomplete", reason: "disconnected" } as const;
-      if (!isDeepStrictEqual(subscription, result.subscription) || result.sequence !== (cursor === null ? 0 : cursor + 1)) {
+      const expected = request.type === "observe" ? Number(request.cursor === 0)
+        : request.page.type === "next" ? request.page.offset : 0;
+      if (!isDeepStrictEqual(subscription, result.subscription) || result.sequence !== expected) {
         return { type: "incomplete", reason: "gap" } as const;
       }
       return result.update;
     };
-    const snapshot = await read(null);
+  }
+
+  async observe(description: Description, binding: WorkerRef, signal: AbortSignal): Promise<Observation> {
+    const read = this.reader(description, binding, signal);
+    if (!read) return { type: "incomplete", reason: "placement" };
+    const snapshot = await read({ type: "observe", cursor: null });
     if (snapshot.type === "incomplete") return snapshot;
-    const invalidated = read(0).then((next): IncompleteReason => next.type === "incomplete" ? next.reason : "gap", (): Invalidation => "disconnected");
+    if (snapshot.type !== "snapshot") return { type: "incomplete", reason: "gap" };
+    const invalidated = read({ type: "observe", cursor: 0 }).then(
+      (next): IncompleteReason => next.type === "incomplete" ? next.reason : "gap", (): Invalidation => "disconnected");
     return { ...snapshot, invalidated };
+  }
+
+  async anomaly(description: Description, binding: WorkerRef, request: Pick<AnomalyRead, "offset" | "max_bytes">, signal: AbortSignal): Promise<Diagnostic> {
+    const { max_bytes, offset } = request;
+    if (description.anomaly_version !== 1 || !Number.isInteger(max_bytes) || max_bytes < 16 || max_bytes > 4096 ||
+        (offset !== null && (!Number.isInteger(offset) || offset < 0 || offset > 0xffff_ffff))) return { type: "incomplete", reason: "refused" };
+    const read = this.reader(description, binding, signal);
+    if (!read) return { type: "incomplete", reason: "placement" };
+    const readPage = async (page: AnomalyRead, size?: number): Promise<Diagnostic> => {
+      if (!fresh(description)) return { type: "incomplete", reason: "expired" };
+      const result = await read({ type: "read_anomaly", page }).catch(() => ({ type: "incomplete", reason: "disconnected" } as const));
+      if (result.type === "incomplete") return result;
+      if (result.type !== "anomaly") return { type: "incomplete", reason: "gap" };
+      const { start, end, total, line_breaks, tail } = result.page;
+      if (start !== (page.offset ?? Math.max(0, total - max_bytes)) || (size !== undefined && size !== total) ||
+          end < start || end > total || end - start > max_bytes || (end < total && (end === start || page.offset === null)) ||
+          line_breaks > end - start || tail.length > 8 || tail.length > end - start || tail.length > line_breaks + 1 ||
+          tail.length < Math.min(8, line_breaks)) return { type: "incomplete", reason: "gap" };
+      return { type: "anomaly", page: { start, end, total, line_breaks, tail },
+        ...(end < total && { next: () => readPage({ type: "next", offset: end, max_bytes }, total) }) };
+    };
+    return readPage({ type: "start", offset, max_bytes });
   }
 }

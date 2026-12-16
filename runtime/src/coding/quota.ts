@@ -16,17 +16,21 @@ export type QuotaRequest = {
   pool: CodingQuotaPool;
   grant: CodingQuotaGrant;
   observation: CodingQuotaObservation;
-  contenders: readonly { assignmentId: string; waitingSince: number; blocker: boolean; eligible: boolean }[];
 };
 
 type Ledger = CodingClaim & { quota: CodingQuota };
 type Throttle = { type: "rate_limit"; observedAt: number; evidenceRef: string; resetAt?: number };
 type Reset = { cooldownRef: string; evidenceRef: string; observedAt: number } & ({ type: "provider" } | { type: "probe"; holder: string });
 const backstop = 600_000;
+const maxQuotaReadMs = 60_000;
 const configured = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const label = (value: string) => typeof value === "string" && /^[a-zA-Z0-9._@:/+-]{1,128}$/u.test(value);
 const instant = (value: number) => Number.isSafeInteger(value) && value >= 0;
 const units = (value: number) => instant(value) && value <= 0xffff_ffff;
+
+export function validQuotaTimeout(ms: number) {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= maxQuotaReadMs;
+}
 
 function validPool(pool: CodingQuotaPool) {
   return !!pool && typeof pool.pool === "string" && configured.test(pool.pool) && typeof pool.route === "string" && configured.test(pool.route) &&
@@ -49,20 +53,6 @@ export function quotaAuthorized({ pool, grant, observation }: Pick<QuotaRequest,
     units(observation.available) && observation.available >= grant.reserve && instant(observation.observedAt) &&
     observation.observedAt <= now && instant(observation.expiresAt) && observation.expiresAt > now &&
     observation.expiresAt - observation.observedAt <= backstop;
-}
-
-function wins({ pool, grant, contenders }: QuotaRequest, now: number) {
-  if (!Array.isArray(contenders) || contenders.length > 64) return false;
-  const ids = new Set<string>();
-  for (const entry of contenders) {
-    if (!entry || typeof entry.assignmentId !== "string" || !digest.test(entry.assignmentId) || ids.has(entry.assignmentId) || typeof entry.blocker !== "boolean" ||
-        typeof entry.eligible !== "boolean" || !instant(entry.waitingSince) || entry.waitingSince > now) return false;
-    ids.add(entry.assignmentId);
-  }
-  const priority = (item: QuotaRequest["contenders"][number]) => Number(item.blocker || now - item.waitingSince >= pool.agingMs);
-  const [first] = contenders.filter(item => item.eligible).sort((a, b) => priority(b) - priority(a) || a.waitingSince - b.waitingSince ||
-    (a.assignmentId < b.assignmentId ? -1 : 1));
-  return first?.assignmentId === grant.assignmentId;
 }
 
 function checksum({ key, revision, quota: { pool, charges, cooldown } }: Ledger) {
@@ -154,7 +144,6 @@ function eligible(ledger: Ledger | undefined, request: QuotaRequest, now: number
     committed += charge.state.type === "settled" ? spent : Math.max(charge.grant.reserve, spent);
   }
   const own = charges.find(item => item.grant.attempt === grant.attempt || (item.grant.assignmentId === grant.assignmentId && item.state.type !== "settled"));
-  if (phase !== "held" && !wins(request, now)) return false;
   if (phase === "held" || (phase === "probe" && own)) {
     return !!own && own.state.type === "reserved" && codingDigest(own.grant) === codingDigest(grant) && committed <= pool.limit &&
       observation.observedAt >= own.observation.observedAt && spend(own) < grant.reserve;
@@ -162,20 +151,16 @@ function eligible(ledger: Ledger | undefined, request: QuotaRequest, now: number
   return !own && committed + grant.reserve <= pool.limit && fits(charges, request);
 }
 
-export async function quotaInspectionAtIn(tx: Tx, request: QuotaRequest, now: number): Promise<number | undefined> {
+export async function quotaInspectionAtIn(tx: Tx, request: QuotaRequest, now: number, waitingSince?: number): Promise<number | undefined> {
   if (!quotaAuthorized(request, now)) return;
-  const { pool, grant, observation, contenders } = request;
+  const { pool, grant, observation } = request;
   const ledger = (await ledgerIn(tx, pool))?.quota;
   let until = Math.min(grant.expiresAt, observation.expiresAt);
   if (ledger?.cooldown?.type === "cooling") {
-    const { eligibleAt, probe } = ledger.cooldown;
-    if (!probe && eligibleAt > now) until = Math.min(until, eligibleAt);
-  } else if (!ledger?.charges.some(charge => charge.grant.assignmentId === grant.assignmentId && charge.state.type !== "settled") && !wins(request, now)) {
-    const self = contenders.find(item => item.assignmentId === grant.assignmentId && item.eligible && !item.blocker);
-    if (self && instant(self.waitingSince) && self.waitingSince <= now) {
-      const aged = self.waitingSince + pool.agingMs;
-      if (aged > now) until = Math.min(until, aged);
-    }
+    const { eligibleAt } = ledger.cooldown;
+    if (eligibleAt > now) until = Math.min(until, eligibleAt);
+  } else if (waitingSince !== undefined && waitingSince + pool.agingMs > now) {
+    until = Math.min(until, waitingSince + pool.agingMs);
   }
   return until;
 }
@@ -276,12 +261,12 @@ export async function coolQuotaIn(tx: Tx, pool: CodingQuotaPool, signal: Throttl
   return true;
 }
 
-export async function claimQuotaProbeIn(tx: Tx, request: QuotaRequest, now: number) {
-  if (!quotaAuthorized(request, now)) return false;
+export async function claimQuotaProbeIn(tx: Tx, request: QuotaRequest, now: number, timeoutMs: number) {
+  if (!validQuotaTimeout(timeoutMs) || !quotaAuthorized(request, now)) return false;
   const claim = await ledgerIn(tx, request.pool), limit = claim?.quota.cooldown;
   if (!claim || limit?.type !== "cooling" || limit.probe || limit.resetAt !== undefined || now < limit.eligibleAt ||
       !eligible(claim, request, now, "probe")) return false;
-  limit.probe = { holder: request.grant.attempt, claimedAt: now };
+  limit.probe = { holder: request.grant.attempt, claimedAt: now, timeoutMs };
   save(claim);
   return true;
 }
@@ -292,8 +277,13 @@ export async function resetQuotaIn(tx: Tx, pool: CodingQuotaPool, proof: Reset, 
       limit.evidenceRef !== proof.cooldownRef || !label(proof.evidenceRef) || proof.evidenceRef === proof.cooldownRef ||
       !instant(now) || !instant(proof.observedAt) || proof.observedAt > now || now - proof.observedAt >= backstop ||
       proof.observedAt <= limit.observedAt || proof.observedAt < (limit.resetAt ?? 0)) return false;
-  if (limit.probe ? proof.type !== "probe" || limit.probe.holder !== proof.holder || proof.observedAt < limit.probe.claimedAt
-    : proof.type !== "provider") return false;
+  const { probe } = limit;
+  if (probe) {
+    const deadline = probe.claimedAt + (probe.timeoutMs ?? maxQuotaReadMs);
+    if (proof.type === "probe") {
+      if (probe.holder !== proof.holder || proof.observedAt < probe.claimedAt || now >= deadline) return false;
+    } else if (proof.observedAt <= deadline) return false;
+  } else if (proof.type !== "provider") return false;
   claim.quota.cooldown = { type: "reset", evidenceRef: proof.evidenceRef, observedAt: proof.observedAt };
   save(claim);
   return true;

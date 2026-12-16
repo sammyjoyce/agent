@@ -317,6 +317,16 @@
             "type": "string"
           }
         },
+        "quotaWaitingSince": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UtcMillis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "revision": {
           "type": "integer",
           "format": "uint32",
@@ -2636,6 +2646,15 @@
         "holder": {
           "type": "string",
           "format": "uuid"
+        },
+        "timeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "maximum": 60000,
+          "minimum": 1
         }
       },
       "additionalProperties": false,
@@ -3389,6 +3408,16 @@
             "frozenAt": {
               "$ref": "#/$defs/UtcMillis"
             },
+            "interruption": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CodingTransferInterruption"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "plan": {
               "$ref": "#/$defs/CodingTransferPlan"
             },
@@ -3409,6 +3438,16 @@
           "properties": {
             "frozenAt": {
               "$ref": "#/$defs/UtcMillis"
+            },
+            "interruption": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CodingTransferInterruption"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "plan": {
               "$ref": "#/$defs/CodingTransferPlan"
@@ -3534,6 +3573,15 @@
         "hostId",
         "attemptId",
         "bindingDigest"
+      ]
+    },
+    "CodingTransferInterruption": {
+      "type": "string",
+      "enum": [
+        "quiescenceTimeout",
+        "quiescenceCancelled",
+        "pickupTimeout",
+        "pickupCancelled"
       ]
     },
     "CodingTransferManifest": {

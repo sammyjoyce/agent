@@ -632,6 +632,10 @@ pub enum CodingQuotaCooldown {
 pub struct CodingQuotaProbe {
     pub holder: uuid::Uuid,
     pub claimed_at: UtcMillis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(range(min = 1, max = 60000))]
+    pub timeout_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -1029,18 +1033,33 @@ pub struct CodingTransferSeal {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingTransferInterruption {
+    QuiescenceTimeout,
+    QuiescenceCancelled,
+    PickupTimeout,
+    PickupCancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CodingTransfer {
     #[serde(rename_all = "camelCase")]
     Frozen {
         plan: CodingTransferPlan,
         frozen_at: UtcMillis,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        interruption: Option<CodingTransferInterruption>,
     },
     #[serde(rename_all = "camelCase")]
     Sealed {
         plan: CodingTransferPlan,
         frozen_at: UtcMillis,
         seal: Box<CodingTransferSeal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        interruption: Option<CodingTransferInterruption>,
     },
     #[serde(rename_all = "camelCase")]
     Transferred {
@@ -1071,6 +1090,9 @@ pub struct CodingAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub transfer: Option<CodingTransfer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quota_waiting_since: Option<UtcMillis>,
     pub decision_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

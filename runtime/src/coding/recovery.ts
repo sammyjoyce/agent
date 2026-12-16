@@ -157,7 +157,8 @@ function checkQuotas({ claims, operations, assignments, parents }: Inventory, ho
   for (const [key, claim] of claims) {
     if (!claim.quota && !key.startsWith(quotaPrefix)) continue;
     checkQuotaClaim(key, claim);
-    if (claim.quota.cooldown?.type === "cooling") hold("protected_claim", "quota", key);
+    const { cooldown } = claim.quota;
+    if (cooldown?.type === "cooling") hold(cooldown.probe ? "quota_probe_needs_provider_reset" : "protected_claim", "quota", key);
     for (const charge of claim.quota.charges) {
       const { grant, operationKey, dispatchId, createdAt, state } = charge;
       const operation = operations.get(operationKey), dispatch = operation?.ordinals[0];

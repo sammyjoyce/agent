@@ -93,6 +93,45 @@ fn ports_and_tool_locks_are_reserved_together_without_a_listener() {
 }
 
 #[test]
+fn an_ipv6_holder_excludes_the_whole_set() {
+    let root = tempdir().unwrap();
+    let workspace = directory(root.path(), "checkout");
+    let sessions = directory(root.path(), "sessions");
+    let tool = directory(root.path(), "tool");
+    let free_on_ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = NonZeroU16::new(free_on_ipv4.local_addr().unwrap().port()).unwrap();
+    let outside = match TcpListener::bind((Ipv6Addr::LOCALHOST, port.get())) {
+        Ok(listener) => listener,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
+            ) =>
+        {
+            return;
+        }
+        Err(error) => panic!("cannot bind IPv6 loopback: {error}"),
+    };
+    drop(free_on_ipv4);
+    let address = outside.local_addr().unwrap();
+    let resources = [
+        HostResource::tool_lock(tool.clone()).unwrap(),
+        HostResource::LoopbackTcp { port },
+    ];
+    let acquire = || Allocation::acquire(&workspace, &sessions, &resources);
+    assert!(acquire().is_err());
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).unwrap();
+    File::open(&tool).unwrap().try_lock().unwrap();
+    drop(outside);
+    let active = acquire().unwrap();
+    assert!(TcpListener::bind(address).is_err());
+    assert!(TcpStream::connect(address).is_err());
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).is_err());
+    drop(active);
+    TcpListener::bind(address).unwrap();
+}
+
+#[test]
 fn no_start_through_an_alias_or_into_a_preexisting_session() {
     let root = tempdir().unwrap();
     let workspace = directory(root.path(), "checkout");

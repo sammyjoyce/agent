@@ -6,6 +6,7 @@ import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import type { ConversationModels } from "../models.js";
 import { TaskStore } from "../tasks.js";
 import type { AnswerAccess } from "./answers.js";
+import type { WriterAccess } from "./writer.js";
 import type { OperationAccess } from "./operations.js";
 import { CodingError, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
@@ -16,7 +17,8 @@ type Access = { kind: "held"; reason: "restored archive" | "incomplete history" 
 function namespaceHold({ reason }: CodingRecoveryHold): boolean {
   switch (reason) {
     case "incomplete_history": case "missing_link": case "missing_supervisor": return true;
-    case "protected_claim": case "pending_operation": case "uncertain_operation": case "unverified_outcome":
+    case "protected_claim": case "quota_probe_needs_provider_reset":
+    case "pending_operation": case "uncertain_operation": case "unverified_outcome":
     case "orphan_supervisor": case "terminal_supervisor": case "faulted_supervisor": case "unverified_instance":
     case "pending_decision": case "stop_debt": return false;
     default: reason satisfies never; throw new CodingError("Unknown coding recovery hold");
@@ -38,6 +40,17 @@ export class CodingAuthority {
   private constructor(private readonly tasks: TaskStore, private readonly access: Access, readonly now: () => number) {}
 
   private answers?: AnswerAccess;
+  private readonly writers = new Map<string, WriterAccess>();
+
+  connectWriter(access: WriterAccess): void {
+    this.requireSupervisor(access.tasks);
+    const { assignmentId, launchId } = access.writer.offer;
+    if (access.closed.aborted || access.attemptId !== launchId || this.writers.has(assignmentId) || this.writers.size >= 64) {
+      throw new CodingError("Invalid writer channel");
+    }
+    this.writers.set(assignmentId, access);
+    access.closed.addEventListener("abort", () => this.writers.delete(assignmentId), { once: true });
+  }
 
   connectAnswers(access: AnswerAccess): void {
     this.requireSupervisor(access.tasks);
@@ -63,7 +76,7 @@ export class CodingAuthority {
     try {
       const installed = installCodingSupervisor(options.registry, {
         ready,
-        operations: () => channel,
+        operations: id => authority?.writers.get(id) ?? channel,
         answers: () => authority?.answers,
         requireTasks() {
           if (!authority) throw new CodingError("Coding session has not opened");
@@ -80,7 +93,11 @@ export class CodingAuthority {
       const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
       const tasks = new TaskStore(harness, inference);
       authority = new CodingAuthority(tasks, access, options.now ?? Date.now);
-      if (access.kind === "compatible") channel = operations?.(tasks);
+      if (access.kind === "compatible") {
+        const bound = operations?.(tasks);
+        if (bound?.writer) authority.connectWriter(bound);
+        else channel = bound;
+      }
       return { harness, tasks, authority };
     } catch (error) {
       await storage.close(BACKGROUND_CONTEXT);

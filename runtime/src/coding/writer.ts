@@ -28,7 +28,7 @@ export function writerPayloadDigest(value: string): WriterPayloadDigest {
 export type WriterOffer = Omit<CounterGrant, "payloadDigest"> & Readonly<{
   cause: string; destination: string; isolation: string; checkout: string; launchId: string; sessionId?: string;
   pickup?: { manifestDigest: string; bindingDigest: string };
-  quota: Pick<QuotaRequest, "pool" | "grant">;
+  quota: Pick<QuotaRequest, "pool" | "grant"> & { blocker?: boolean };
   place_link: WriterPayloadDigest; start_pi: WriterPayloadDigest; pi_prompt: WriterPayloadDigest;
 }> & ({ readonly pi_steer?: WriterPayloadDigest; readonly pi_follow_up?: never } | { readonly pi_follow_up?: WriterPayloadDigest; readonly pi_steer?: never });
 
@@ -40,9 +40,9 @@ export class WriterPolicy {
   #preparationKey: string | undefined;
 
   constructor(route: CodingRoute, offer: WriterOffer, private readonly approved: (action: WriterAction) => EffectTarget | undefined,
-    private readonly capacity: () => Pick<QuotaRequest, "observation" | "contenders"> | undefined) {
+    private readonly capacity: () => Pick<QuotaRequest, "observation"> | undefined) {
     const pool = Object.freeze({ ...offer.quota.pool }), grant = Object.freeze({ ...offer.quota.grant });
-    this.offer = Object.freeze({ ...offer, ...(offer.pickup && { pickup: Object.freeze({ ...offer.pickup }) }), quota: Object.freeze({ pool, grant }) });
+    this.offer = Object.freeze({ ...offer, ...(offer.pickup && { pickup: Object.freeze({ ...offer.pickup }) }), quota: Object.freeze({ ...offer.quota, pool, grant }) });
     this.#route = codingDigest(route);
   }
 
@@ -52,7 +52,7 @@ export class WriterPolicy {
     if (grant.assignmentId !== assignmentId || grant.attempt !== launchId || grant.grantRef !== grantRef ||
         grant.budgetRef !== budgetRef || grant.expiresAt > expiresAt) return;
     const current = this.capacity();
-    if (current) return { ...quota, observation: current.observation, contenders: current.contenders };
+    if (current) return { ...quota, observation: current.observation };
   }
 
   allows(target: EffectTarget): boolean {

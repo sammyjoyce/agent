@@ -10,8 +10,6 @@ use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 const MAX_FRAME: usize = 64 * 1024;
-const MAX_BYTES: usize = 1024 * 1024;
-const MAX_FRAMES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Delivery {
@@ -28,7 +26,8 @@ pub enum Fault {
     NotEligible,
     Protocol,
     Remote,
-    Limit,
+    FrameTooLarge,
+    ToolLimit,
     Deadline,
     Cancelled,
     Io,
@@ -108,8 +107,6 @@ pub(super) struct Pipe<R, W> {
     deadline: Instant,
     fault: Option<Fault>,
     next_id: u64,
-    frames: usize,
-    bytes: usize,
 }
 
 async fn unexpected_output(stdout: &mut BufReader<impl AsyncRead + Unpin>) -> Fault {
@@ -128,8 +125,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Pipe<R, W> {
             deadline: deadline.min(Instant::now() + Duration::from_secs(30)),
             fault: None,
             next_id: (Uuid::new_v4().as_u128() as u64) & ((1 << 52) - 1),
-            frames: 0,
-            bytes: 0,
         }
     }
 
@@ -177,7 +172,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Pipe<R, W> {
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| self.fail(Fault::Protocol))?;
         bytes.push(b'\n');
         if bytes.len() > MAX_FRAME {
-            return Err(self.fail(Fault::Limit));
+            return Err(self.fail(Fault::FrameTooLarge));
         }
         let until = until.min(self.deadline);
         self.poison_until_finished(until)?;
@@ -205,13 +200,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Pipe<R, W> {
             read = reader.read_until(b'\n', &mut bytes) => match read {
                 Err(_) => Err(Fault::Io),
                 Ok(0) => Ok(None),
-                Ok(n) if n > MAX_FRAME || self.bytes + n > MAX_BYTES || self.frames >= MAX_FRAMES => Err(Fault::Limit),
+                Ok(n) if n > MAX_FRAME => Err(Fault::FrameTooLarge),
                 Ok(_) if bytes.last() != Some(&b'\n') => Err(Fault::Protocol),
-                Ok(n) => {
-                    self.bytes += n;
-                    self.frames += 1;
-                    serde_json::from_slice(&bytes).map(Some).map_err(|_| Fault::Protocol)
-                }
+                Ok(_) => serde_json::from_slice(&bytes).map(Some).map_err(|_| Fault::Protocol),
             }
         };
         self.finish(result, self.deadline)

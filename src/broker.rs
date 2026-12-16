@@ -566,10 +566,7 @@ impl Broker {
                     if counter::target(&command).is_some() {
                         return self.dispatch_counter(&host_id, *command, cancelled).await;
                     }
-                    if matches!(
-                        *command,
-                        HostCommand::Describe { .. } | HostCommand::Observe { .. }
-                    ) {
+                    if observations::handles(&command) {
                         return self.inspect(&host_id, *command, cancelled).await;
                     }
                     if target(&command).is_some_and(|target| target != host_id) {
@@ -683,7 +680,7 @@ impl Broker {
                             continue;
                         }
                         let call_id = Uuid::new_v4().to_string();
-                        if matches!(effect.command, HostCommand::Describe { .. } | HostCommand::Observe { .. }) {
+                        if observations::handles(&effect.command) {
                             if outstanding_inspection_replies.len() >= observations::PER_NODE {
                                 let _ = effect.reply.send(not_started());
                                 continue;

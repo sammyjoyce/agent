@@ -6,8 +6,8 @@ import type { CodingQuotaFence } from "../generated/CodingQuotaFence.js";
 import type { CodingQuotaRead } from "../generated/CodingQuotaRead.js";
 import type { CodingQuotaReport } from "../generated/CodingQuotaReport.js";
 import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
-import { bindingMatches, canProbeIn, type Subject } from "./operations.js";
-import { claimQuotaProbeIn, coolQuotaIn, freshEvidence, ledgerIn, quotaAuthorized, recordQuotaUsageIn, resetQuotaIn, settleQuotaIn } from "./quota.js";
+import { bindingMatches, canProbeIn, wakeQueuedWriterIn, type Subject } from "./operations.js";
+import { claimQuotaProbeIn, coolQuotaIn, freshEvidence, ledgerIn, quotaAuthorized, recordQuotaUsageIn, resetQuotaIn, settleQuotaIn, validQuotaTimeout } from "./quota.js";
 import { codingDigest, codingOperations, parseCoding } from "./records.js";
 import { writerTargets, type WriterAccess } from "./writer.js";
 
@@ -86,8 +86,9 @@ async function observe<K extends "quota_report" | "quota_fence">(kind: K, read: 
 /** Read outside the Pi mutation line, then compare the exact history before accounting or claiming a probe. */
 export async function inspectQuota(runtime: Runtime, context: Context, access: WriterAccess, meter: QuotaObserver,
   current: (tx: Tx) => Promise<Subject | undefined>): Promise<boolean> {
-  if (!Number.isSafeInteger(meter.timeoutMs) || meter.timeoutMs < 1 || meter.timeoutMs > 60_000) return false;
-  const signal = AbortSignal.any([runtime.signal, access.closed, AbortSignal.timeout(meter.timeoutMs)]);
+  const { timeoutMs } = meter;
+  if (!validQuotaTimeout(timeoutMs)) return false;
+  const signal = AbortSignal.any([runtime.signal, access.closed, AbortSignal.timeout(timeoutMs)]);
   const { pool } = access.writer.offer.quota;
   let snapshot: Snapshot | undefined;
   await runtime.commit(async tx => {
@@ -98,7 +99,15 @@ export async function inspectQuota(runtime: Runtime, context: Context, access: W
   const { read, revision, lastDispatch } = snapshot, since = runtime.now();
   const report = await observe("quota_report", read, signal, (target, stop) => meter.observe(target, stop));
   if (!report || report.evidence.observerDigest !== meter.providerDigest || report.evidence.observedAt < since ||
-      !freshEvidence(report.evidence, runtime.now()) || (!read.dispatchId && report.deltas.length)) return false;
+      !freshEvidence(report.evidence, runtime.now()) || (!read.dispatchId && report.deltas.length)) {
+    if (!read.dispatchId) await runtime.commit(async tx => {
+      const subject = await current(tx);
+      if (!subject || subject.assignment.writerGeneration !== read.writerGeneration || subject.operations(read.assignmentId) !== access) return;
+      delete subject.assignment.quotaWaitingSince;
+      await wakeQueuedWriterIn(tx, subject, pool, runtime.now());
+    }, context);
+    return false;
+  }
   const { result, evidence } = report;
   const proof = result.type === "final" && lastDispatch !== undefined ?
     await observe("quota_fence", { ...read, through: result.through }, signal, (target, stop) => meter.quiescence(target, stop)) : undefined;
@@ -117,7 +126,9 @@ export async function inspectQuota(runtime: Runtime, context: Context, access: W
     }
     switch (result.type) {
       case "unknown": case "final":
-        await settleQuotaIn(tx, pool, report, signal.aborted ? undefined : fence, now);
+        if (read.dispatchId) await settleQuotaIn(tx, pool, report, signal.aborted ? undefined : fence, now);
+        else delete subject.assignment.quotaWaitingSince;
+        await wakeQueuedWriterIn(tx, subject, pool, now);
         return;
       case "rateLimit":
         await coolQuotaIn(tx, pool, { type: "rate_limit", observedAt: evidence.observedAt, evidenceRef: evidence.digest,
@@ -133,7 +144,7 @@ export async function inspectQuota(runtime: Runtime, context: Context, access: W
     mayPlan = !read.cooldownRef;
     if (!read.cooldownRef || !await canProbeIn(tx, subject, access, now)) return;
     const request = access.writer.currentQuota();
-    if (request && await claimQuotaProbeIn(tx, request, now)) probe = await captureIn(tx, subject, access, now, randomUUID());
+    if (request && await claimQuotaProbeIn(tx, request, now, timeoutMs)) probe = await captureIn(tx, subject, access, now, randomUUID());
   }, context, immediate);
   if (!probe || signal.aborted || !read.cooldownRef) return mayPlan;
   const claimed = probe;

@@ -776,6 +776,7 @@ pub struct CodingRecoveryHold {
 #[serde(rename_all = "snake_case")]
 pub enum CodingHoldReason {
     ProtectedClaim,
+    QuotaProbeNeedsProviderReset,
     PendingOperation,
     UncertainOperation,
     UnverifiedOutcome,

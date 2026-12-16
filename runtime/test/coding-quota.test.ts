@@ -53,8 +53,7 @@ function candidate(id: string, now = START, config = pool): QuotaRequest {
   return { pool: config, grant: { assignmentId, attempt, budgetRef, grantRef: "grant-" + id, requestedModel: "fixture-model",
     effort: "medium", reviewer: "independent", reserve: 60, expiresAt: now + 60_000 },
     observation: { pool: config.pool, route: config.route, attempt, budgetRef, effectiveModel: "fixture-model", available: 60,
-      enforced: true, observedAt: now, expiresAt: now + 10_000 },
-    contenders: [{ assignmentId, eligible: true, blocker: false, waitingSince: now }] };
+      enforced: true, observedAt: now, expiresAt: now + 10_000 } };
 }
 
 async function planned(app: App, id: string, config = pool, reserve = 60) {
@@ -75,7 +74,7 @@ async function planned(app: App, id: string, config = pool, reserve = 60) {
   assert.ok(result.type === "created");
   const { assignmentId } = result;
   await app.parked(assignmentId);
-  const offer = { ...quota, grant: { ...quota.grant, assignmentId }, contenders: [{ assignmentId, waitingSince: START, blocker: false, eligible: true }] };
+  const offer = { ...quota, grant: { ...quota.grant, assignmentId } };
   const identity = { assignmentId, coordinator: route.coordinator_id, cause: codingDigest(input.cause), slot: "place_link",
     target: codingDigest({ type: "checkout", key: change.checkout }) };
   const operation: CodingOperation = { ...identity, version: 1, key: operationKey(identity), ordinals: [], payloadDigest: codingDigest(id),
@@ -127,7 +126,6 @@ test("a settled source at the 64-assignment limit leaves quota space for its suc
   assert.equal(charges[0]?.state.type, "settled");
   const next = candidate("successor", START, config);
   next.grant.assignmentId = app.assignmentId;
-  next.contenders = [{ assignmentId: app.assignmentId, waitingSince: START, blocker: false, eligible: true }];
   next.grant.reserve = 37;
   assert.ok(await app.session.commit(tx => checkQuotaIn(tx, next, START, "admit"), context));
   next.grant.reserve++;
@@ -235,24 +233,6 @@ test("explicit, current grant and observed budget, route, attempt, enforcement a
   assert.equal(await codingClaims.get(app.session, key), undefined);
 });
 
-test("only eligible contenders compete; blockers win initially, bounded aging promotes ordinary work, IDs break ties", async t => {
-  const { app } = await fixture(t), ordinary = candidate("ordinary"), blocker = candidate("blocker");
-  const old = { assignmentId: ordinary.grant.assignmentId, eligible: true, blocker: false, waitingSince: START - 1 };
-  const urgent = { assignmentId: blocker.grant.assignmentId, eligible: true, blocker: true, waitingSince: START };
-  const stale = { ...urgent, assignmentId: codingDigest("stale"), eligible: false, waitingSince: 1 };
-  const allows = (offer: QuotaRequest, now: number, contenders = [old, urgent, stale]) =>
-    app.session.commit(tx => checkQuotaIn(tx, { ...offer, contenders }, now, "admit"), context);
-  assert.equal(await allows(ordinary, START), false);
-  assert.ok(await allows(blocker, START));
-  assert.ok(await allows(ordinary, START + pool.agingMs));
-  assert.equal(await allows(blocker, START + pool.agingMs), false);
-  const equal = [{ ...old, waitingSince: START }, { ...urgent, blocker: false }];
-  assert.equal(await allows(ordinary, START, equal), old.assignmentId < urgent.assignmentId);
-  assert.equal(await allows(ordinary, START, [old, old]), false);
-  assert.equal(await allows(ordinary, START, [urgent]), false);
-  assert.equal(await allows(ordinary, START, [old, ...Array.from({ length: 64 }, (_, i) => ({ ...stale, assignmentId: codingDigest(i) }))]), false);
-});
-
 const throttle = { type: "rate_limit", observedAt: START, evidenceRef: "provider-limit" } as const;
 
 test("a reset hint is not reset proof, old observations cannot reopen the pool, other partitions stay eligible", async t => {
@@ -262,7 +242,7 @@ test("a reset hint is not reset proof, old observations cannot reopen the pool, 
     assert.ok(await coolQuotaIn(tx, pool, { ...throttle, resetAt }, START));
     assert.equal(await coolQuotaIn(tx, pool, { ...throttle, resetAt: START + 1 }, START), false);
     assert.equal(await checkQuotaIn(tx, candidate("held", now), now, "admit"), false);
-    assert.equal(await claimQuotaProbeIn(tx, candidate("held", now), now), false);
+    assert.equal(await claimQuotaProbeIn(tx, candidate("held", now), now, 1000), false);
     for (const independent of [{ ...pool, route: "other" }, { ...pool, pool: "other" }]) {
       assert.ok(await checkQuotaIn(tx, candidate("outside", now, independent), now, "admit"));
     }
@@ -281,22 +261,27 @@ test("exactly one authorized read wins at the backstop, even after clock jumps a
   const f = await fixture(t), { app } = f, now = START + 600_000;
   const a = candidate("a", now), b = candidate("b", now);
   assert.ok(await app.session.commit(tx => coolQuotaIn(tx, pool, throttle, START), context));
-  assert.equal(await app.session.commit(tx => claimQuotaProbeIn(tx, candidate("early", now - 1), now - 1), context), false);
-  assert.equal(await app.session.commit(tx => claimQuotaProbeIn(tx, { ...a, observation: { ...a.observation, available: 0 } }, now), context), false);
-  const wins = await Promise.all([a, b].map(item => app.session.commit(tx => claimQuotaProbeIn(tx, item, now), context)));
+  assert.equal(await app.session.commit(tx => claimQuotaProbeIn(tx, candidate("early", now - 1), now - 1, 1000), context), false);
+  assert.equal(await app.session.commit(tx => claimQuotaProbeIn(tx, { ...a, observation: { ...a.observation, available: 0 } }, now, 1000), context), false);
+  const wins = await Promise.all([a, b].map(item => app.session.commit(tx => claimQuotaProbeIn(tx, item, now, 1000), context)));
   assert.equal(wins.filter(Boolean).length, 1);
   const holder = (wins[0] ? a : b).grant.attempt;
   const { session } = await f.reopen(), late = now + 1_200_000;
+  const report = await f.recover();
+  assert.deepEqual(report.holds.map(hold => hold.reason), ["quota_probe_needs_provider_reset"]);
+  assert.doesNotMatch(JSON.stringify(report), /primary|team|budget-|fixture-model/u);
   const cooldown = (await codingClaims.get(session, key))?.quota?.cooldown;
   assert.ok(cooldown?.type === "cooling" && cooldown.probe?.holder === holder && cooldown.eligibleAt === now);
   await session.commit(async tx => {
-    assert.equal(await claimQuotaProbeIn(tx, candidate("late", late), late), false);
-    const proof = { type: "probe", cooldownRef: throttle.evidenceRef, evidenceRef: "observed-ready", observedAt: late, holder } as const;
-    assert.equal(await resetQuotaIn(tx, pool, { ...proof, holder: randomUUID() }, late), false);
+    assert.equal(await claimQuotaProbeIn(tx, candidate("late", late), late, 1000), false);
+    const proof = { type: "probe", cooldownRef: throttle.evidenceRef, evidenceRef: "probe-ready", observedAt: late, holder } as const;
+    assert.equal(await resetQuotaIn(tx, pool, { ...proof, holder: randomUUID(), observedAt: now + 1 }, now + 1), false);
     assert.equal(await checkQuotaIn(tx, candidate("late", late), late, "admit"), false);
-    assert.ok(await resetQuotaIn(tx, pool, proof, late));
+    assert.equal(await resetQuotaIn(tx, pool, proof, late), false);
+    assert.ok(await resetQuotaIn(tx, pool, { type: "provider", cooldownRef: throttle.evidenceRef, evidenceRef: "observed-ready", observedAt: late }, late));
     assert.ok(await checkQuotaIn(tx, candidate("late", late), late, "admit"));
   }, context);
+  assert.deepEqual((await f.recover()).holds, []);
 });
 
 for (const fault of ["key", "usage", "duplicate", "backlink", "mixed"] as const) {

@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -266,12 +268,50 @@ pub struct WorkerObservation {
     pub reason: Invalidation,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnomalyRead {
+    Start {
+        offset: Option<u32>,
+        #[schemars(range(min = 16, max = 4096))]
+        max_bytes: u16,
+    },
+    Next {
+        offset: NonZeroU32,
+        #[schemars(range(min = 16, max = 4096))]
+        max_bytes: u16,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AnomalyLine {
+    Partial,
+    Error,
+    Warning,
+    Redacted,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct AnomalyPage {
+    pub start: u32,
+    pub end: u32,
+    pub total: u32,
+    pub line_breaks: u16,
+    #[schemars(length(max = 8))]
+    pub tail: Vec<AnomalyLine>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ObservationUpdate {
     /// Complete only for the placement and terminal process at the time of the read.
     Snapshot {
         process: TerminalProcessState,
+    },
+    Anomaly {
+        page: AnomalyPage,
     },
     Incomplete {
         reason: Invalidation,

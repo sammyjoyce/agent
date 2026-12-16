@@ -477,7 +477,7 @@ impl Turn {
                 status,
             } => {
                 if self.tools.len() >= 32 {
-                    return Err(Fault::Limit);
+                    return Err(Fault::ToolLimit);
                 }
                 if self.pending.is_some()
                     || !identifier(&tool_call_id)

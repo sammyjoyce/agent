@@ -8,7 +8,7 @@ import type { TaskStore } from "../tasks.js";
 import { seedMember } from "./admission.js";
 import { actAnswer, nextAnswer, type AnswerAccess } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
-import { actOperation, nextOperationIn, settleOperationIn, type OperationAccess } from "./operations.js";
+import { actOperation, nextOperationIn, settleOperationIn, wakeQueuedWriterIn, type OperationAccess } from "./operations.js";
 import { reconcileDecisions } from "./decision-state.js";
 import { codingChanged } from "./facts.js";
 import { inspectQuota } from "./metering.js";
@@ -119,7 +119,7 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
 /** Install on the existing Harness registry, before notifications or any scheduling entry. */
 export function installCodingSupervisor(registry: Registry, binding?: {
   requireTasks(): TaskStore;
-  operations(): OperationAccess | undefined;
+  operations(id: string): OperationAccess | undefined;
   answers(): AnswerAccess | undefined;
   ready(signal: AbortSignal): Promise<void>;
 }) {
@@ -140,13 +140,14 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             throw new CodingError("Invalid coding supervisor wake");
           }
         }
-        const access = bound().operations();
+        const { operations } = bound();
+        const access = operations(task.input.assignmentId);
         const mayPlan = access?.writer && access.meter ? await inspectQuota(runtime, context, access, access.meter, async tx => {
           const tasks = bound().requireTasks();
           const assignment = await currentIn(tx, task);
           if (!assignment) return;
           const parent = await parentIn(tx, tasks, assignment, task.conversationId);
-          return { tasks, assignment, parent };
+          return { tasks, assignment, parent, operations };
         }) : true;
         await runtime.commit(async tx => {
           const tasks = bound().requireTasks();
@@ -166,7 +167,7 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
           const key = nextAnswer(assignment, bound().answers(), runtime.now()) ??
-            await nextOperationIn(tx, { tasks, parent, assignment }, access, runtime.now(), mayPlan);
+            await nextOperationIn(tx, { tasks, parent, assignment, operations }, access, runtime.now(), mayPlan);
           const observed = await parkingObservationDigest(tx, parent, assignment);
           if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
           return { status: "running", checkpoint: { phase: "park", observed } };
@@ -181,17 +182,22 @@ export function installCodingSupervisor(registry: Registry, binding?: {
           const assignment = await currentIn(tx, task);
           if (!assignment) return;
           const parent = await parentIn(tx, tasks, assignment, task.conversationId);
-          return { tasks, parent, assignment, observed: await parkingObservationDigest(tx, parent, assignment) };
+          return { tasks, parent, assignment, operations: owner.operations, observed: await parkingObservationDigest(tx, parent, assignment) };
         };
         const { checkpoint } = task.state;
         const operation = parseCoding("operation", await codingOperations.get(owner.requireTasks().session, checkpoint.key));
         const settle = operation.slot === "answer" ? await actAnswer(runtime, context, checkpoint, owner.answers(), read) : undefined;
-        const evidence = operation.slot === "answer" ? undefined : await actOperation(runtime, context, checkpoint, owner.operations(), owner.requireTasks, read);
+        const access = owner.operations(task.input.assignmentId);
+        const evidence = operation.slot === "answer" ? undefined : await actOperation(runtime, context, checkpoint, access, owner.requireTasks, read);
         await runtime.commit(async tx => {
           await settle?.(tx);
           const subject = await read(tx);
           const next = evidence && await settleOperationIn(tx, evidence, subject, runtime.now());
           if (!subject) return retired;
+          if (operation.slot === "place_link" && subject.assignment.quotaWaitingSince !== undefined) {
+            delete subject.assignment.quotaWaitingSince;
+            if (access?.writer) await wakeQueuedWriterIn(tx, subject, access.writer.offer.quota.pool, runtime.now());
+          }
           if (next === "inspect") return { status: "running", checkpoint: { phase: "inspect", seeded: subject.parent.seeded } };
           const observed = await parkingObservationDigest(tx, subject.parent, subject.assignment);
           return { status: "running", checkpoint: { phase: "park", observed } };
@@ -212,10 +218,10 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             await replace(tx, supervisor, task.conversationId, assignment);
             return { status: "running", checkpoint: { phase: "retire" } };
           }
-          const writer = bound().operations()?.writer;
+          const writer = bound().operations(assignment.id)?.writer;
           const request = writer?.offer.assignmentId === assignment.id && assignment.desired === "inspect" && (!assignment.transfer || assignment.transfer.type === "transferred")
             ? writer.currentQuota() : undefined;
-          const quotaAt = request && await quotaInspectionAtIn(tx, request, runtime.now());
+          const quotaAt = request && await quotaInspectionAtIn(tx, request, runtime.now(), assignment.quotaWaitingSince);
           return armAfterLocalInspection(assignment, parent, runtime.now(), quotaAt);
         }, context);
       },

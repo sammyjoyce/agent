@@ -1402,3 +1402,329 @@ async fn unsupported_notifications_and_scope_mismatches_poison() {
     drop(rpc);
     peer.no_more_commands().await;
 }
+
+#[tokio::test]
+async fn long_healthy_turn_exceeds_old_record_and_byte_totals_and_completes_once() {
+    let (mut rpc, mut peer) = active().await;
+    peer.send(item_agent("started", THREAD, TURN, "item-long"))
+        .await;
+    let delta = format!(
+        "{}\n",
+        json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": THREAD,
+                "turnId": TURN,
+                "itemId": "item-long",
+                "delta": "a".repeat(2048),
+            },
+            "emittedAtMs": 1,
+        })
+    );
+    let total_records = 5000usize;
+    assert!(total_records > 4096);
+    assert!(total_records * delta.len() > 8 * 1024 * 1024);
+
+    let (snapshot, ()) = tokio::join!(
+        observe(&mut rpc, |s| {
+            matches!(s.phase, Phase::Settled { .. }) || s.fault.is_some()
+        }),
+        async {
+            for _ in 0..total_records {
+                if peer.events.write_all(delta.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            if peer
+                .events
+                .write_all(
+                    format!("{}\n", item_agent("completed", THREAD, TURN, "item-long")).as_bytes(),
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if peer
+                .events
+                .write_all(format!("{}\n", status_changed(THREAD, idle())).as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = peer
+                .events
+                .write_all(
+                    format!("{}\n", turn_completed(THREAD, TURN, "completed", None)).as_bytes(),
+                )
+                .await;
+        }
+    );
+
+    assert_eq!(snapshot.fault, None);
+    assert_eq!(
+        snapshot.phase,
+        Phase::Settled {
+            outcome: Outcome::Completed,
+        }
+    );
+    assert!(snapshot.succeeded());
+    assert_eq!(
+        rpc.start_turn("client-primary-2", PROMPT, deadline()).await,
+        Err(Fault::NotEligible)
+    );
+    drop(rpc);
+    peer.no_more_commands().await;
+}
+
+#[tokio::test]
+async fn healthy_turn_burst_outside_changed_completes_once() {
+    let (mut rpc, mut peer) = active().await;
+    let small_delta = format!(
+        "{}\n",
+        json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": THREAD,
+                "turnId": TURN,
+                "itemId": "item-paused",
+                "delta": "a".repeat(2048),
+            },
+            "emittedAtMs": 1,
+        })
+    );
+    let large_delta = format!(
+        "{}\n",
+        json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": THREAD,
+                "turnId": TURN,
+                "itemId": "item-paused",
+                "delta": "b".repeat(900 * 1024),
+            },
+            "emittedAtMs": 1,
+        })
+    );
+    let small_count = MAX_BACKLOG_RECORDS + 32;
+    let large_count = (MAX_BACKLOG_BYTES / large_delta.len()) + 2;
+    assert!(small_count + large_count > MAX_BACKLOG_RECORDS);
+    assert!(small_count * small_delta.len() + large_count * large_delta.len() > MAX_BACKLOG_BYTES);
+
+    let writer = tokio::spawn(async move {
+        peer.events
+            .write_all(
+                format!("{}\n", item_agent("started", THREAD, TURN, "item-paused")).as_bytes(),
+            )
+            .await?;
+        for _ in 0..small_count {
+            peer.events.write_all(small_delta.as_bytes()).await?;
+        }
+        for _ in 0..large_count {
+            peer.events.write_all(large_delta.as_bytes()).await?;
+        }
+        peer.events
+            .write_all(
+                format!("{}\n", item_agent("completed", THREAD, TURN, "item-paused")).as_bytes(),
+            )
+            .await?;
+        peer.events
+            .write_all(format!("{}\n", status_changed(THREAD, idle())).as_bytes())
+            .await?;
+        peer.events
+            .write_all(format!("{}\n", turn_completed(THREAD, TURN, "completed", None)).as_bytes())
+            .await?;
+        Ok::<Peer, std::io::Error>(peer)
+    });
+
+    let end = deadline();
+    while rpc.backlog_occupancy().0 < MAX_BACKLOG_RECORDS && rpc.snapshot().fault.is_none() {
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for backlog to fill"
+        );
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(rpc.snapshot().fault, None);
+
+    let snapshot = observe(&mut rpc, |s| {
+        matches!(s.phase, Phase::Settled { .. }) || s.fault.is_some()
+    })
+    .await;
+    let mut peer = writer.await.unwrap().unwrap();
+
+    assert_eq!(snapshot.fault, None);
+    assert_eq!(
+        snapshot.phase,
+        Phase::Settled {
+            outcome: Outcome::Completed,
+        }
+    );
+    assert!(snapshot.succeeded());
+    assert_eq!(
+        rpc.start_turn("client-primary-2", PROMPT, deadline()).await,
+        Err(Fault::NotEligible)
+    );
+    drop(rpc);
+    peer.no_more_commands().await;
+}
+
+#[tokio::test]
+async fn reply_queued_behind_full_backlog_is_delivered() {
+    let (mut rpc, mut peer) = active().await;
+    let tick = format!(
+        "{}\n",
+        json!({
+            "method": "account/rateLimits/updated",
+            "params": {"pad": "r".repeat(1024)},
+        })
+    );
+    let burst = MAX_BACKLOG_RECORDS + 128;
+
+    let peer_task = tokio::spawn(async move {
+        for _ in 0..burst {
+            peer.raw(tick.as_bytes()).await;
+        }
+        let read = peer.request("thread/read").await;
+        for _ in 0..burst {
+            peer.raw(tick.as_bytes()).await;
+        }
+        peer.reply(&read, thread_read(THREAD, active_status(false)))
+            .await;
+        peer
+    });
+
+    let end = deadline();
+    while rpc.backlog_occupancy().0 < MAX_BACKLOG_RECORDS && rpc.snapshot().fault.is_none() {
+        assert!(Instant::now() < end, "timed out waiting for full backlog");
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(rpc.snapshot().fault, None);
+
+    let inspection = rpc.inspect(deadline()).await;
+    assert_eq!(
+        inspection,
+        Ok(Inspection {
+            thread: ThreadState::Active {
+                waiting_on_user_input: false,
+            },
+        })
+    );
+    assert_eq!(rpc.snapshot().fault, None);
+    let mut peer = peer_task.await.unwrap();
+    drop(rpc);
+    peer.no_more_commands().await;
+}
+
+#[tokio::test]
+async fn reader_holds_at_record_and_byte_backlog_bounds_until_drained() {
+    let (mut rpc, mut peer) = active().await;
+    let tick = format!(
+        "{}\n",
+        json!({
+            "method": "account/rateLimits/updated",
+            "params": {"pad": "t".repeat(1024)},
+        })
+    );
+    let total_ticks = MAX_BACKLOG_RECORDS + 128;
+    let writer = tokio::spawn(async move {
+        for _ in 0..total_ticks {
+            peer.events.write_all(tick.as_bytes()).await?;
+        }
+        peer.events
+            .write_all(format!("{}\n", status_changed(THREAD, idle())).as_bytes())
+            .await?;
+        peer.events
+            .write_all(format!("{}\n", turn_completed(THREAD, TURN, "completed", None)).as_bytes())
+            .await?;
+        Ok::<Peer, std::io::Error>(peer)
+    });
+
+    let end = deadline();
+    while rpc.backlog_occupancy().0 < MAX_BACKLOG_RECORDS && rpc.snapshot().fault.is_none() {
+        assert!(Instant::now() < end, "timed out waiting for record bound");
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rpc.snapshot().fault, None);
+    assert!(!writer.is_finished());
+    let (records, bytes) = rpc.backlog_occupancy();
+    assert_eq!(records, MAX_BACKLOG_RECORDS);
+    assert!(bytes <= MAX_BACKLOG_BYTES);
+
+    let snapshot = observe(&mut rpc, |s| {
+        matches!(s.phase, Phase::Settled { .. }) || s.fault.is_some()
+    })
+    .await;
+    let mut peer = writer.await.unwrap().unwrap();
+    assert_eq!(snapshot.fault, None);
+    assert!(snapshot.succeeded());
+    drop(rpc);
+    peer.no_more_commands().await;
+
+    let (mut rpc, mut peer) = active().await;
+    let chunk = format!(
+        "{}\n",
+        json!({
+            "method": "account/rateLimits/updated",
+            "params": {"pad": "b".repeat(900 * 1024)},
+        })
+    );
+    assert!(chunk.len() <= MAX_RECORD);
+    let count = (MAX_BACKLOG_BYTES / chunk.len()) + 2;
+    assert!(count < MAX_BACKLOG_RECORDS);
+    let writer = tokio::spawn(async move {
+        for _ in 0..count {
+            peer.events.write_all(chunk.as_bytes()).await?;
+        }
+        peer.events
+            .write_all(format!("{}\n", status_changed(THREAD, idle())).as_bytes())
+            .await?;
+        peer.events
+            .write_all(format!("{}\n", turn_completed(THREAD, TURN, "completed", None)).as_bytes())
+            .await?;
+        Ok::<Peer, std::io::Error>(peer)
+    });
+
+    let end = deadline();
+    while rpc.backlog_occupancy().1.saturating_add(MAX_RECORD) <= MAX_BACKLOG_BYTES
+        && rpc.snapshot().fault.is_none()
+    {
+        assert!(Instant::now() < end, "timed out waiting for byte bound");
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rpc.snapshot().fault, None);
+    assert!(!writer.is_finished());
+    let (records, bytes) = rpc.backlog_occupancy();
+    assert!(records > 0 && records < MAX_BACKLOG_RECORDS);
+    assert!(bytes > 0 && bytes <= MAX_BACKLOG_BYTES);
+
+    let snapshot = observe(&mut rpc, |s| {
+        matches!(s.phase, Phase::Settled { .. }) || s.fault.is_some()
+    })
+    .await;
+    let mut peer = writer.await.unwrap().unwrap();
+    assert_eq!(snapshot.fault, None);
+    assert!(snapshot.succeeded());
+    drop(rpc);
+    peer.no_more_commands().await;
+}
+
+#[tokio::test]
+async fn oversized_single_frame_faults_with_frame_too_large() {
+    let (mut rpc, mut peer) = fresh().await;
+    let tick = format!(
+        "{}\n",
+        json!({"method": "account/rateLimits/updated", "params": {}})
+    );
+    peer.raw(tick.as_bytes()).await;
+    peer.raw(&vec![b'x'; MAX_RECORD + 1]).await;
+    let snapshot = observe(&mut rpc, |s| s.fault.is_some()).await;
+    assert_eq!(snapshot.fault, Some(Fault::FrameTooLarge));
+    drop(rpc);
+    peer.no_more_commands().await;
+}

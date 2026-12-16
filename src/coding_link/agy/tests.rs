@@ -242,7 +242,7 @@ async fn truncated_oversized_or_missing_reply_is_not_authentication_evidence() {
     for (bytes, fault) in [
         (vec![], Fault::Closed),
         (vec![b'{'], Fault::Protocol),
-        (vec![b'x'; 65537], Fault::Limit),
+        (vec![b'x'; 65537], Fault::FrameTooLarge),
     ] {
         let (client, mut peer) = pair();
         let mut rpc = bind(client);
@@ -599,17 +599,29 @@ async fn synthetic_reused_request_id_cannot_authorize_a_different_tool() {
 }
 
 #[tokio::test]
-async fn synthetic_notification_budget_is_cumulative() {
-    let (mut turn, mut peer, _) = turn().await;
-    let event = update(json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}));
-    for _ in 0..254 {
-        observe(&mut turn, &mut peer, event.clone()).await;
+async fn synthetic_tool_limit_and_oversized_frame_fault_by_cause() {
+    let (mut first, mut peer, _) = turn().await;
+    for i in 0..32 {
+        let mut call = tool();
+        call["params"]["update"]["toolCallId"] = json!(format!("tool-{i}"));
+        observe(&mut first, &mut peer, call).await;
     }
-    send(&mut peer, event).await;
-    assert_eq!(turn.advance().await, Err(Fault::Limit));
-    assert_eq!(turn.evidence().prompt, Delivery::MaybeDelivered);
-    assert_eq!(turn.cancel(deadline()).await, Err(Fault::Limit));
-    drop(turn);
+    let mut overflow = tool();
+    overflow["params"]["update"]["toolCallId"] = json!("tool-32");
+    send(&mut peer, overflow).await;
+    assert_eq!(first.advance().await, Err(Fault::ToolLimit));
+    assert_eq!(first.evidence().prompt, Delivery::MaybeDelivered);
+    assert_eq!(first.cancel(deadline()).await, Err(Fault::ToolLimit));
+    drop(first);
+    assert_quiet(peer).await;
+
+    let (mut second, mut peer, _) = turn().await;
+    peer.get_mut().write_all(&vec![b'x'; 65537]).await.unwrap();
+    peer.get_mut().shutdown().await.unwrap();
+    assert_eq!(second.advance().await, Err(Fault::FrameTooLarge));
+    assert_eq!(second.evidence().prompt, Delivery::MaybeDelivered);
+    assert_eq!(second.cancel(deadline()).await, Err(Fault::FrameTooLarge));
+    drop(second);
     assert_quiet(peer).await;
 }
 
@@ -634,4 +646,27 @@ async fn synthetic_early_foreign_duplicate_and_late_events_poison_the_turn() {
     send(&mut peer, terminal(id, "end_turn")).await;
     assert_eq!(turn.advance().await, Err(Fault::Protocol));
     assert!(!turn.evidence().clean_terminal());
+}
+
+#[tokio::test]
+async fn synthetic_long_healthy_turn_exceeds_old_frame_and_byte_totals() {
+    let (mut turn, mut peer, id) = turn().await;
+    let chunk = update(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "a".repeat(4096)},
+    }));
+    let wire_len = format!("{chunk}\n").len();
+    let total_frames = 400usize;
+    assert!(total_frames > 256);
+    assert!(total_frames * wire_len > 1024 * 1024);
+
+    for _ in 0..total_frames {
+        observe(&mut turn, &mut peer, chunk.clone()).await;
+    }
+    finish(&mut turn, &mut peer, terminal(id, "end_turn")).await;
+    let evidence = turn.evidence();
+    assert!(evidence.clean_terminal() && evidence.message_seen);
+    assert_eq!(evidence.prompt, Delivery::Replied);
+    drop(turn);
+    assert_quiet(peer).await;
 }
