@@ -103,10 +103,18 @@ impl HostResource {
     }
 }
 
+struct LockedDirectory(File);
+
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 pub struct Allocation {
-    workspace: File,
-    sessions: File,
-    locks: Vec<File>,
+    workspace: LockedDirectory,
+    sessions: LockedDirectory,
+    locks: Vec<LockedDirectory>,
     ports: Vec<TcpSocket>,
 }
 
@@ -152,10 +160,10 @@ fn disjoint(left: &Path, right: &Path) -> bool {
     !left.starts_with(right) && !right.starts_with(left)
 }
 
-fn lock(path: &Path) -> Result<File> {
+fn lock(path: &Path) -> Result<LockedDirectory> {
     let file = private_directory(path)?;
     fs2::FileExt::try_lock_exclusive(&file).context("A coding resource is already in use")?;
-    Ok(file)
+    Ok(LockedDirectory(file))
 }
 
 impl Allocation {
@@ -171,7 +179,7 @@ impl Allocation {
             locks: Vec::new(),
             ports: Vec::new(),
         };
-        let session_dir = format!("/proc/self/fd/{}", allocation.sessions.as_raw_fd());
+        let session_dir = format!("/proc/self/fd/{}", allocation.sessions.0.as_raw_fd());
         ensure!(
             std::fs::read_dir(session_dir)?.next().is_none(),
             "Existing session needs inspection, not a fresh start"
@@ -189,7 +197,7 @@ impl Allocation {
                         "Overlapping coding resources"
                     );
                     let held = lock(path)?;
-                    let meta = held.metadata()?;
+                    let meta = held.0.metadata()?;
                     ensure!(
                         (meta.dev(), meta.ino()) == (*device, *inode),
                         "Host lock was replaced"
@@ -210,13 +218,13 @@ impl Allocation {
     }
 
     fn inspect_mounts(&self) -> io::Result<(std::fs::Metadata, std::fs::Metadata)> {
-        Ok((self.workspace.metadata()?, self.sessions.metadata()?))
+        Ok((self.workspace.0.metadata()?, self.sessions.0.metadata()?))
     }
 
     fn mounts(&self, command: &mut Command, settings: &io::PipeReader) {
         let settings = settings.as_raw_fd();
-        let work = self.workspace.as_raw_fd();
-        let sessions = self.sessions.as_raw_fd();
+        let work = self.workspace.0.as_raw_fd();
+        let sessions = self.sessions.0.as_raw_fd();
         command
             .arg("--bind-fd")
             .arg(work.to_string())

@@ -4,6 +4,7 @@ import type { CodingDecision } from "./CodingDecision.js";
 import type { CodingFact } from "./CodingFact.js";
 import type { CodingIntent } from "./CodingIntent.js";
 import type { CodingSupervisorRoute } from "./CodingSupervisorRoute.js";
+import type { CodingTransfer } from "./CodingTransfer.js";
 import type { UtcMillis } from "./UtcMillis.js";
 
-export type CodingAssignment = { version: number, id: string, parentId: string, revision: number, writerGeneration: number, supervisorGeneration: number, route: CodingSupervisorRoute, desired: CodingIntent, claimKeys: Array<string>, operationKeys: Array<string>, activeAttemptRefs: Array<string>, drainingAttemptRefs: Array<string>, priorAttemptRefs: Array<string>, decisionRefs: Array<string>, decisions?: Array<CodingDecision>, changeCount?: number, proofRefs: Array<string>, factRev: number, processedRev: number, cursors: Array<CodingCursor>, facts: Array<CodingFact>, incomplete: boolean, lastCompleteInspection?: UtcMillis, };
+export type CodingAssignment = { version: number, id: string, parentId: string, revision: number, writerGeneration: number, supervisorGeneration: number, route: CodingSupervisorRoute, desired: CodingIntent, claimKeys: Array<string>, operationKeys: Array<string>, activeAttemptRefs: Array<string>, drainingAttemptRefs: Array<string>, priorAttemptRefs: Array<string>, transfer?: CodingTransfer, decisionRefs: Array<string>, decisions?: Array<CodingDecision>, changeCount?: number, proofRefs: Array<string>, factRev: number, processedRev: number, cursors: Array<CodingCursor>, facts: Array<CodingFact>, incomplete: boolean, lastCompleteInspection?: UtcMillis, };

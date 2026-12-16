@@ -15,7 +15,7 @@ import { validCoding } from "../protocol.js";
 import type { TaskStore } from "../tasks.js";
 import { codingTaskId } from "./admission.js";
 import { counterTarget, type CounterAccess } from "./counter.js";
-import { admittedWriterIn, digest, uuid, writerHistoryMatches, writerOperation, writerSlot, writerTargets, type WriterAccess } from "./writer.js";
+import { admittedWriterIn, currentWriterRecords, digest, uuid, writerHistoryMatches, writerOperation, writerSlot, writerTargets, type WriterAccess } from "./writer.js";
 import { checkQuotaIn, quotaAuthorized, quotaKey, reserveQuotaIn } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, reservationIn, retainOperationIn } from "./records.js";
@@ -62,7 +62,7 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
   const { writer } = access;
   const grant = writer?.offer ?? access.grant;
   const member = parent.assignments.find(item => item.id === assignment.id);
-  if (!grant || !uuid.test(access.attemptId) || !member || !live(access, tasks, parent.cause.coordinator) || parent.stopped || assignment.desired !== "inspect" ||
+  if (!grant || (assignment.transfer && (!writer || assignment.transfer.type !== "transferred")) || !uuid.test(access.attemptId) || !member || !live(access, tasks, parent.cause.coordinator) || parent.stopped || assignment.desired !== "inspect" ||
       parent.objectiveId !== codingTaskId(parent.cause) || parent.seeded !== parent.assignments.length ||
       assignment.id !== grant.assignmentId || assignment.id !== codingDigest(["agent.coding.assignment", 1, parent.objectiveId, member.spec.slot]) ||
       !grant.revision || parent.revision !== grant.revision || assignment.revision !== grant.revision ||
@@ -93,14 +93,23 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
     const { offer } = writer;
     if (access.attemptId !== offer.launchId || (offer.sessionId !== undefined && !uuid.test(offer.sessionId)) ||
         !await admittedWriterIn(tx, offer, parent, assignment, member, open)) return;
-    const history = await historyIn(tx, assignment);
+    const records = await historyIn(tx, assignment);
+    if (assignment.transfer?.type === "transferred") {
+      const { plan, seal } = assignment.transfer;
+      if (access.route.host_id !== plan.successor.hostId || seal.operationCount > records.length) return;
+      const inputs = new Set<string | undefined>([offer.pi_prompt, offer.pi_steer, offer.pi_follow_up]);
+      if (records[0]?.ordinals[0]?.quotaKey !== quotaKey(offer.quota.pool)) return;
+      if (records.slice(0, seal.operationCount).some(record =>
+        (record.slot === "pi_prompt" || record.slot === "pi_correction") && inputs.has(record.payloadDigest))) return;
+    }
+    const history = currentWriterRecords(assignment, records);
     const placement = history[0]?.ordinals[0];
     const request = writer.currentQuota();
     if (!request || (placement && placement.quotaKey !== quotaKey(request.pool)) ||
         !await checkQuotaIn(tx, request, now, mode === "probe" ? "probe" : placement ? "held" : "admit")) return;
     const index = history.length - (key ? 1 : 0);
     const targets = writerTargets(access.route, offer), target = targets[mode === "probe" ? 0 : index];
-    if (!target || !writerHistoryMatches(history, parent) ||
+    if (!target || !writerHistoryMatches(history, parent, assignment) ||
         (key && target.key !== key) || codingDigest(assignment.activeAttemptRefs) !== codingDigest(index ? [offer.launchId] : [])) return;
     for (const [i, operation] of history.entries()) {
       const expected = targets[i], dispatch = operation.ordinals[0];
@@ -284,9 +293,9 @@ export async function actOperation(runtime: Runtime, context: Context, checkpoin
 async function matchesHistoryIn(tx: Tx, subject: Subject, operation: CodingOperation, dispatch: CodingDispatch) {
   const candidate = { ...operation, ordinals: [dispatch] };
   if (!validCoding("operation", candidate) || !bindingMatches(candidate, dispatch)) return false;
-  const history = (await historyIn(tx, subject.assignment)).filter(item => writerOperation(item, subject.parent));
+  const history = currentWriterRecords(subject.assignment, await historyIn(tx, subject.assignment)).filter(item => writerOperation(item, subject.parent));
   if (history.at(-1)?.key !== operation.key) return false;
-  return writerHistoryMatches([...history.slice(0, -1), candidate], subject.parent);
+  return writerHistoryMatches([...history.slice(0, -1), candidate], subject.parent, subject.assignment);
 }
 
 export async function settleOperationIn(tx: Tx, evidence: Evidence, current: Snapshot | undefined, now: number): Promise<"inspect" | "park"> {

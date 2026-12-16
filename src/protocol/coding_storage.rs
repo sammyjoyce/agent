@@ -14,6 +14,9 @@ pub struct CodingStorage {
     pub scope: CodingScope,
     pub parent: CodingParent,
     pub assignment: CodingAssignment,
+    pub transfer_plan: CodingTransferPlan,
+    pub quiescence: CodingQuiescence,
+    pub pickup: CodingPickup,
     pub quota_report: CodingQuotaReport,
     pub quota_fence: CodingQuotaFence,
     pub open: CodingOpen,
@@ -920,6 +923,137 @@ pub struct CodingDecision {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingTransferEndpoint {
+    pub host_id: String,
+    pub attempt_id: uuid::Uuid,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub binding_digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingTransferPlan {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub assignment_id: Sha256Hex,
+    pub writer_generation: u32,
+    pub revision: u32,
+    pub activation: u32,
+    pub source: CodingTransferEndpoint,
+    pub successor: CodingTransferEndpoint,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingTransferArtifact {
+    Commit {
+        #[schemars(regex(pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))]
+        commit: String,
+        #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+        digest: Sha256Hex,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrivateSnapshot {
+        #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+        digest: Sha256Hex,
+        #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+        dirty_digest: Sha256Hex,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingTransferManifest {
+    pub artifact: CodingTransferArtifact,
+    #[schemars(
+        with = "Vec<String>",
+        length(max = 128),
+        inner(regex(pattern = r"^[0-9a-f]{64}$"))
+    )]
+    pub remaining_checks: Vec<Sha256Hex>,
+    #[schemars(
+        with = "Vec<String>",
+        length(max = 128),
+        inner(regex(pattern = r"^[0-9a-f]{64}$"))
+    )]
+    pub known_failures: Vec<Sha256Hex>,
+    #[schemars(
+        with = "Vec<String>",
+        length(max = 128),
+        inner(regex(pattern = r"^[0-9a-f]{64}$"))
+    )]
+    pub constraints: Vec<Sha256Hex>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuiescence {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub challenge: Sha256Hex,
+    pub source: CodingTransferEndpoint,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub evidence_digest: Sha256Hex,
+    pub commands_drained: bool,
+    pub descendants_exited: bool,
+    pub inputs_settled: bool,
+    pub cannot_resume: bool,
+    pub manifest: CodingTransferManifest,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingPickup {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub challenge: Sha256Hex,
+    pub successor: CodingTransferEndpoint,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub evidence_digest: Sha256Hex,
+    pub read_only: bool,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub manifest_digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingTransferSeal {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub history_digest: Sha256Hex,
+    pub fact_count: u32,
+    #[schemars(range(max = 128))]
+    pub operation_count: u32,
+    pub quiescence: CodingQuiescence,
+    pub sealed_at: UtcMillis,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingTransfer {
+    #[serde(rename_all = "camelCase")]
+    Frozen {
+        plan: CodingTransferPlan,
+        frozen_at: UtcMillis,
+    },
+    #[serde(rename_all = "camelCase")]
+    Sealed {
+        plan: CodingTransferPlan,
+        frozen_at: UtcMillis,
+        seal: Box<CodingTransferSeal>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Transferred {
+        plan: CodingTransferPlan,
+        frozen_at: UtcMillis,
+        seal: Box<CodingTransferSeal>,
+        pickup: Box<CodingPickup>,
+        transferred_at: UtcMillis,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingAssignment {
     pub version: u32,
     pub id: String,
@@ -934,6 +1068,9 @@ pub struct CodingAssignment {
     pub active_attempt_refs: Vec<String>,
     pub draining_attempt_refs: Vec<String>,
     pub prior_attempt_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transfer: Option<CodingTransfer>,
     pub decision_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

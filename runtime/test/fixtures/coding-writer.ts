@@ -65,6 +65,7 @@ type Capacity = Pick<QuotaRequest, "observation" | "contenders">;
 type Options = {
   route: CodingRoute;
   plan: WriterPlan;
+  successor?: Pick<WriterOffer, "writerGeneration" | "factRev" | "pickup">;
   mode: "fresh" | "reopen" | "inspect";
   meter?: WriterAccess["meter"];
   action?: WriterAction;
@@ -85,6 +86,10 @@ class WallClock extends FakeClock {
 export async function openWriter(directory: string, options: Options) {
   assert.ok(options.route.owner_epoch === null || options.gate, "Enrolled writer requires an owner gate");
   const plan = writerPlan(options.route, options.plan);
+  if (options.successor) {
+    plan.offer = Object.freeze({ ...plan.offer, ...options.successor });
+    plan.targets = writerTargets(options.route, plan.offer);
+  }
   const { mode, action, approve } = options;
   const grants = structuredClone(plan.targets);
   const { pool, grant } = plan.offer.quota;

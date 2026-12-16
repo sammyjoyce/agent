@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{Command, Dispatch, Observation, deadline, digest};
 use crate::{
     coding_link::{
-        pi::{self, Activity, Input, Open, Phase, PiRpc, Receipt},
+        pi::{self, Activity, Input, Inspection, Open, Phase, PiRpc, Queue, Receipt, Snapshot},
         placement::ProcessBirth,
         sandbox::{Allocation, ChildIdentity, Writer},
     },
@@ -159,9 +159,140 @@ impl Running {
         })
     }
 
+    pub(super) async fn drained(&mut self, end: Instant) -> Result<bool> {
+        ensure!(self.writer.inspect()? == self.child, "Lost Pi writer");
+        let state = self.rpc.inspect(end).await?;
+        ensure!(
+            self.writer.inspect()? == self.child,
+            "Pi child changed during drain"
+        );
+        Ok(complete(self.rpc.snapshot(), state))
+    }
+
     pub(super) async fn close(self) -> Result<()> {
         drop(self.rpc);
-        timeout(Duration::from_secs(5), self.writer.wait()).await??;
+        let status = timeout(Duration::from_secs(5), self.writer.wait()).await??;
+        ensure!(status.success(), "Pi did not exit cleanly");
         Ok(())
+    }
+}
+
+fn complete(view: Snapshot, state: Inspection) -> bool {
+    let correction = match view.correction.receipt {
+        None => !view.correction.picked_up && view.queue == Queue::Unseen,
+        Some(Receipt::Queued) => view.correction.picked_up && view.queue == Queue::Removed,
+        _ => false,
+    };
+    view.phase == Phase::Settled { aborted: false }
+        && view.fault.is_none()
+        && view.failure.is_none()
+        && view.hold.is_none()
+        && view.prompt.receipt == Some(Receipt::Accepted)
+        && view.prompt.picked_up
+        && correction
+        && matches!(view.workspace_edit, Activity::Unseen | Activity::Finished)
+        && view.retry == Activity::Unseen
+        && view.compaction == Activity::Unseen
+        && !state.streaming
+        && !state.compacting
+        && state.pending == 0
+        && state.messages > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi::{Delivery, Failure, Fault, Hold};
+
+    fn settled() -> (Snapshot, Inspection) {
+        let view = Snapshot {
+            phase: Phase::Settled { aborted: false },
+            prompt: Delivery {
+                receipt: Some(Receipt::Accepted),
+                picked_up: true,
+            },
+            ..Snapshot::default()
+        };
+        let state = Inspection {
+            streaming: false,
+            compacting: false,
+            messages: 2,
+            pending: 0,
+        };
+        (view, state)
+    }
+
+    #[test]
+    fn retirement_requires_both_native_settlement_and_a_complete_fresh_inspection() {
+        let (view, state) = settled();
+        assert!(complete(view, state));
+        for incomplete in [
+            Inspection {
+                pending: 1,
+                ..state
+            },
+            Inspection {
+                streaming: true,
+                ..state
+            },
+            Inspection {
+                compacting: true,
+                ..state
+            },
+            Inspection {
+                messages: 0,
+                ..state
+            },
+        ] {
+            assert!(!complete(view, incomplete));
+        }
+        for incomplete in [
+            Snapshot {
+                phase: Phase::AgentEnded,
+                ..view
+            },
+            Snapshot {
+                phase: Phase::Settled { aborted: true },
+                ..view
+            },
+            Snapshot {
+                hold: Some(Hold::Child),
+                ..view
+            },
+            Snapshot {
+                failure: Some(Failure::Tool),
+                ..view
+            },
+            Snapshot {
+                fault: Some(Fault::Closed),
+                ..view
+            },
+            Snapshot {
+                workspace_edit: Activity::Active,
+                ..view
+            },
+        ] {
+            assert!(!complete(incomplete, state));
+        }
+    }
+
+    #[test]
+    fn queue_removal_pickup_and_receipts_are_not_interchangeable() {
+        let (mut view, state) = settled();
+        view.prompt.picked_up = false;
+        assert!(!complete(view, state));
+        view.prompt.picked_up = true;
+        view.prompt.receipt = None;
+        assert!(!complete(view, state));
+        view.prompt.receipt = Some(Receipt::Accepted);
+        view.queue = Queue::Steering;
+        view.correction.receipt = Some(Receipt::Queued);
+        assert!(!complete(view, state));
+        view.queue = Queue::Removed;
+        assert!(!complete(view, state));
+        view.correction.picked_up = true;
+        assert!(complete(view, state));
+        view.correction.receipt = Some(Receipt::Unknown);
+        assert!(!complete(view, state));
     }
 }

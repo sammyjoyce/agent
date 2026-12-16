@@ -2,13 +2,18 @@
 mod tests;
 
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use serde::Serialize;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::{
     broker::{
@@ -19,6 +24,7 @@ use crate::{
         channel::{Attempt, Observation, Start, digest},
         placement::PlacementPolicy,
     },
+    failover::Sha256Hex,
     owner_floor::OwnerFloor,
     protocol::coding::{
         EffectAction, EffectChallenge, EffectProof, EffectReceipt, EffectTarget, PI_WRITER_VERSION,
@@ -70,17 +76,53 @@ impl Step {
 struct Program {
     steps: Vec<Option<Step>>,
     attempt: Option<Attempt>,
+    retired: Option<RetirementProof>,
+}
+
+/// Private host policy for one actual launch, not a grant supplied by a caller on the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RetirementGrant {
+    pub placement: EffectTarget,
+    pub binding_digest: Sha256Hex,
+    pub session_id: Uuid,
+    pub grant_digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct RetirementProof {
+    pub grant: RetirementGrant,
+    pub started: EffectProof,
+    pub corrected: bool,
+}
+
+struct RetirementPolicy {
+    grant: RetirementGrant,
+    current: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 pub struct Monitor(Weak<Writer>);
 
 impl Monitor {
+    fn writer(&self) -> Result<Arc<Writer>> {
+        self.0.upgrade().context("Writer receiver unavailable")
+    }
+
+    /// `current` must return false once registration, owner authority, grant expiry or revocation no longer permits retirement.
+    pub fn install_retirement(
+        &self,
+        grant: RetirementGrant,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.writer()?.install_retirement(grant, current)
+    }
+
+    pub async fn retire(&self, request: &RetirementGrant) -> Result<RetirementProof> {
+        self.writer()?.retire(request).await
+    }
+
     pub async fn observe(&self) -> Result<Observation> {
-        self.0
-            .upgrade()
-            .context("Writer receiver unavailable")?
-            .observe()
-            .await
+        self.writer()?.observe().await
     }
 }
 
@@ -123,9 +165,10 @@ impl Sink for Writer {
         PI_WRITER_VERSION
     }
     fn remaining(&self) -> Option<Duration> {
-        let left = self.deadline.checked_duration_since(Instant::now())?;
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        Some(left.min(Duration::from_millis(self.expires_at_ms).checked_sub(wall)?))
+        if self.fenced.load(Ordering::Acquire) {
+            return None;
+        }
+        self.lifetime()
     }
     async fn deliver(
         &self,
@@ -141,11 +184,20 @@ impl Sink for Writer {
 
 struct Writer {
     program: Mutex<Program>,
+    session_id: Uuid,
+    retirement: OnceLock<RetirementPolicy>,
+    fenced: AtomicBool,
     expires_at_ms: u64,
     deadline: Instant,
 }
 
 impl Writer {
+    fn lifetime(&self) -> Option<Duration> {
+        let left = self.deadline.checked_duration_since(Instant::now())?;
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(left.min(Duration::from_millis(self.expires_at_ms).checked_sub(wall)?))
+    }
+
     fn new(plan: WriterPlan, grants: &[EffectTarget]) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let lifetime = Duration::from_millis(plan.expires_at_ms)
@@ -159,6 +211,7 @@ impl Writer {
             plan.start.workspace == plan.placement.cwd,
             "Conflicting writer directories"
         );
+        let session_id = plan.start.session_id;
         let mut steps = vec![
             Step::Place(plan.placement),
             Step::Start(Box::new(plan.start)),
@@ -183,10 +236,58 @@ impl Writer {
             program: Mutex::new(Program {
                 steps: steps.into_iter().map(Some).collect(),
                 attempt: None,
+                retired: None,
             }),
+            session_id,
+            retirement: OnceLock::new(),
+            fenced: AtomicBool::new(false),
             expires_at_ms: plan.expires_at_ms,
             deadline: Instant::now() + lifetime,
         })
+    }
+
+    fn install_retirement(
+        &self,
+        grant: RetirementGrant,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        let program = self.program.try_lock()?;
+        let attempt = program.attempt.as_ref().context("Unplaced writer")?;
+        ensure!(
+            grant.session_id == self.session_id
+                && grant.grant_digest != grant.placement.grant_digest
+                && attempt.matches(&grant.placement, &grant.binding_digest),
+            "Wrong retirement subject"
+        );
+        self.retirement
+            .set(RetirementPolicy {
+                grant,
+                current: Box::new(current),
+            })
+            .map_err(|_| anyhow::anyhow!("Retirement policy already installed"))
+    }
+
+    async fn retire(&self, request: &RetirementGrant) -> Result<RetirementProof> {
+        let policy = self.retirement.get().context("No retirement policy")?;
+        ensure!(request == &policy.grant, "Wrong retirement grant");
+        let mut program = self.program.lock().await;
+        ensure!((policy.current)(), "Revoked retirement grant");
+        if let Some(proof) = &program.retired {
+            return Ok(proof.clone());
+        }
+        ensure!(self.lifetime().is_some(), "Expired writer plan");
+        let current = || (policy.current)() && self.lifetime().is_some();
+        self.fenced.store(true, Ordering::Release);
+        let attempt = program.attempt.as_mut().context("Unplaced writer")?;
+        let (started, corrected) = attempt.retire(request.session_id, current).await?;
+        let proof = RetirementProof {
+            grant: request.clone(),
+            started,
+            corrected,
+        };
+        program.retired = Some(proof.clone());
+        ensure!(current(), "Retirement authority changed");
+        Ok(proof)
     }
 
     async fn apply(
@@ -196,12 +297,13 @@ impl Writer {
         current: impl Fn() -> bool,
     ) -> Result<EffectProof> {
         let mut program = self.program.lock().await;
+        ensure!(!self.fenced.load(Ordering::Acquire), "Retired writer");
         let step = program
             .steps
             .get_mut(index)
             .and_then(Option::take)
             .context("Writer step already consumed")?;
-        let live = || current() && self.remaining().is_some();
+        let live = || current() && self.lifetime().is_some();
         ensure!(live(), "Revoked writer grant");
         match step {
             Step::Place(policy) => {

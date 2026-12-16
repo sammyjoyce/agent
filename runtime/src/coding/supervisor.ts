@@ -213,7 +213,7 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             return { status: "running", checkpoint: { phase: "retire" } };
           }
           const writer = bound().operations()?.writer;
-          const request = writer?.offer.assignmentId === assignment.id && assignment.desired === "inspect"
+          const request = writer?.offer.assignmentId === assignment.id && assignment.desired === "inspect" && (!assignment.transfer || assignment.transfer.type === "transferred")
             ? writer.currentQuota() : undefined;
           const quotaAt = request && await quotaInspectionAtIn(tx, request, runtime.now());
           return armAfterLocalInspection(assignment, parent, runtime.now(), quotaAt);

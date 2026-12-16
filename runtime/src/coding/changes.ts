@@ -15,6 +15,11 @@ import { canonicalName, claimKey, normalizedScope } from "./scopes.js";
 
 export const causeKey = (cause: CodingCause) => "cause:" + codingDigest(cause);
 
+export function factGeneration(assignment: CodingAssignment, index: number) {
+  const { transfer } = assignment;
+  return transfer?.type === "transferred" && index < transfer.seal.factCount ? transfer.plan.writerGeneration : assignment.writerGeneration;
+}
+
 export function intakeFact(assignmentId: string, writerGeneration: number, key: string, sequence: number) {
   return { assignmentId, writerGeneration, producer: { ...intakeProducer }, sequence, evidenceRef: key };
 }
@@ -110,12 +115,19 @@ export function checkIntake(parent: CodingParent, assignment: CodingAssignment, 
     if (!review) checkouts.add(canonicalName(change.checkout));
     if (change.pullNumber) pulls.add(change.pullNumber);
   }
-  const privateFacts = assignment.facts.filter(fact => fact.producer.id === intakeProducer.id);
-  const expected = [...findings.values()].map((key, i) => intakeFact(assignment.id, assignment.writerGeneration, key, i + 1));
+  const expected = [...findings.values()];
+  let received = 0;
+  for (const [index, fact] of assignment.facts.entries()) {
+    if (fact.producer.id !== intakeProducer.id) continue;
+    const key = expected[received++];
+    if (!key || codingDigest(fact) !== codingDigest(intakeFact(assignment.id, factGeneration(assignment, index), key, received))) {
+      throw new CodingError("Inconsistent coding intake fact");
+    }
+  }
   const cursor = assignment.cursors.find(item => item.producer.id === intakeProducer.id);
   const savedPulls = repos.find(scope => scope.repositoryId === base)?.pulls;
   if (!cursor || cursor.through !== expected.length || codingDigest(cursor.producer) !== codingDigest(intakeProducer) ||
-      codingDigest(expected) !== codingDigest(privateFacts) || pulls.size > 1 || codingDigest(savedPulls) !== codingDigest([...pulls]) ||
+      received !== expected.length || pulls.size > 1 || codingDigest(savedPulls) !== codingDigest([...pulls]) ||
       scopes.some(scope => scope.type === "checkout" && !checkouts.delete(scope.key)) || checkouts.size) {
     throw new CodingError("Inconsistent coding evidence or aliases");
   }

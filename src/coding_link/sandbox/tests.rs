@@ -113,3 +113,21 @@ fn no_start_through_an_alias_or_into_a_preexisting_session() {
         b"retained"
     );
 }
+
+#[test]
+fn dropped_allocation_releases_its_locks_while_a_child_still_holds_the_descriptors() {
+    let root = tempdir().unwrap();
+    let workspace = directory(root.path(), "checkout");
+    let sessions = directory(root.path(), "sessions");
+    let tool = directory(root.path(), "tool");
+    let resources = [HostResource::tool_lock(tool).unwrap()];
+    let allocation = Allocation::acquire(&workspace, &sessions, &resources).unwrap();
+    let inherited: Vec<File> = [&allocation.workspace, &allocation.sessions]
+        .into_iter()
+        .chain(&allocation.locks)
+        .map(|held| held.0.try_clone().unwrap())
+        .collect();
+    drop(allocation);
+    Allocation::acquire(&workspace, &sessions, &resources).unwrap();
+    drop(inherited);
+}
