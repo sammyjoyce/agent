@@ -9,8 +9,8 @@ use anyhow::{Context, Result, ensure};
 use tokio::{
     io::BufReader,
     process::{Child, ChildStdout, Command},
-    sync::{Semaphore, broadcast, mpsc, oneshot, watch},
-    time::timeout,
+    sync::{Mutex, Semaphore, broadcast, mpsc, oneshot, watch},
+    time::{Instant, timeout},
 };
 use uuid::Uuid;
 
@@ -19,8 +19,8 @@ use crate::{
     config::NodePolicy,
     host::until_cancelled,
     protocol::coding::{
-        CodingRoute, EffectTarget, Invalidation, ObservationSubscription, ObservationUpdate,
-        VERSION, WorkerObservation,
+        AnomalyRead, CodingRoute, EffectTarget, Invalidation, ObservationSubscription,
+        ObservationUpdate, VERSION, WorkerObservation,
     },
     protocol::{AgentNode, HostCommand, HostResult, RuntimeEventKind},
     runtime::FrameReader,
@@ -80,12 +80,28 @@ impl Sink {
     }
 }
 
+struct Continuation {
+    subscription: ObservationSubscription,
+    offset: u32,
+    total: u32,
+    blob: u64,
+    expires: Instant,
+}
+
+#[derive(serde::Deserialize)]
+struct AnomalyReply {
+    blob_id: Option<u64>,
+    #[serde(flatten)]
+    update: ObservationUpdate,
+}
+
 pub struct Reader {
     route: CodingRoute,
     socket: PathBuf,
     helper: PathBuf,
     sink: Sink,
     capacity: Arc<Semaphore>,
+    pages: Mutex<Vec<Continuation>>,
     closed: watch::Sender<()>,
     releases: broadcast::Sender<ObservationSubscription>,
 }
@@ -153,6 +169,7 @@ impl Reader {
             helper,
             sink,
             capacity: Arc::new(Semaphore::new(PER_NODE)),
+            pages: Mutex::default(),
             closed: watch::channel(()).0,
         }))
     }
@@ -224,6 +241,19 @@ impl Reader {
                         .try_into()?,
                     available_inspections: (self.capacity.available_permits() + 1).try_into()?,
                     containment_verified: false,
+                    anomaly_version: Some(1),
+                })
+            }
+            HostCommand::ReadAnomaly { subscription, page } => {
+                let update = self.anomaly(process, subscription, *page).await.unwrap_or(
+                    ObservationUpdate::Incomplete {
+                        reason: Invalidation::Gap,
+                    },
+                );
+                Ok(HostResult::Observed {
+                    subscription: subscription.clone(),
+                    sequence: super::page_sequence(*page),
+                    update,
                 })
             }
             HostCommand::Observe {
@@ -280,6 +310,72 @@ impl Reader {
             }
             _ => Ok(refused()),
         }
+    }
+
+    async fn anomaly(
+        &self,
+        mut process: Command,
+        subscription: &ObservationSubscription,
+        read: AnomalyRead,
+    ) -> Result<ObservationUpdate> {
+        let previous = if let AnomalyRead::Next { offset, .. } = read {
+            let mut pages = self.pages.lock().await;
+            let index = pages
+                .iter()
+                .position(|page| {
+                    page.subscription == *subscription
+                        && page.offset == offset.get()
+                        && page.expires > Instant::now()
+                })
+                .context("Unknown diagnostic continuation")?;
+            Some(pages.remove(index))
+        } else {
+            None
+        };
+        let (offset, max_bytes) = super::window(read);
+        process
+            .args([
+                &subscription.session_id,
+                &subscription.window_id,
+                &subscription.block_id,
+            ])
+            .arg(max_bytes.to_string())
+            .arg(offset.map_or_else(|| "tail".to_string(), |offset| offset.to_string()));
+        if let Some(page) = &previous {
+            process.arg(page.blob.to_string());
+        }
+        let AnomalyReply { blob_id, update } = Stream::start(process)?.next().await?;
+        if let ObservationUpdate::Anomaly { page } = &update {
+            ensure!(
+                super::covers(page, read)
+                    && previous.as_ref().is_none_or(
+                        |prior| page.total == prior.total && blob_id == Some(prior.blob)
+                    ),
+                "Invalid diagnostic coverage"
+            );
+            if page.end < page.total {
+                let blob = blob_id
+                    .filter(|id| *id > 0)
+                    .context("Missing diagnostic snapshot")?;
+                let mut pages = self.pages.lock().await;
+                ensure!(
+                    !pages.iter().any(|page| page.subscription == *subscription),
+                    "Repeated diagnostic snapshot"
+                );
+                if pages.len() == PER_NODE {
+                    pages.remove(0);
+                }
+                pages.push(Continuation {
+                    subscription: subscription.clone(),
+                    blob,
+                    offset: page.end,
+                    total: page.total,
+                    expires: previous
+                        .map_or_else(|| Instant::now() + READ_LIMIT, |prior| prior.expires),
+                });
+            }
+        }
+        Ok(update)
     }
 }
 

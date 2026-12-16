@@ -504,6 +504,64 @@
         }
       ]
     },
+    "AnomalyRead": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "max_bytes": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 4096,
+              "minimum": 16
+            },
+            "offset": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "max_bytes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "max_bytes": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 4096,
+              "minimum": 16
+            },
+            "offset": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            },
+            "type": {
+              "type": "string",
+              "const": "next"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "offset",
+            "max_bytes"
+          ]
+        }
+      ]
+    },
     "Architecture": {
       "type": "string",
       "enum": [
@@ -3567,6 +3625,26 @@
           "required": [
             "type",
             "subscription"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/AnomalyRead"
+            },
+            "subscription": {
+              "$ref": "#/$defs/ObservationSubscription"
+            },
+            "type": {
+              "type": "string",
+              "const": "read_anomaly"
+            }
+          },
+          "required": [
+            "type",
+            "subscription",
+            "page"
           ]
         },
         {

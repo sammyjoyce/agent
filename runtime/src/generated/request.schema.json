@@ -82,6 +82,56 @@
         "launch"
       ]
     },
+    "AnomalyLine": {
+      "type": "string",
+      "enum": [
+        "partial",
+        "error",
+        "warning",
+        "redacted"
+      ]
+    },
+    "AnomalyPage": {
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "line_breaks": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "start": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tail": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AnomalyLine"
+          },
+          "maxItems": 8
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end",
+        "total",
+        "line_breaks",
+        "tail"
+      ]
+    },
     "Architecture": {
       "type": "string",
       "enum": [
@@ -2411,6 +2461,15 @@
         {
           "type": "object",
           "properties": {
+            "anomaly_version": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
             "available_inspections": {
               "type": "integer",
               "format": "uint16",
@@ -4053,6 +4112,22 @@
           "required": [
             "type",
             "process"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/AnomalyPage"
+            },
+            "type": {
+              "type": "string",
+              "const": "anomaly"
+            }
+          },
+          "required": [
+            "type",
+            "page"
           ]
         },
         {

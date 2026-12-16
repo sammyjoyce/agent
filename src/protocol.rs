@@ -1717,6 +1717,10 @@ pub enum HostCommand {
         /// None opens a watch and reads its snapshot. Cursor 0 waits for its first invalidation.
         cursor: Option<u32>,
     },
+    ReadAnomaly {
+        subscription: Box<coding::ObservationSubscription>,
+        page: coding::AnomalyRead,
+    },
     OnNode {
         host_id: String,
         command: Box<HostCommand>,
@@ -1869,6 +1873,9 @@ pub enum HostResult {
         observed_at_ms: u64,
         /// This read-only version cannot certify descendant containment.
         containment_verified: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        anomaly_version: Option<u16>,
     },
     Observed {
         subscription: Box<coding::ObservationSubscription>,
@@ -2757,6 +2764,7 @@ pub enum ErrorCode {
 
 #[cfg(test)]
 mod tests {
+    use crate::protocol::coding::AnomalyRead;
     use crate::protocol::{
         HistoryMessage, HistoryProvider, HistoryRole, HostCommand, ImageRead, ImportedConversation,
         ImportedConversationSummary, RuntimeCommand, RuntimeEventKind, SearchMode, ToolHistory,
@@ -2774,6 +2782,17 @@ mod tests {
         let capabilities = r#"{"resume_agent":true,"browser":true,"browser_user_tabs":false,"browser_screenshots":false,"browser_profiles":false}"#;
         let offer: super::WorkerCapabilities = serde_json::from_str(capabilities).unwrap();
         assert_eq!(serde_json::to_string(&offer).unwrap(), capabilities);
+    }
+
+    #[test]
+    fn anomaly_continuations_require_a_positive_offset() {
+        for offset in [None, Some(0)] {
+            let mut request =
+                serde_json::json!({ "type": "start", "offset": offset, "max_bytes": 16 });
+            assert!(serde_json::from_value::<AnomalyRead>(request.clone()).is_ok());
+            request["type"] = "next".into();
+            assert!(serde_json::from_value::<AnomalyRead>(request).is_err());
+        }
     }
 
     #[test]

@@ -186,8 +186,8 @@ export class HostRequests {
         this.pending.delete(call); dispose();
         reject(new TaskError("The execution client did not confirm the operation; inspect its state before retrying"));
       }, timeout);
-      const cancelReason = operation.type === "observe" || operation.type === "describe" || operation.type === "prepare" ||
-        operation.type === "inspect_effect" ? "Coding observation was interrupted"
+      const cancelReason = operation.type === "observe" || operation.type === "read_anomaly" || operation.type === "describe" ||
+        operation.type === "prepare" || operation.type === "inspect_effect" ? "Coding observation was interrupted"
         : operation.type === "embed" ? "History embedding was interrupted"
         : operation.type === "read_file" ? "File read was interrupted" : undefined;
       this.pending.set(call, { request, resolve, reject, timer, cancelled: false, ...(cancelReason === undefined ? {} : { cancelReason }), dispose });

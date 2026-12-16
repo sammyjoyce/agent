@@ -5356,8 +5356,7 @@ async fn worker_service(client: ClientContext<'_>, interval: u16) -> Result<()> 
                                         let executor = executor.clone();
                                         let reader = coding.clone();
                                         if let Admission::Rejected(reply) = effects.spawn(call_id, |cancelled| async move {
-                                            if matches!(*command, agent_cli::protocol::HostCommand::Describe { .. } | agent_cli::protocol::HostCommand::Observe { .. })
-                                                && let Some(reader) = reader {
+                                            if agent_cli::broker::observations::handles(&command) && let Some(reader) = reader {
                                                 return reader.execute(&command, cancelled).await;
                                             }
                                             if !general {

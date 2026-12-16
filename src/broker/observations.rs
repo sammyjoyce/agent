@@ -11,8 +11,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::protocol::coding::{
-    CodingEndpoint, CodingRoute, EffectTarget, Invalidation, ObservationSubscription,
-    ObservationTarget, ObservationUpdate, VERSION, WorkerObservation,
+    AnomalyPage, AnomalyRead, CodingEndpoint, CodingRoute, EffectTarget, Invalidation,
+    ObservationSubscription, ObservationTarget, ObservationUpdate, VERSION, WorkerObservation,
 };
 use crate::{
     config::NodePolicy,
@@ -56,13 +56,59 @@ pub(super) fn negotiate(
     })
 }
 
+pub fn handles(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::Describe { .. }
+            | HostCommand::Observe { .. }
+            | HostCommand::ReadAnomaly { .. }
+    )
+}
+
 fn permits(route: &CodingRoute, command: &HostCommand) -> bool {
     let target = match command {
         HostCommand::Describe { target } => target.as_ref(),
         HostCommand::Observe { subscription, .. } if subscription.exact() => &subscription.target,
+        HostCommand::ReadAnomaly { subscription, page } if subscription.exact() => {
+            let (_, max_bytes) = window(*page);
+            if !(16..=4096).contains(&max_bytes) {
+                return false;
+            }
+            &subscription.target
+        }
         _ => return false,
     };
     target.valid_for(route)
+}
+
+fn window(read: AnomalyRead) -> (Option<u32>, u16) {
+    match read {
+        AnomalyRead::Start { offset, max_bytes } => (offset, max_bytes),
+        AnomalyRead::Next { offset, max_bytes } => (Some(offset.get()), max_bytes),
+    }
+}
+
+fn page_sequence(read: AnomalyRead) -> u32 {
+    match read {
+        AnomalyRead::Start { .. } => 0,
+        AnomalyRead::Next { offset, .. } => offset.get(),
+    }
+}
+
+fn covers(page: &AnomalyPage, read: AnomalyRead) -> bool {
+    let (offset, max_bytes) = window(read);
+    let bytes = u32::from(max_bytes);
+    page.start == offset.unwrap_or(page.total.saturating_sub(bytes))
+        && page.end >= page.start
+        && page.end <= page.total
+        && (page.end > page.start || page.end == page.total)
+        && (offset.is_some() || page.end == page.total)
+        && page.end - page.start <= bytes
+        && u32::from(page.line_breaks) <= page.end - page.start
+        && page.tail.len() <= 8
+        && page.tail.len() <= (page.end - page.start) as usize
+        && page.tail.len() >= usize::from(page.line_breaks.min(8))
+        && page.tail.len() <= usize::from(page.line_breaks) + 1
 }
 
 impl ObservationTarget {
@@ -178,15 +224,17 @@ impl Channel {
             cursor: Some(cursor),
         } = command
         {
-            let watches = self.watches.lock().await;
+            let mut watches = self.watches.lock().await;
             let Some(entry) = watches.get(&subscription.subscription_id) else {
                 return invalidated(subscription, Invalidation::Gap);
             };
-            if entry.subscription != **subscription
-                || *cursor != 0
-                || entry.change.receiver_count() != 0
-            {
+            if entry.subscription != **subscription || entry.change.receiver_count() != 0 {
                 return refused();
+            }
+            if *cursor != 0 {
+                watches.remove(&subscription.subscription_id);
+                let _ = self.releases.send(*subscription.clone());
+                return invalidated(subscription, Invalidation::Gap);
             }
             let mut change = entry.change.subscribe();
             let expires = entry.expires;
@@ -244,6 +292,29 @@ impl Channel {
                     ..
                 },
             ) if target == actual => response,
+            (
+                HostCommand::ReadAnomaly {
+                    subscription,
+                    page: read,
+                },
+                HostResult::Observed {
+                    subscription: actual,
+                    sequence,
+                    update,
+                },
+            ) if subscription == actual
+                && *sequence == page_sequence(*read)
+                && match update {
+                    ObservationUpdate::Anomaly { page } => covers(page, *read),
+                    ObservationUpdate::Incomplete { .. } => true,
+                    ObservationUpdate::Snapshot { .. } => false,
+                } =>
+            {
+                response
+            }
+            (HostCommand::ReadAnomaly { subscription, .. }, _) => {
+                invalidated(subscription, Invalidation::Gap)
+            }
             (
                 HostCommand::Observe { subscription, .. },
                 HostResult::Observed {

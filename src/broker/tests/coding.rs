@@ -457,6 +457,25 @@ async fn early_gaps_cancellation_and_disconnect_each_end_only_the_owned_watch() 
             ..
         }
     ));
+    let skipped = subscription();
+    assert!(matches!(
+        snapshot(&broker, &mut worker, &skipped, false).await,
+        HostResult::Observed {
+            update: ObservationUpdate::Snapshot { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        broker.execute(observe(&skipped, Some(2))).await,
+        HostResult::Observed {
+            update: ObservationUpdate::Incomplete {
+                reason: Invalidation::Gap
+            },
+            ..
+        }
+    ));
+    assert!(matches!(event(&mut worker.reader).await,
+        RuntimeEventKind::WorkerObservationCancel { subscription } if *subscription == skipped));
     let (first, second) = (subscription(), subscription());
     for watch in [&first, &second] {
         assert!(matches!(
@@ -559,15 +578,52 @@ async fn runtime_and_broker_read_only_the_bound_rex_socket_and_invalidate_on_tra
         ("valid", "snapshot/placement"),
         ("loss", "snapshot/disconnected"),
         ("gap", "snapshot/gap"),
+        ("tail", "tail"),
+        ("range", "pages"),
+        ("overflow", "gap"),
+        ("wrong-blob", "gap"),
+        ("wrong-end", "gap"),
+        ("split", "gap"),
+        ("past-end", "gap"),
+        ("oversize", "refused"),
+        ("tiny", "tiny"),
+        ("empty", "empty"),
+        ("max-tail", "max-tail"),
+        ("changed-total", "gap"),
+        ("no-progress", "gap"),
     ] {
         fs::write(path.join("mode"), mode).unwrap();
         fs::write(path.join("reads"), "").unwrap();
-        assert_eq!(probe(&runtime, &broker).await, expected, "{mode}");
+        let result = probe(&runtime, &broker).await;
+        if mode == "tail" {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+                serde_json::json!({
+                    "start": 100_000, "end": 100_064, "total": 100_064, "line_breaks": 3, "tail": ["partial", "error", "warning"]
+                })
+            );
+        } else {
+            assert_eq!(result, expected, "{mode}");
+        }
         let calls = fs::read_to_string(path.join("reads")).unwrap();
         match mode {
             "stale" => assert_eq!(calls, "server.status\n"),
             "detach" | "transfer" | "remote" => assert!(!calls.contains("terminal.process")),
-            _ => assert_eq!(calls.matches("terminal.process").count(), 1),
+            "tail" | "range" | "overflow" | "wrong-blob" | "wrong-end" | "split" | "past-end"
+            | "tiny" | "empty" | "max-tail" | "changed-total" | "no-progress" => {
+                assert_eq!(calls.matches("terminal.format").count(), 1);
+                let blobs = match mode {
+                    "range" | "changed-total" => 2,
+                    "past-end" | "tiny" | "empty" => 0,
+                    _ => 1,
+                };
+                assert_eq!(calls.matches("terminal.blob_read").count(), blobs);
+            }
+            "oversize" => assert_eq!(calls, "server.status\n"),
+            _ => {
+                assert_eq!(calls.matches("terminal.process").count(), 1);
+                assert!(!calls.contains("terminal.format"));
+            }
         }
     }
     drop(broker);
@@ -578,9 +634,8 @@ async fn runtime_and_broker_read_only_the_bound_rex_socket_and_invalidate_on_tra
     let (_, worker_policy) = node(path, true);
     let (reader, mut events) = Reader::worker(&remote, Some(&worker_policy), &ready);
     let reader = reader.unwrap();
-    fs::write(path.join("mode"), "valid").unwrap();
-    let exchange = async {
-        for _ in 0..2 {
+    let relay = async |worker: &mut Worker, count: usize| {
+        for _ in 0..count {
             let RuntimeEventKind::HostCall { call_id, command } = event(&mut worker.reader).await
             else {
                 panic!("no owned request")
@@ -594,6 +649,13 @@ async fn runtime_and_broker_read_only_the_bound_rex_socket_and_invalidate_on_tra
             .await
             .unwrap();
         }
+    };
+    fs::write(path.join("mode"), "range").unwrap();
+    let (result, ()) = tokio::join!(probe(&runtime, &broker), relay(&mut worker, 4));
+    assert_eq!(result, "pages");
+    fs::write(path.join("mode"), "valid").unwrap();
+    let exchange = async {
+        relay(&mut worker, 2).await;
         let observation = timeout(TEST_HANG_LIMIT, events.next()).await.unwrap();
         write_frame(
             &mut worker.writer,
