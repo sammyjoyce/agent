@@ -22,7 +22,8 @@ const accepts = (path: string) => new Promise<boolean>((resolve) => {
 
 async function servesBeforeItEnds(running: Running, state: string): Promise<boolean> {
   let ended = false;
-  void running.done.then(() => { ended = true; });
+  const end = () => { ended = true; };
+  void running.done.then(end, end);
   let serving = false;
   await until(async () => ended || (serving = await accepts(socketOf(state))), "serve answers on its socket or ends", 30_000);
   return serving;
