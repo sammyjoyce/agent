@@ -50,12 +50,19 @@ export const Receipts = defineDoc<{ jobs: ScheduledOccurrence[]; sources: number
   kind: "test.background-receipts", scope: "session", version: 1,
   initial: () => ({ jobs: [], sources: 0, resources: 0 }), checkpointWhen: () => true,
 });
+/**
+ * Rechecks `predicate` on every event-loop turn until background work makes it hold.
+ *
+ * Model stream timers, child-process IPC, socket and file I/O, and blocking SQLite commits advance that work in
+ * wall-clock time, and a faster loop spends more turns on the same work, so the wait is bounded by elapsed time, as
+ * `until` bounds its polling.
+ */
 export async function pump(predicate: () => boolean | Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 1000; attempt += 1) {
-    if (await predicate()) return;
+  const deadline = performance.now() + 5_000;
+  while (!await predicate()) {
+    if (performance.now() > deadline) throw new Error("Background work did not reach its expected durable state");
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  throw new Error("Background work did not reach its expected durable state");
 }
 export async function openBackground(directory: string, clock: FakeClock, overrides: Partial<BackgroundCallbacks> = {}) {
   const database = await openNodeSqliteDatabase(join(directory, "session.sqlite"));
