@@ -74,7 +74,7 @@ export function holderFor(parentId: string, member: CodingMember, writerGenerati
 
 export function claimLink(key: string, claim: CodingClaim): CodingLink {
   const link = claim.link;
-  if (!link || claim.key !== key || causeKey(link.cause) !== key || claim.revision !== 1 || claim.gate || claim.reservations.length ||
+  if (!link || claim.key !== key || causeKey(link.cause) !== key || claim.revision !== 1 || claim.gate || claim.quota || claim.reservations.length ||
       !/^[0-9a-f]{64}$/u.test(link.fingerprint) || (link.result.type === "obsolete") !== (link.change.state === "merged" && link.change.intent !== "postMerge")) {
     throw new CodingError("Invalid coding cause receipt");
   }

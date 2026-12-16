@@ -1,5 +1,8 @@
 use super::*;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::{
+    net::{TcpListener, TcpStream},
+    os::unix::fs::{DirBuilderExt, symlink},
+};
 use tempfile::tempdir;
 
 fn directory(parent: &Path, name: &str) -> PathBuf {
@@ -20,13 +23,11 @@ fn contended_set_releases_partial_locks_without_disturbing_the_other_holder() {
     let port = directory(root.path(), "port");
     let held = File::open(&port).unwrap();
     fs2::FileExt::lock_exclusive(&held).unwrap();
-    let acquire = || {
-        Allocation::acquire(
-            &workspace,
-            &sessions,
-            vec![File::open(&other).unwrap(), File::open(&port).unwrap()],
-        )
-    };
+    let resources = [
+        HostResource::tool_lock(other.clone()).unwrap(),
+        HostResource::tool_lock(port.clone()).unwrap(),
+    ];
+    let acquire = || Allocation::acquire(&workspace, &sessions, &resources);
     assert!(acquire().is_err());
     for path in [&workspace, &sessions, &other] {
         File::open(path).unwrap().try_lock().unwrap();
@@ -37,6 +38,58 @@ fn contended_set_releases_partial_locks_without_disturbing_the_other_holder() {
     assert!(acquire().is_err());
     drop(active);
     acquire().unwrap();
+}
+
+#[test]
+fn never_mount_an_exclusive_host_lock_in_the_writers_private_tree() {
+    let root = tempdir().unwrap();
+    let workspace = directory(root.path(), "checkout");
+    let sessions = directory(root.path(), "sessions");
+    let nested = directory(&workspace, "tool-lock");
+    let inside = HostResource::tool_lock(nested).unwrap();
+    assert!(Allocation::acquire(&workspace, &sessions, &[inside]).is_err());
+}
+
+#[test]
+fn replacing_a_host_lock_cannot_redirect_an_existing_grant() {
+    let root = tempdir().unwrap();
+    let workspace = directory(root.path(), "checkout");
+    let sessions = directory(root.path(), "sessions");
+    let path = directory(root.path(), "tool");
+    let approved = HostResource::tool_lock(path.clone()).unwrap();
+    std::fs::rename(&path, root.path().join("outside")).unwrap();
+    let replacement = directory(root.path(), "tool");
+    assert!(Allocation::acquire(&workspace, &sessions, &[approved]).is_err());
+    let approved = HostResource::tool_lock(replacement).unwrap();
+    Allocation::acquire(&workspace, &sessions, &[approved]).unwrap();
+}
+
+#[test]
+fn ports_and_tool_locks_are_reserved_together_without_a_listener() {
+    let root = tempdir().unwrap();
+    let workspace = directory(root.path(), "checkout");
+    let sessions = directory(root.path(), "sessions");
+    let tool = directory(root.path(), "tool");
+    let outside = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = outside.local_addr().unwrap();
+    let resources = [
+        HostResource::tool_lock(tool.clone()).unwrap(),
+        HostResource::LoopbackTcp {
+            port: NonZeroU16::new(address.port()).unwrap(),
+        },
+    ];
+    let acquire = || Allocation::acquire(&workspace, &sessions, &resources);
+    assert!(acquire().is_err());
+    File::open(&tool).unwrap().try_lock().unwrap();
+    assert!(TcpListener::bind(address).is_err());
+    drop(outside);
+    let active = acquire().unwrap();
+    assert!(File::open(&tool).unwrap().try_lock().is_err());
+    assert!(TcpListener::bind(address).is_err());
+    assert!(TcpStream::connect(address).is_err());
+    drop(active);
+    TcpListener::bind(address).unwrap();
+    File::open(tool).unwrap().try_lock().unwrap();
 }
 
 #[test]
@@ -51,10 +104,10 @@ fn no_start_through_an_alias_or_into_a_preexisting_session() {
         workspace.join("../checkout"),
         sessions.clone(),
     ] {
-        assert!(Allocation::acquire(&invalid, &sessions, vec![]).is_err());
+        assert!(Allocation::acquire(&invalid, &sessions, &[]).is_err());
     }
     std::fs::write(sessions.join("old.jsonl"), b"retained").unwrap();
-    assert!(Allocation::acquire(&workspace, &sessions, vec![]).is_err());
+    assert!(Allocation::acquire(&workspace, &sessions, &[]).is_err());
     assert_eq!(
         std::fs::read(sessions.join("old.jsonl")).unwrap(),
         b"retained"

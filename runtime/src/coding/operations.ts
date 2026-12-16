@@ -16,11 +16,12 @@ import type { TaskStore } from "../tasks.js";
 import { codingTaskId } from "./admission.js";
 import { counterTarget, type CounterAccess } from "./counter.js";
 import { admittedWriterIn, digest, uuid, writerHistoryMatches, writerOperation, writerSlot, writerTargets, type WriterAccess } from "./writer.js";
+import { checkQuotaIn, quotaAuthorized, quotaKey, reserveQuotaIn } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, reservationIn, retainOperationIn } from "./records.js";
 
 export type OperationAccess = (CounterAccess & { readonly writer?: never }) | WriterAccess;
-type Subject = { tasks: TaskStore; assignment: CodingAssignment; parent: CodingParent };
+export type Subject = { tasks: TaskStore; assignment: CodingAssignment; parent: CodingParent };
 type Snapshot = Subject & { observed: string };
 type Runtime = TaskRuntime<CodingSupervisorInput, CodingCheckpoint, null, object>;
 type Checkpoint = Extract<CodingCheckpoint, { phase: "act" }>;
@@ -38,7 +39,10 @@ function live(access: OperationAccess, tasks: TaskStore, coordinator: string) {
 }
 
 function authorized(access: OperationAccess, target: EffectTarget, now: number) {
-  if (access.writer) return access.writer.offer.expiresAt > now && access.writer.allows(target);
+  if (access.writer) {
+    const request = access.writer.currentQuota();
+    return !!request && quotaAuthorized(request, now) && access.writer.allows(target);
+  }
   return !!access.grant && access.grant.expiresAt > now && codingDigest(access.grant) === target.grant_digest;
 }
 
@@ -54,7 +58,7 @@ async function historyIn(tx: Tx, assignment: CodingAssignment) {
   return history;
 }
 
-async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access: OperationAccess, now: number, key?: string) {
+async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access: OperationAccess, now: number, key?: string, mode: "dispatch" | "probe" = "dispatch") {
   const { writer } = access;
   const grant = writer?.offer ?? access.grant;
   const member = parent.assignments.find(item => item.id === assignment.id);
@@ -90,8 +94,12 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
     if (access.attemptId !== offer.launchId || (offer.sessionId !== undefined && !uuid.test(offer.sessionId)) ||
         !await admittedWriterIn(tx, offer, parent, assignment, member, open)) return;
     const history = await historyIn(tx, assignment);
+    const placement = history[0]?.ordinals[0];
+    const request = writer.currentQuota();
+    if (!request || (placement && placement.quotaKey !== quotaKey(request.pool)) ||
+        !await checkQuotaIn(tx, request, now, mode === "probe" ? "probe" : placement ? "held" : "admit")) return;
     const index = history.length - (key ? 1 : 0);
-    const targets = writerTargets(access.route, offer), target = targets[index];
+    const targets = writerTargets(access.route, offer), target = targets[mode === "probe" ? 0 : index];
     if (!target || !writerHistoryMatches(history, parent) ||
         (key && target.key !== key) || codingDigest(assignment.activeAttemptRefs) !== codingDigest(index ? [offer.launchId] : [])) return;
     for (const [i, operation] of history.entries()) {
@@ -105,12 +113,18 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
   return counterTarget(access, parent, assignment, scopes);
 }
 
-export async function nextOperationIn(tx: Tx, subject: Subject, access: OperationAccess | undefined, now: number): Promise<string | undefined> {
+/** A non-billable probe still requires a live, approved writer and all current exclusions. */
+export async function canProbeIn(tx: Tx, subject: Subject, access: WriterAccess, now: number) {
+  return !!await eligibleIn(tx, subject, access, now, undefined, "probe");
+}
+
+export async function nextOperationIn(tx: Tx, subject: Subject, access: OperationAccess | undefined, now: number, mayPlan = true): Promise<string | undefined> {
   if (!access || !live(access, subject.tasks, subject.parent.cause.coordinator)) return;
   for (const operation of await historyIn(tx, subject.assignment)) {
-    if (pendingOperation(operation, access)) return operation.key;
+    if (pendingOperation(operation, access.route, access.writer)) return operation.key;
     if (operation.ordinals.length && !access.writer) return;
   }
+  if (!mayPlan) return;
   const target = await eligibleIn(tx, subject, access, now);
   if (!target) return;
   await retainOperationIn(tx, subject.tasks, planned(target, subject.parent));
@@ -134,13 +148,13 @@ export function bindingMatches(operation: CodingOperation, dispatch: CodingDispa
     dispatch.dispatchId === codingDigest([{ target, activation, expiresAt, receiverBoot }, dispatch.challengeDigest]);
 }
 
-function pendingOperation(operation: CodingOperation, access: OperationAccess) {
+function pendingOperation(operation: CodingOperation, route: CodingRoute, writer: OperationAccess["writer"]) {
   const first = operation.ordinals[0];
   if (!first || (first.disposition !== "attempting" && first.disposition !== "unknown") || !bindingMatches(operation, first)) return;
-  const binding = access.writer ? first.effect : first.counter;
-  if (!binding || binding.target.route.host_id !== access.route.host_id) return;
-  const target = { ...binding.target, route: access.route };
-  if (access.writer && !writerTargets(access.route, access.writer.offer).some(step => codingDigest(step) === codingDigest(target))) return;
+  const binding = writer ? first.effect : first.counter;
+  if (!binding || binding.target.route.host_id !== route.host_id) return;
+  const target = { ...binding.target, route };
+  if (writer && !writerTargets(route, writer.offer).some(step => codingDigest(step) === codingDigest(target))) return;
   return { dispatchId: first.dispatchId, target };
 }
 
@@ -194,7 +208,7 @@ export async function actOperation(runtime: Runtime, context: Context, checkpoin
         !subject.assignment.operationKeys.includes(key) || !active()) return;
     const operation = parseCoding("operation", await codingOperations.valueIn(tx, key));
     if (operation.ordinals.length) {
-      const pending = pendingOperation(operation, access);
+      const pending = pendingOperation(operation, route, access.writer);
       if (pending) work = { type: "inspect", ...pending };
       return;
     }
@@ -233,6 +247,9 @@ export async function actOperation(runtime: Runtime, context: Context, checkpoin
       challengeDigest, attempt: expected.attempt_id, disposition: "attempting", createdAt: now, updatedAt: now, receiptRefs: [], verificationRefs: [],
       ...(expected.action === "counter" ? { counter: binding } : { effect: binding }) };
     if (dispatch.effect && !await matchesHistoryIn(tx, subject, operation, dispatch)) return;
+    const quota = access.writer?.currentQuota();
+    if (access.writer && !quota) return;
+    if (quota && expected.action === "place_link" && !await reserveQuotaIn(tx, quota, dispatch, now)) return;
     operation.ordinals.push(dispatch);
     parseCoding("operation", operation);
     const claimed = await read(tx);
@@ -241,7 +258,10 @@ export async function actOperation(runtime: Runtime, context: Context, checkpoin
       const watched = new Set([expected.assignment_id, claimed.parent.objectiveId, ...claimed.assignment.claimKeys,
         ...claimed.assignment.operationKeys, ...(claimed.parent.intake?.map(item => item.key) ?? [])]);
       const lead = access.writer && codingDigest((await tx.doc(codingOpen)).leads?.filter(item => item.id === expected.assignment_id) ?? []);
-      permit = { dispatchId, observed: claimed.observed, deadline: member?.spec.deadline ?? challenge.expires_at_ms, watched, lead };
+      const deadline = Math.min(member?.spec.deadline ?? challenge.expires_at_ms, challenge.expires_at_ms);
+      if (quota) watched.add(quotaKey(quota.pool));
+      permit = { dispatchId, observed: claimed.observed, watched, lead,
+        deadline: quota ? Math.min(deadline, quota.grant.expiresAt, quota.observation.expiresAt) : deadline };
     }
   }, context, { persistence: { kind: "immediate" } });
   if (!permit) return;

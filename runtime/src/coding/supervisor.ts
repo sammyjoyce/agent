@@ -11,6 +11,8 @@ import type { CodingAuthority } from "./authority.js";
 import { actOperation, nextOperationIn, settleOperationIn, type OperationAccess } from "./operations.js";
 import { reconcileDecisions } from "./decision-state.js";
 import { codingChanged } from "./facts.js";
+import { inspectQuota } from "./metering.js";
+import { quotaInspectionAtIn } from "./quota.js";
 import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, codingSupervisorVersion, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
 
 const backstop = 600_000;
@@ -92,7 +94,7 @@ export async function recoverAborted(tasks: TaskStore, authority: CodingAuthorit
   return recovered;
 }
 
-function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingParent, now: number): Next {
+function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingParent, now: number, quotaAt: number | undefined): Next {
   const route = assignment.route;
   if (route.type !== "current") return retired;
   reconcileDecisions(parent, assignment, now);
@@ -100,6 +102,7 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
   const full = last === undefined || now < last || now >= last + backstop ? now : last;
   assignment.lastCompleteInspection = full;
   let until = full + backstop;
+  if (quotaAt !== undefined && quotaAt > now) until = Math.min(until, quotaAt);
   const deadline = parent.assignments.find(item => item.id === assignment.id)?.spec.deadline;
   if (deadline !== undefined && deadline > now) until = Math.min(until, deadline);
   for (const fact of assignment.facts) {
@@ -137,6 +140,14 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             throw new CodingError("Invalid coding supervisor wake");
           }
         }
+        const access = bound().operations();
+        const mayPlan = access?.writer && access.meter ? await inspectQuota(runtime, context, access, access.meter, async tx => {
+          const tasks = bound().requireTasks();
+          const assignment = await currentIn(tx, task);
+          if (!assignment) return;
+          const parent = await parentIn(tx, tasks, assignment, task.conversationId);
+          return { tasks, assignment, parent };
+        }) : true;
         await runtime.commit(async tx => {
           const tasks = bound().requireTasks();
           const assignment = await currentIn(tx, task);
@@ -155,7 +166,7 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
           const key = nextAnswer(assignment, bound().answers(), runtime.now()) ??
-            await nextOperationIn(tx, { tasks, parent, assignment }, bound().operations(), runtime.now());
+            await nextOperationIn(tx, { tasks, parent, assignment }, access, runtime.now(), mayPlan);
           const observed = await parkingObservationDigest(tx, parent, assignment);
           if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
           return { status: "running", checkpoint: { phase: "park", observed } };
@@ -201,7 +212,11 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             await replace(tx, supervisor, task.conversationId, assignment);
             return { status: "running", checkpoint: { phase: "retire" } };
           }
-          return armAfterLocalInspection(assignment, parent, runtime.now());
+          const writer = bound().operations()?.writer;
+          const request = writer?.offer.assignmentId === assignment.id && assignment.desired === "inspect"
+            ? writer.currentQuota() : undefined;
+          const quotaAt = request && await quotaInspectionAtIn(tx, request, runtime.now());
+          return armAfterLocalInspection(assignment, parent, runtime.now(), quotaAt);
         }, context);
       },
       retire: async (task, runtime, context) => {

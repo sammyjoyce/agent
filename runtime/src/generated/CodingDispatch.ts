@@ -4,4 +4,4 @@ import type { CodingDisposition } from "./CodingDisposition.js";
 import type { CodingEffectBinding } from "./CodingEffectBinding.js";
 import type { UtcMillis } from "./UtcMillis.js";
 
-export type CodingDispatch = { ordinal: number, dispatchId: string, epoch: string, writerGeneration: number, challengeDigest: string, attempt: string, disposition: CodingDisposition, createdAt: UtcMillis, updatedAt: UtcMillis, receiptRefs: Array<string>, verificationRefs: Array<string>, counter?: CodingCounterBinding, effect?: CodingEffectBinding, };
+export type CodingDispatch = { ordinal: number, dispatchId: string, epoch: string, writerGeneration: number, challengeDigest: string, attempt: string, disposition: CodingDisposition, createdAt: UtcMillis, updatedAt: UtcMillis, receiptRefs: Array<string>, verificationRefs: Array<string>, counter?: CodingCounterBinding, effect?: CodingEffectBinding, quotaKey?: string, };

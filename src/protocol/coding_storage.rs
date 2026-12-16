@@ -14,6 +14,8 @@ pub struct CodingStorage {
     pub scope: CodingScope,
     pub parent: CodingParent,
     pub assignment: CodingAssignment,
+    pub quota_report: CodingQuotaReport,
+    pub quota_fence: CodingQuotaFence,
     pub open: CodingOpen,
     pub claim: CodingClaim,
     pub operation: CodingOperation,
@@ -406,6 +408,227 @@ pub struct CodingClaim {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub link: Option<CodingLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quota: Option<CodingQuota>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuota {
+    pub pool: CodingQuotaPool,
+    #[schemars(length(max = 128))]
+    pub charges: Vec<CodingQuotaCharge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cooldown: Option<CodingQuotaCooldown>,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaPool {
+    #[schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,63}$"))]
+    pub pool: String,
+    #[schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,63}$"))]
+    pub route: String,
+    #[schemars(range(min = 1))]
+    pub limit: u32,
+    pub hard: bool,
+    #[schemars(range(min = 1))]
+    pub aging_ms: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaGrant {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub assignment_id: Sha256Hex,
+    pub attempt: uuid::Uuid,
+    #[schemars(length(min = 1, max = 128))]
+    pub grant_ref: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub budget_ref: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub requested_model: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub effort: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub reviewer: String,
+    #[schemars(range(min = 1))]
+    pub reserve: u32,
+    pub expires_at: UtcMillis,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaObservation {
+    #[schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,63}$"))]
+    pub pool: String,
+    #[schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,63}$"))]
+    pub route: String,
+    pub attempt: uuid::Uuid,
+    #[schemars(length(min = 1, max = 128))]
+    pub budget_ref: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub effective_model: String,
+    pub available: u32,
+    pub enforced: bool,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaCharge {
+    pub grant: CodingQuotaGrant,
+    pub observation: CodingQuotaObservation,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub operation_key: Sha256Hex,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub dispatch_id: Sha256Hex,
+    pub created_at: UtcMillis,
+    #[schemars(length(max = 128))]
+    pub deltas: Vec<u32>,
+    pub state: CodingQuotaState,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingQuotaState {
+    Reserved,
+    Unknown,
+    Disputed,
+    #[serde(rename_all = "camelCase")]
+    Settled {
+        through: u32,
+        total: u32,
+        settled_at: UtcMillis,
+        quiescent_since: UtcMillis,
+        #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+        subject_digest: Sha256Hex,
+        billing: CodingQuotaEvidence,
+        fence: CodingQuotaEvidence,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaRead {
+    pub challenge: uuid::Uuid,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub assignment_id: Sha256Hex,
+    pub writer_generation: u32,
+    pub attempt: uuid::Uuid,
+    pub pool: String,
+    pub route: String,
+    pub budget_ref: String,
+    pub through: u32,
+    /// Absent before placement, when no billable dispatch exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(with = "Option<String>")]
+    pub dispatch_id: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(with = "Option<String>")]
+    pub binding_digest: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cooldown_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaEvidence {
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub observer_digest: Sha256Hex,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub digest: Sha256Hex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaFence {
+    pub read: CodingQuotaRead,
+    pub evidence: CodingQuotaEvidence,
+    pub quiescent_since: UtcMillis,
+    pub commands_drained: bool,
+    pub descendants_exited: bool,
+    pub inputs_settled: bool,
+    pub cannot_resume: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaReport {
+    pub read: CodingQuotaRead,
+    pub evidence: CodingQuotaEvidence,
+    #[schemars(length(max = 128))]
+    pub deltas: Vec<CodingQuotaDelta>,
+    pub result: CodingQuotaResult,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CodingQuotaDelta {
+    pub cursor: u32,
+    pub delta: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingQuotaResult {
+    Active,
+    Unknown,
+    Final {
+        through: u32,
+        total: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    RateLimit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reset_at: Option<UtcMillis>,
+    },
+    Reset,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CodingQuotaCooldown {
+    Cooling {
+        #[schemars(length(min = 1, max = 128))]
+        evidence_ref: String,
+        observed_at: UtcMillis,
+        eligible_at: UtcMillis,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reset_at: Option<UtcMillis>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        probe: Option<CodingQuotaProbe>,
+    },
+    Reset {
+        #[schemars(length(min = 1, max = 128))]
+        evidence_ref: String,
+        observed_at: UtcMillis,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingQuotaProbe {
+    pub holder: uuid::Uuid,
+    pub claimed_at: UtcMillis,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -780,6 +1003,9 @@ pub struct CodingDispatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effect: Option<CodingEffectBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quota_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]

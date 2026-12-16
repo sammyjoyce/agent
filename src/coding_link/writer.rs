@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -192,7 +195,7 @@ impl Writer {
         request: &EffectChallenge,
         current: impl Fn() -> bool,
     ) -> Result<EffectProof> {
-        let mut program = self.program.try_lock()?;
+        let mut program = self.program.lock().await;
         let step = program
             .steps
             .get_mut(index)

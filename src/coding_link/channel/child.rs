@@ -43,8 +43,7 @@ impl Running {
                 && spec.workspace == env::current_dir()?,
             "Wrong start slot"
         );
-        let allocation =
-            Allocation::private_resources(&spec.workspace, &spec.sessions, &spec.resources)?;
+        let allocation = Allocation::acquire(&spec.workspace, &spec.sessions, &spec.resources)?;
         let end = deadline(first.expires_at_ms)?;
         let (writer, input, output) = spec.image.start(allocation, spec.session_id)?;
         let child = loop {

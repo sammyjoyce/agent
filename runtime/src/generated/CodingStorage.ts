@@ -13,6 +13,8 @@ import type { CodingOpen } from "./CodingOpen.js";
 import type { CodingOperation } from "./CodingOperation.js";
 import type { CodingOutside } from "./CodingOutside.js";
 import type { CodingParent } from "./CodingParent.js";
+import type { CodingQuotaFence } from "./CodingQuotaFence.js";
+import type { CodingQuotaReport } from "./CodingQuotaReport.js";
 import type { CodingRequest } from "./CodingRequest.js";
 import type { CodingScope } from "./CodingScope.js";
 import type { CodingStartup } from "./CodingStartup.js";
@@ -21,4 +23,4 @@ import type { CodingSupervisorInput } from "./CodingSupervisorInput.js";
 /**
  * Entry points for the generated storage validators, separate from the wire schemas.
  */
-export type CodingStorage = { startup: CodingStartup, request: CodingRequest, change: CodingChange, scope: CodingScope, parent: CodingParent, assignment: CodingAssignment, open: CodingOpen, claim: CodingClaim, operation: CodingOperation, outside: CodingOutside, fact: CodingFact, handoff: CodingHandoff, audience: CodingAudience, offer: CodingDecisionOffer, reply: CodingDecisionReply, control: CodingControlCommand, input: CodingSupervisorInput, checkpoint: CodingCheckpoint, };
+export type CodingStorage = { startup: CodingStartup, request: CodingRequest, change: CodingChange, scope: CodingScope, parent: CodingParent, assignment: CodingAssignment, quota_report: CodingQuotaReport, quota_fence: CodingQuotaFence, open: CodingOpen, claim: CodingClaim, operation: CodingOperation, outside: CodingOutside, fact: CodingFact, handoff: CodingHandoff, audience: CodingAudience, offer: CodingDecisionOffer, reply: CodingDecisionReply, control: CodingControlCommand, input: CodingSupervisorInput, checkpoint: CodingCheckpoint, };
