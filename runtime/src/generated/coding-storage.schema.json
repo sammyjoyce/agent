@@ -1004,6 +1004,16 @@
         "disposition": {
           "$ref": "#/$defs/CodingDisposition"
         },
+        "effect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodingEffectBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "epoch": {
           "type": "string"
         },
@@ -1084,6 +1094,43 @@
         "revision",
         "predicate",
         "subject"
+      ]
+    },
+    "CodingEffectBinding": {
+      "type": "object",
+      "properties": {
+        "activation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/UtcMillis"
+        },
+        "proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectProof"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "receiverBoot": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "target": {
+          "$ref": "#/$defs/EffectTarget"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "activation",
+        "receiverBoot",
+        "expiresAt"
       ]
     },
     "CodingEndpoint": {
@@ -1386,6 +1433,13 @@
             "peerId"
           ]
         }
+      ]
+    },
+    "CodingInputDisposition": {
+      "type": "string",
+      "enum": [
+        "started",
+        "queued"
       ]
     },
     "CodingIntent": {
@@ -2542,7 +2596,148 @@
     "EffectAction": {
       "type": "string",
       "enum": [
-        "counter"
+        "counter",
+        "place_link",
+        "start_pi",
+        "pi_prompt",
+        "pi_steer",
+        "pi_follow_up"
+      ]
+    },
+    "EffectProof": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "binding_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "block_id": {
+              "type": "string"
+            },
+            "host_id": {
+              "type": "string"
+            },
+            "incarnation": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "instance_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "launch_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "link": {
+              "$ref": "#/$defs/ProcessEvidence"
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "server": {
+              "$ref": "#/$defs/ProcessEvidence"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "placed"
+            },
+            "window_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "launch_id",
+            "incarnation",
+            "host_id",
+            "instance_id",
+            "session_id",
+            "window_id",
+            "block_id",
+            "revision",
+            "server",
+            "link",
+            "binding_digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "child": {
+              "$ref": "#/$defs/ProcessEvidence"
+            },
+            "containment_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "incarnation": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "launch_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "session_file_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": {
+              "type": "string",
+              "const": "started"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "launch_id",
+            "incarnation",
+            "session_id",
+            "child",
+            "session_file_digest",
+            "containment_digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "disposition": {
+              "$ref": "#/$defs/CodingInputDisposition"
+            },
+            "incarnation": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": {
+              "type": "string",
+              "const": "input"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "incarnation",
+            "session_id",
+            "disposition"
+          ]
+        }
       ]
     },
     "EffectTarget": {
@@ -2612,6 +2807,31 @@
         "target_digest",
         "expected_revision",
         "action"
+      ]
+    },
+    "ProcessEvidence": {
+      "type": "object",
+      "properties": {
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_ticks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "boot_id",
+        "pid",
+        "start_ticks"
       ]
     },
     "UtcMillis": {

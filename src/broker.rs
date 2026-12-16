@@ -254,7 +254,7 @@ impl Broker {
             Peer {
                 generation,
                 coding: coding.clone(),
-                counter_ready: self.counter_ready(node, coding.as_deref()),
+                counter_ready: self.effect_version(node, coding.as_deref()).is_some(),
                 calls,
                 stop,
                 resume_agent: node
@@ -639,10 +639,10 @@ impl Broker {
                 coordinator_id: Some(runtime.coordinator_id()),
                 owner_epoch: runtime.owner_epoch(),
             }).await?;
-            if self.counter_ready(&node, coding.as_deref()) {
+            if let Some(version) = self.effect_version(&node, coding.as_deref()) {
                 crate::service::write_frame(&mut writer, &RuntimeEventKind::CounterReady {
                     connection_id: generation,
-                    version: crate::protocol::coding::COUNTER_VERSION,
+                    version,
                 }).await?;
             }
             loop {
@@ -675,10 +675,10 @@ impl Broker {
                     }
                     effect = incoming.recv(), if !draining || !incoming.is_empty() => {
                         let Some(effect) = effect else { draining = true; continue; };
-                        if let Some(target) = counter::target(&effect.command)
+                        if counter::target(&effect.command).is_some()
                             && (draining || *stopped.borrow() || effect.reply.is_closed()
                                 || *effect.cancelled.borrow()
-                                || self.counter_writer(target, coding.as_deref()).is_none()) {
+                                || self.counter_writer(&effect.command, coding.as_deref()).is_none()) {
                             let _ = effect.reply.send(not_started());
                             continue;
                         }

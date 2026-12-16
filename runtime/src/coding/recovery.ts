@@ -16,7 +16,8 @@ import { PartitionedRecords } from "../partitioned-records.js";
 import { nativeConversationId } from "../tasks.js";
 import { codingTaskId } from "./admission.js";
 import { checkIntake, claimLink, holderFor, leadIndex } from "./changes.js";
-import { counterBindingMatches } from "./counter.js";
+import { bindingMatches } from "./operations.js";
+import { writerHistoryMatches, writerOperation } from "./writer.js";
 import { answerBindingMatches, answerOperation, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
 import { codingChanged, codingRevision } from "./facts.js";
 import { linkedHandoff } from "./handoff.js";
@@ -282,6 +283,19 @@ async function checkDecisions(storage: Storage, { parents, assignments, operatio
 }
 
 function checkOperations({ assignments, operations, parents }: Inventory, hold: Hold, settled: Set<string>) {
+  for (const assignment of assignments.values()) {
+    const parent = parents.get(assignment.parentId)?.parent;
+    const history = assignment.operationKeys.flatMap(key => {
+      const operation = operations.get(key);
+      return operation && writerOperation(operation, parent) ? [operation] : [];
+    });
+    if (!history.length) continue;
+    if (!parent || !writerHistoryMatches(history, parent)) hold("incomplete_history", "writer", assignment.id);
+    const proof = history[0]?.ordinals[0]?.effect?.proof;
+    if (proof?.type === "placed" && ![...assignment.activeAttemptRefs, ...assignment.drainingAttemptRefs, ...assignment.priorAttemptRefs].includes(proof.launch_id)) {
+      hold("missing_link", "attempt", assignment.id);
+    }
+  }
   for (const [key, operation] of operations) {
     const assignment = assignments.get(operation.assignmentId), parent = assignment && parents.get(assignment.parentId)?.parent;
     if (operation.key !== key || operationKey(operation) !== key || !assignment?.operationKeys.includes(key) ||
@@ -291,7 +305,7 @@ function checkOperations({ assignments, operations, parents }: Inventory, hold: 
     if (!operation.ordinals.length && !settled.has(key)) hold("pending_operation", "operation", key);
     const dispatches = new Set<string>();
     for (const [index, dispatch] of operation.ordinals.entries()) {
-      if (((dispatch.counter || operation.slot === "counter") && !counterBindingMatches(operation, dispatch)) ||
+      if (((dispatch.counter || operation.slot === "counter" || writerOperation(operation, parent)) && !bindingMatches(operation, dispatch)) ||
           dispatch.ordinal !== index + 1 || dispatches.has(dispatch.dispatchId) || !dispatch.writerGeneration ||
           (assignment && dispatch.writerGeneration > assignment.writerGeneration) || dispatch.updatedAt < dispatch.createdAt) {
         hold("incomplete_history", "operation", key);

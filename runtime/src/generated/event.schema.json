@@ -2131,7 +2131,12 @@
     "EffectAction": {
       "type": "string",
       "enum": [
-        "counter"
+        "counter",
+        "place_link",
+        "start_pi",
+        "pi_prompt",
+        "pi_steer",
+        "pi_follow_up"
       ]
     },
     "EffectChallenge": {

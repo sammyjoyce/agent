@@ -1,5 +1,5 @@
 //! Private session data. None of these types are part of a client task response.
-use super::coding::EffectTarget;
+use super::coding::{EffectProof, EffectTarget};
 use crate::{failover::Sha256Hex, jobs::UtcMillis};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -777,6 +777,21 @@ pub struct CodingDispatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub counter: Option<CodingCounterBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effect: Option<CodingEffectBinding>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingEffectBinding {
+    pub target: EffectTarget,
+    pub activation: u32,
+    pub receiver_boot: uuid::Uuid,
+    pub expires_at: UtcMillis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub proof: Option<Box<EffectProof>>,
 }
 
 /// The original receipt subject, including the issuing route. Never store a redeemable nonce.
