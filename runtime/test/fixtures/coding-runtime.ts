@@ -10,10 +10,19 @@ import { codingAssignments, codingKind, parseCoding, piTaskId } from "../../src/
 import { CodingAuthority } from "../../src/coding/authority.js";
 import type { CounterAccess } from "../../src/coding/counter.js";
 import type { TaskStore } from "../../src/tasks.js";
+import type { CodingPolicy } from "../../src/generated/CodingPolicy.js";
 import type { CodingRequest } from "../../src/generated/CodingRequest.js";
 import type { CodingSpec } from "../../src/generated/CodingSpec.js";
 import { ConversationModels } from "../../src/models.js";
 import { FakeClock, pump } from "./background-runtime.js";
+
+function table(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(table).join(", ") + "]";
+  if (value !== null && typeof value === "object") return "{ " + Object.entries(value).map(([key, child]) => key + " = " + table(child)).join(", ") + " }";
+  return JSON.stringify(value);
+}
+
+export function intakeConfig(policy: CodingPolicy) { return "coding_intake = " + table(policy) + "\n"; }
 
 export const producer = { id: "fixture.snapshot", attempt: "first", incarnation: "link-alpha" };
 export function spec(slot: string): CodingSpec {
