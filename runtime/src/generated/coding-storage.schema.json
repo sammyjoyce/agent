@@ -1861,6 +1861,12 @@
     "CodingOpen": {
       "type": "object",
       "properties": {
+        "admissionsDisabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "assignments": {
           "type": "array",
           "items": {

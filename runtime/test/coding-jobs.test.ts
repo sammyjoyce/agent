@@ -111,7 +111,7 @@ test("held, obsolete and paused occurrences leave no receipt or native fallback,
   const owner = await app.scheduler.runJob(run("lead"));
   const lane = { coordinator: "fixture", lane: "owner", epoch: "7" };
   await controlCoding(app.tasks, { authority: app.authority, current: () => ({ ...lane, principal: "fixture-owner", isolation: "private", destination: "1" }),
-    grantRef: () => "private-grant" }, { ...lane, parentId: owner.task_id, requestId: "pause", expectedRevision: 1,
+    admissionGrant: () => "private-grant" }, { ...lane, parentId: owner.task_id, requestId: "pause", expectedRevision: 1,
     expectedActivation: 1, expectedControlVersion: 0, action: "pause" });
   const held = [run("held"), run("obsolete"), run("paused")];
   for (const command of held) await assert.rejects(app.scheduler.runJob(command), TaskError);

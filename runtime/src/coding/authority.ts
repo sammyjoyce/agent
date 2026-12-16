@@ -2,6 +2,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, type HarnessOptions, type Registry, type Storage } from "@earendil-works/pi-durable";
+import type { CodingAdmissionPlan } from "../generated/CodingAdmissionPlan.js";
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import type { CodingSettlement } from "../generated/CodingSettlement.js";
 import type { CodingTrustInputs } from "../generated/CodingTrustInputs.js";
@@ -12,9 +13,11 @@ import type { WriterAccess } from "./writer.js";
 import type { OperationAccess } from "./operations.js";
 import { CodingProofs } from "./proofs.js";
 import type { PublisherAccess } from "./publisher.js";
-import { CodingError, parseCoding, type ReconcileTask } from "./records.js";
+import { CodingError, codingOpen, parseCoding, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
 import { installCodingSupervisor } from "./supervisor.js";
+
+const ADMISSION_MAX_AGE_MS = 60_000;
 
 type Access = { kind: "held"; reason: "restored archive" | "incomplete history" } | { kind: "compatible"; registered(): ReconcileTask };
 
@@ -90,6 +93,20 @@ export class CodingAuthority {
   private answers?: AnswerAccess;
   private publisher?: PublisherAccess;
   private readonly writers = new Map<string, WriterAccess>();
+
+  admissionFresh({ observedAt, expiresAt }: Pick<CodingAdmissionPlan, "observedAt" | "expiresAt">) {
+    const now = this.now();
+    return observedAt <= now && now - observedAt <= ADMISSION_MAX_AGE_MS && now < expiresAt;
+  }
+
+  async setAdmissions(enabled: boolean) {
+    await this.tasks.session.commit(async tx => {
+      this.requireSupervisor(this.tasks);
+      const open = parseCoding("open", await tx.doc(codingOpen));
+      if (enabled) delete open.admissionsDisabled;
+      else open.admissionsDisabled = true;
+    }, BACKGROUND_CONTEXT, { persistence: { kind: "immediate" } });
+  }
 
   installProofs(reads: ProofReads) {
     this.requireSupervisor(this.tasks);

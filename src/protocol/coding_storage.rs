@@ -371,6 +371,9 @@ pub struct CodingHandoff {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingOpen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub admissions_disabled: Option<bool>,
     #[schemars(length(max = 64))]
     pub assignments: Vec<String>,
     #[schemars(length(max = 128))]

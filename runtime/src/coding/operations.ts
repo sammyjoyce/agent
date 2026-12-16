@@ -77,6 +77,7 @@ async function targetIn(tx: Tx, { tasks, assignment, parent }: Subject, access: 
       (!writer && assignment.activeAttemptRefs.length) || assignment.drainingAttemptRefs.length || assignment.decisionRefs.length) return;
 
   const open = parseCoding("open", await tx.doc(codingOpen));
+  if (open.admissionsDisabled) return;
   const members = parent.assignments.map(item => item.id);
   if (new Set(members).size !== members.length || !members.every(id => open.assignments.includes(id)) ||
       new Set(open.assignments).size !== open.assignments.length) return;
@@ -220,7 +221,8 @@ function handoffGuard(access: OperationAccess, claim: Permit, key: string, assig
       if (change.type !== "document") continue;
       if (change.record.key && claim.watched.has(change.record.key)) revoked = true;
       if (change.record.kind === codingOpen.definition.kind) {
-        if (change.kind !== "change" || !validCoding("open", change.value) || !change.value.assignments.includes(assignmentId)) revoked = true;
+        if (change.kind !== "change" || !validCoding("open", change.value) || change.value.admissionsDisabled ||
+            !change.value.assignments.includes(assignmentId)) revoked = true;
         else if (access.writer && codingDigest(change.value.leads?.filter(lead => lead.id === assignmentId) ?? []) !== claim.lead) revoked = true;
       }
     }

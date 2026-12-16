@@ -100,7 +100,8 @@ async function fixture(t: TestContext, action: CodingPublication["action"]["type
   }
   const release = () => releaseCodingScope(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "rollback",
     observedAt: Date.now(), quiescent: true });
-  return { ...forge, view, subject, policy, sibling, release, stage: () => stagePublication(access, subject), reopen, read, clock,
+  return { ...forge, view, subject, policy, sibling, release, admissions: (enabled: boolean) => app.authority.setAdmissions(enabled),
+    stage: () => stagePublication(access, subject), reopen, read, clock,
     resolve: async () => (await settlement(app, parentId, proofs(), subject.result, action)).resolve(),
     parked: () => app.parked(assignmentId, 1, 2), keys: async () => (await app.assignment(assignmentId)).operationKeys };
 }
@@ -156,6 +157,19 @@ for (const fault of ["head", "base", "approval", "no steps", "writer grant", "ve
     assert.equal(f.main(), f.base);
   });
 }
+
+test("disable fences publication grants, including one racing a receiver handoff", async t => {
+  const f = await fixture(t);
+  await f.admissions(false);
+  await assert.rejects(f.stage(), /disabled/);
+  assert.deepEqual(await f.keys(), []);
+  await f.admissions(true);
+  f.controls.onApply = () => f.admissions(false);
+  const key = await f.stage();
+  assert.equal((await f.read(key)).disposition, "unknown");
+  assert.deepEqual(f.consumed, []);
+  assert.equal(f.main(), f.base);
+});
 
 test("a sibling's progress during handoff cannot strand a confirmed publication", async t => {
   const f = await fixture(t);

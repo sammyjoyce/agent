@@ -57,8 +57,28 @@ async function fixture(t: TestContext) {
   return { ...app, registry, directory, plan, startup, command, open, reopen };
 }
 
-test("the authenticated lane offers only the live native question and holds the winning receipt without a grant", async t => {
+test("admissions stay disabled on reopen while holds and scope drains stay live", async t => {
   const app = await fixture(t), service = await app.open();
+  await app.authority.setAdmissions(false);
+  const held = { type: "request", match: { type: "held" } };
+  assert.deepEqual(await service.run(owner, app.command), held);
+  assert.equal(service.reservedInput(app.command.requestId), true);
+  const next = await app.reopen(), reopened = await app.open();
+  assert.deepEqual(await reopened.run(peer, app.command), held);
+  assert.deepEqual(await next.tasks.list(), []);
+  const drain = await beginCodingDrain(next.tasks, next.authority, request("new", "unrelated").assignments.flatMap(member => member.scopes));
+  await completeCodingDrain(next.tasks, next.authority, drain, { token: drain.token, quiescent: true, inventoryRef: "empty", observedAt: Date.now() });
+  await next.authority.setAdmissions(true);
+  const result = await reopened.run(owner, app.command);
+  assert.ok(result.type === "request" && result.match.type === "created");
+  await next.authority.setAdmissions(false);
+  assert.deepEqual(await reopened.run(peer, app.command), result);
+});
+
+test("the authenticated lane offers only the live native question and holds the winning receipt without a grant", async t => {
+  const app = await fixture(t);
+  app.plan.expiresAt = app.clock.now() + 1;
+  const service = await app.open();
   const first = await service.run(owner, app.command);
   assert.ok(first.type === "request" && first.match.type === "created");
   const { parentId, assignmentId } = first.match;
@@ -77,6 +97,8 @@ test("the authenticated lane offers only the live native question and holds the 
   await assert.rejects(publish({ ...offer, digest: "b".repeat(64) }), CodingError);
   const id = await publish(offer);
   assert.equal(await publish(offer), id);
+  await app.authority.setAdmissions(false);
+  app.clock.advance(2);
   const inspect = async () => {
     const view = await service.run(peer, { type: "inspect" });
     assert.ok(view.type === "inspect" && view.work[0]);
@@ -151,7 +173,9 @@ test("a policy is immutable for its boot and rejects ambiguous, malformed and cr
   const accepted = await service.run(owner, app.command);
   assert.ok(accepted.type === "request" && accepted.match.type === "created");
   app.clock.advance(120_000);
-  await assert.rejects(service.run(peer, { type: "inspect" }), CodingError);
+  const view = await service.run(peer, { type: "inspect" });
+  assert.ok(view.type === "inspect" && view.work[0]?.parentId === accepted.match.parentId);
+  await assert.rejects(service.run(peer, app.command), CodingError);
 });
 
 test("scheduled and manual policy pins join chat, including after a previous occurrence has finished", async t => {

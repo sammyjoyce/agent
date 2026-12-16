@@ -229,7 +229,13 @@ async function transferRead<K extends "quiescence" | "pickup">(tasks: TaskStore,
 
 export async function transferWriter(tasks: TaskStore, access: TransferAccess, input: CodingTransferPlan): Promise<void> {
   const plan = parseCoding("transfer_plan", structuredClone(input));
-  const read = (tx: Tx) => inventoryIn(tx, tasks, access, plan);
+  const read = async (tx: Tx) => {
+    const current = await inventoryIn(tx, tasks, access, plan);
+    if (current.assignment.transfer?.type !== "transferred" && (await tx.doc(codingOpen)).admissionsDisabled) {
+      throw new CodingError("Writer transfers are disabled");
+    }
+    return current;
+  };
   const source = await tasks.session.commit(async tx => {
     const current = await read(tx);
     if (current.assignment.transfer?.type === "transferred") return;

@@ -225,7 +225,7 @@ test("a provider reset hint wakes the supervisor for evidence, not another attem
   } finally { await app.close(); }
 });
 
-for (const change of ["throttle", "budget exhausted", "revoked"] as const) {
+for (const change of ["throttle", "budget exhausted", "revoked", "disabled"] as const) {
   test(`a writer ${change} during ownership confirmation cannot emit after reserving spend`, async t => {
     const directory = await sandbox(t), node = peer();
     node.route.owner_epoch = 1;
@@ -238,7 +238,8 @@ for (const change of ["throttle", "budget exhausted", "revoked"] as const) {
       assert.ok((await app.prepare(0)).respond());
       await pump(() => confirms === 2);
       const { pool, grant } = app.offer.quota;
-      if (change === "revoked") live = false;
+      if (change === "disabled") await app.authority.setAdmissions(false);
+      else if (change === "revoked") live = false;
       else if (change === "throttle") {
         const now = node.clock.now();
         assert.ok(await app.session.commit(tx => coolQuotaIn(tx, pool, {

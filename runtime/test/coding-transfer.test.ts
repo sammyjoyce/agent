@@ -410,7 +410,7 @@ test("a withdrawn native question still holds until its reserved answer is indep
     let consumed: Awaited<ReturnType<AnswerAccess["prepare"]>>;
     let resolved = false;
     authority.connectAnswers({ ...access, tasks, closed: new AbortController().signal, timeoutMs: 5000,
-      currentOffer: () => offer, currentTarget: () => target, grantRef: () => admission.grantRef,
+      currentOffer: () => offer, currentTarget: () => target, answerGrant: () => admission.grantRef,
       async prepare(subject) { return { subject, receiverBoot, channelId, grantDigest: codingDigest(target), nonce: randomUUID(), expiresAt: clock.now() + 1000 }; },
       async apply(take) { assert.equal(consumed, undefined); consumed = take(); },
       async inspect() {
@@ -451,6 +451,17 @@ test("a withdrawn native question still holds until its reserved answer is indep
     assert.equal(saved.operationKeys.length, 1);
   } finally { await app.close(); }
   assert.ok(!(await report(directory)).includes("incomplete_history"));
+});
+
+test("disable allows freezing the old writer but not granting its successor", async t => {
+  const f = await fixture(t);
+  await f.app.authority.setAdmissions(false);
+  await f.freeze();
+  await assert.rejects(f.transfer(), /disabled/);
+  assert.equal((await f.saved()).writerGeneration, 1);
+  await f.app.authority.setAdmissions(true);
+  await f.transfer();
+  assert.equal((await f.saved()).writerGeneration, 2);
 });
 
 test("an aborted Pi task is not evidence of a stopped writer", async t => {

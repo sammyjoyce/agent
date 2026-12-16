@@ -25,8 +25,7 @@ export function nativeResolver(rules: readonly CodingNativeRule[], authority: Co
   }
   return target => {
     const rule = byTarget.get(codingDigest(["agent.coding.native", 1, target]));
-    const now = authority.now();
-    if (!rule || rule.taskId !== target.task_id || now < rule.observedAt || now - rule.observedAt > 60_000 || now >= rule.expiresAt) return;
+    if (!rule || rule.taskId !== target.task_id || !authority.admissionFresh(rule)) return;
     const { permission } = rule;
     switch (permission.type) {
       case "general": return "general";
