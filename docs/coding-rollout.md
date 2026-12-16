@@ -30,6 +30,21 @@ Check both failure responses on every command:
 - A `failure` frame reports a request error. Check the owner, lane, plan permissions, and input format. Unexpected runtime errors also use this channel.
 - A `coding_result` frame with `result.outcome.type` set to `blocked` reports a failed transition. Resolve `result.outcome.reason` before retrying.
 
+## Check the native targets
+
+The coordinator checks working directories and worktree requests against draining
+and managed scopes, with or without a native policy. A checkout path covers itself
+and its descendants. A repository ID such as `team/project` matches whole path
+components anywhere in a path or clone URL, including `team/project.git`. That can
+also match an unrelated directory with the same name, but not `team/project-other`.
+List canonical checkout paths for differently named clones and symlinks. The
+coordinator does not resolve links or infer a target from chat text.
+
+A saved gate must name its scope or the coordinator refuses to open that store.
+If a live claim update is unreadable, the coordinator keeps its last known target
+and refuses new worktree allocations until a valid update arrives for that claim.
+Chat outside the known targets continues.
+
 ## Return a scope to legacy
 
 Send `{"type":"disable"}` as the action to stop new managed admissions and grants

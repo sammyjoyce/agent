@@ -742,8 +742,9 @@ export class SourceJournal {
       }
       if (content === null) throw new TaskError("The admitted source input is unavailable");
       requireActive(); admitted = true;
-      const submission = await conversation.submit({ type: "input", requestId: claimed.work.id + ":" + claimed.work.attempt,
-        content }, BACKGROUND_CONTEXT);
+      const target = this.executions?.get(conversation.id.toString()) ?? command;
+      const submission = await this.tasks.admitOrdinaryTurn(conversation, target,
+        { requestId: claimed.work.id + ":" + claimed.work.attempt, content });
       const result = await submission.wait(BACKGROUND_CONTEXT);
       if (result.type !== "input" || result.status !== "done") throw new TaskError("Source judgment did not complete; admitted work is retained");
       const remaining = await this.events({ keys: claimed.work.events, limit: 100, pending: true });
@@ -901,7 +902,7 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
       // The native tool call owns publication and its stable replay identity.
       // Canonical observers deliver it; no second callback is emitted.
       const { publication, destination } = await journal.notify(id, api.callId, [], task?.id ?? null, text, undefined,
-        { ...(args.escalate_to_main === undefined ? {} : { escalateToMain: args.escalate_to_main }) });
+        args.escalate_to_main === undefined ? {} : { escalateToMain: args.escalate_to_main });
       const targetLabel = destination === "both" ? "the side chat and the main chat" : destination === "sidechat" ? "the side chat" : "the main chat";
       return output(publication === "published" ? `Published to ${targetLabel}.` : `Queued for ${targetLabel}; not yet delivered.`);
     } });
@@ -931,7 +932,7 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
         const execution = control(api.conversationId.toString());
         if (execution.notify === undefined) throw new TaskError("The notification client is unavailable");
         const { publication, destination } = await journal.notify(api.conversationId.toString(), api.callId, args.keys, args.task_id ?? null, args.text, execution.notify,
-          { ...(args.escalate_to_main === undefined ? {} : { escalateToMain: args.escalate_to_main }) });
+          args.escalate_to_main === undefined ? {} : { escalateToMain: args.escalate_to_main });
         const targetLabel = destination === "both" ? "the side chat and the main chat" : destination === "sidechat" ? "the side chat" : "the main chat";
         return output(publication === "published" ? `Published to ${targetLabel}.` : `Queued for ${targetLabel}; not yet delivered.`);
       } }),

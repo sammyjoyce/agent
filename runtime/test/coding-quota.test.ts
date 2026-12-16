@@ -298,7 +298,7 @@ for (const fault of ["key", "usage", "duplicate", "backlink", "mixed"] as const)
         case "usage": charge.deltas.push(1); break;
         case "duplicate": claim.quota.charges.push({ ...charge }); break;
         case "backlink": delete dispatch.quotaKey; break;
-        case "mixed": claim.gate = { type: "draining", since: START, token: "fixture", batch: codingDigest("batch") }; break;
+        case "mixed": claim.gate = { type: "draining", since: START, token: "fixture", batch: codingDigest("batch"), scope: { type: "pool", key: "fixture" } }; break;
         default: fault satisfies never;
       }
     }, context);

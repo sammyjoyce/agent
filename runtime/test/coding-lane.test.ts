@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { codingDigest } from "../src/coding/records.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingOperatorAction } from "../src/generated/CodingOperatorAction.js";
 import type { CodingCommand } from "../src/generated/CodingCommand.js";
 import type { CodingAdmissionPlan } from "../src/generated/CodingAdmissionPlan.js";
-import { request } from "./fixtures/coding-runtime.js";
+import { openCoding, request, spec } from "./fixtures/coding-runtime.js";
 import { coordinatorWorld } from "./fixtures/coordinator-world.js";
 
 function table(value: unknown): string {
@@ -15,6 +16,34 @@ function table(value: unknown): string {
   if (value !== null && typeof value === "object") return "{ " + Object.entries(value).map(([key, child]) => key + " = " + table(child)).join(", ") + " }";
   return JSON.stringify(value);
 }
+
+test("chat with no policy refuses a managed or draining cwd before accepting input", { timeout: 30_000 }, async t => {
+  const world = await coordinatorWorld(t, async ([home]) => {
+    const app = await openCoding(join(home, "state"));
+    try {
+      const drain = await beginFenceDrain(app.tasks, app.authority, spec("project-id").scopes);
+      await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, observedAt: Date.now(),
+        inventoryRef: "verified", quiescent: true });
+      await beginFenceDrain(app.tasks, app.authority, [{ type: "checkout", key: "/fixture/project-checkout" }]);
+    } finally { await app.close(); }
+  });
+  const context = { instructions: "", origin_host_id: null, cwd: "/fixture/PROJECT-ID/src", hosts: [] };
+  await world.script("Unplanned", Array.from({ length: 3 }, () => ({ text: "Wrongly admitted." })));
+  const chat = await world.exchange({ type: "chat", ...context, input: "Unplanned", model: null });
+  const steer = await world.exchange({ type: "main_input", context: { ...context, cwd: "/fixture/project-checkout" },
+    input_id: randomUUID(), mode: "steer", input: "Unplanned" });
+  const [created] = await world.exchange({ type: "create_sidechat", title: "Fixture", charter: "Check the project." });
+  assert.equal(created?.type, "sidechat");
+  const side = await world.exchange({ type: "sidechat_input", context, conversation_id: created.sidechat.conversation_id,
+    input_id: randomUUID(), mode: "follow_up", input: "Unplanned" });
+  for (const frames of [chat, steer, side]) {
+    assert.equal(frames[0]?.type, "failure");
+    assert.match(frames[0].message, /requires coding admission/);
+    assert.equal(frames.some(event => event.type === "input_accepted"), false);
+  }
+  await world.script("ordinary", [{ text: "Unrelated work." }]);
+  assert.ok((await world.cli(0, ["chat", "ordinary"])).some(event => event.type === "answer" && event.text === "Unrelated work."));
+});
 
 test("service and bridge bind the native request to the same plan as the owner without starting a worker", { timeout: 30_000 }, async t => {
   const coordinator = randomUUID(), requestId = randomUUID(), head = "7".repeat(40);

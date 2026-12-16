@@ -521,7 +521,8 @@ async function checkSupervisors(storage: Storage, { assignments, parents }: Inve
 }
 
 /** Inspect a consistent Pi copy without opening a Harness or publishing any state. */
-export async function inspectCoding(storage: Storage, installed = installCodingSupervisor(createRegistry())): Promise<CodingRecovery> {
+export async function inspectCoding(storage: Storage, installed = installCodingSupervisor(createRegistry()),
+  onGate?: (claim: CodingClaim) => void): Promise<CodingRecovery> {
   const { definition } = installed.registered();
   const holds = new Map<string, CodingRecoveryHold>();
   const hold: Hold = (reason, ...identity) => {
@@ -533,6 +534,7 @@ export async function inspectCoding(storage: Storage, installed = installCodingS
     const records = await inventory(storage, hold);
     checkQuotas(records, hold);
     checkMembership(records, hold);
+    if (onGate) for (const [key, claim] of records.claims) if (claim.gate) onGate(checkScopeClaim(key, claim));
     for (const [id, assignment] of records.assignments) checkAssignment(id, assignment, records.operations, hold);
     const settled = await checkDeliveries(storage, records, hold);
     checkOperations(records, hold, settled);

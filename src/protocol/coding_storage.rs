@@ -778,12 +778,14 @@ pub enum CodingGate {
         token: String,
         since: UtcMillis,
         batch: String,
+        scope: CodingScope,
     },
     #[serde(rename_all = "camelCase")]
     Managed {
         token: String,
         since: UtcMillis,
         batch: String,
+        scope: CodingScope,
         observed_at: UtcMillis,
         inventory_ref: String,
     },

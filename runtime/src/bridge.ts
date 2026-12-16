@@ -388,6 +388,7 @@ const interrupted = new Set<number>();
 const interrupts = new Map<number, Promise<void>>();
 const workers = new Map<number, { command: Extract<RuntimeCommand, { type: "run_task" }>; controller: AbortController }>();
 type TurnInput = {
+  requestedCwd?: string;
   input_id: string;
   input: string;
   mode: InputMode;
@@ -504,10 +505,11 @@ function submitInput(id: number, input: TurnInput, responseId = id): Promise<voi
         interrupts.delete(id); interrupted.delete(id); hostRequests.resumeRequest(id);
       }
       const application = await app();
+      const execution = application.executions.get(turn.conversation.id.toString());
       const prepared = await application.attachments.input({
         text: input.input,
         ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
-        call: application.executions.get(turn.conversation.id.toString()).call,
+        call: execution.call,
         ...(input.origin === undefined ? {} : { origin: input.origin }),
         limits: application.tasks.inference.imageLimits(application.executions.model(turn.conversation.id.toString())),
         ...(input.reply_to === undefined ? {} : { replyTo: input.reply_to }),
@@ -515,8 +517,8 @@ function submitInput(id: number, input: TurnInput, responseId = id): Promise<voi
       const conversation = turn.conversation;
       const submission = await application.attachments.admit(input.attachments, () => {
         if (!turn.accepting || interrupted.has(id) || interrupts.get(id) !== undefined) return undefined;
-        return conversation.submit({ type: "input", ...prepared, requestId: input.input_id,
-          whenBusy: input.mode === "steer" ? "steer" : "followUp" }, BACKGROUND_CONTEXT);
+        return application.tasks.admitOrdinaryTurn(conversation, execution, { ...prepared, requestId: input.input_id,
+          whenBusy: input.mode === "steer" ? "steer" : "followUp" }, input.requestedCwd);
       });
       if (submission === undefined) throw new TaskError("The turn stopped while attachments were being prepared; this input was not accepted");
       if (!turn.accepting) {
@@ -622,8 +624,9 @@ async function runConversationTurn(options: {
         submission = await application.attachments.admit(command.attachments, () => {
           if (interrupted.has(id)) return undefined;
           submissionAttempted = true;
-          return conversation.submit({ type: "input", ...prepared, whenBusy: inputMode === "steer" ? "steer" : "followUp",
-            ...(command.input_id === undefined ? {} : { requestId: command.input_id }) }, BACKGROUND_CONTEXT);
+          return tasks.admitOrdinaryTurn(conversation, { cwd: command.cwd, default_host }, { ...prepared,
+            whenBusy: inputMode === "steer" ? "steer" : "followUp",
+            ...(command.input_id === undefined ? {} : { requestId: command.input_id }) });
         });
       }
       if (submission === undefined) { await interrupts.get(id); return; }
@@ -716,6 +719,7 @@ async function admitConversationInput(
     if (reclaimedInput === undefined) throw new TaskError("The saved input could not be recovered; its original is retained");
   }
   const turnInput: TurnInput = {
+    ...(input.context === undefined ? {} : { requestedCwd: input.context.cwd }),
     input_id: input.input_id,
     input: input.input,
     mode: input.mode,

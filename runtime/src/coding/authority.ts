@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, type HarnessOptions, type Registry, type Storage } from "@earendil-works/pi-durable";
 import type { CodingAdmissionPlan } from "../generated/CodingAdmissionPlan.js";
+import type { CodingClaim } from "../generated/CodingClaim.js";
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import type { CodingSettlement } from "../generated/CodingSettlement.js";
 import type { CodingTrustInputs } from "../generated/CodingTrustInputs.js";
@@ -169,14 +170,15 @@ export class CodingAuthority {
           return authority.tasks;
         },
       });
-      const report = await inspectCoding(storage, installed);
+      const gates: CodingClaim[] = [];
+      const report = await inspectCoding(storage, installed, claim => gates.push(claim));
       const access: Access = await quarantined(directory) ? { kind: "held", reason: "restored archive" }
         : report.holds.some(namespaceHold) ? { kind: "held", reason: "incomplete history" }
         : { kind: "compatible", registered: installed.registered };
       installed.registered();
       if (access.kind === "held") installed.unregisterSupervisor();
       const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
-      const tasks = new TaskStore(harness, inference);
+      const tasks = new TaskStore(harness, inference, gates);
       authority = new CodingAuthority(tasks, access, options.now ?? Date.now);
       if (access.kind === "compatible") {
         const bound = operations?.(tasks);
