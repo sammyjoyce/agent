@@ -61,7 +61,7 @@ function checksum({ key, revision, quota: { pool, charges, cooldown } }: Ledger)
 
 export function checkQuotaClaim(key: string, claim: CodingClaim): asserts claim is Ledger {
   const { quota } = claim;
-  if (!quota || key !== claim.key || key !== quotaKey(quota.pool) || claim.gate || claim.link || claim.reservations.length ||
+  if (!quota || key !== claim.key || key !== quotaKey(quota.pool) || claim.gate || claim.releasedBy || claim.link || claim.reservations.length ||
       !claim.revision || (!quota.charges.length && !quota.cooldown) || quota.digest !== checksum({ ...claim, quota })) {
     throw new CodingError("Inconsistent coding quota ledger");
   }

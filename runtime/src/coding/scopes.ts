@@ -45,7 +45,7 @@ export function conflicts(saved: CodingReservation, scope: CodingScope, holder: 
 
 export function checkScopeClaim(key: string, claim: CodingClaim) {
   const gate = claim.gate;
-  if (gate && (!/^[0-9a-f]{64}$/u.test(gate.batch) || !claim.revision || (gate.type === "managed" && gate.observedAt < gate.since))) {
+  if (gate && (claim.releasedBy || !/^[0-9a-f]{64}$/u.test(gate.batch) || !claim.revision || (gate.type === "managed" && gate.observedAt < gate.since))) {
     throw new CodingError("Invalid coding inventory");
   }
   if (claim.key !== key || claim.link || claim.quota || key.startsWith(quotaPrefix) || claim.revision < claim.reservations.length || claim.reservations.some(entry =>
@@ -125,18 +125,22 @@ export async function reserveLegacy(tasks: TaskStore, authority: CodingAuthority
   return protect(tasks.session, request, { tasks, authority, launch });
 }
 
-type Drain = { keys: string[]; token: string; since: number };
-type Inventory = { token: string; inventoryRef: string; observedAt: number; quiescent: true };
+const MAX_DRAIN_SCOPES = 128;
+const INVENTORY_MAX_AGE_MS = 60_000;
+
+export type Drain = { keys: string[]; token: string; since: number };
+export type Inventory = { token: string; inventoryRef: string; observedAt: number; quiescent: true };
 
 /** Freeze all origins before taking inventory. A later drain invalidates the previous proof. */
 export async function beginCodingDrain(tasks: TaskStore, authority: CodingAuthority, scopes: CodingScope[]): Promise<Drain> {
   const keys = [...new Set(scopes.map(scope => claimKey(normalizedScope(parseCoding("scope", scope)))))].sort();
-  if (!keys.length || keys.length > 128) throw new CodingError("Invalid scope inventory size");
+  if (!keys.length || keys.length > MAX_DRAIN_SCOPES) throw new CodingError("Invalid scope inventory size");
   return tasks.session.commit(async tx => {
     authority.requireSupervisor(tasks);
     const token = randomUUID(), since = Date.now(), batch = codingDigest(keys);
     for (const key of keys) {
       const claim = await scopeIn(tx, key);
+      delete claim.releasedBy;
       claim.gate = { type: "draining", since, token, batch };
       claim.revision++;
       parseCoding("claim", claim);
@@ -145,16 +149,34 @@ export async function beginCodingDrain(tasks: TaskStore, authority: CodingAuthor
   }, BACKGROUND_CONTEXT);
 }
 
-/** The trusted inventory reader must attest to this entire drained set, including old flights. */
-export async function completeCodingDrain(tasks: TaskStore, authority: CodingAuthority, drain: Drain, proof: Inventory): Promise<void> {
-  const { keys, token, since } = structuredClone(drain);
-  const { inventoryRef, observedAt, quiescent, token: observedToken } = proof;
-  const batch = codingDigest(keys);
+function requireInventory(drain: Drain, proof: Inventory): void {
+  const { observedAt, inventoryRef } = proof, now = Date.now();
+  if (!drain.keys.length || drain.keys.length > MAX_DRAIN_SCOPES) throw new CodingError("Invalid scope inventory size");
+  if (proof.token !== drain.token) throw new CodingError("Missing fresh scope inventory for this drain");
+  if (proof.quiescent !== true) throw new CodingError("Inventory does not prove quiescence");
+  if (!inventoryRef.trim()) throw new CodingError("Missing scope inventory reference");
+  if (!Number.isSafeInteger(observedAt)) throw new CodingError("Invalid scope inventory timestamp");
+  if (observedAt > now) throw new CodingError("Scope inventory is from the future");
+  if (now - observedAt > INVENTORY_MAX_AGE_MS) throw new CodingError("Missing fresh scope inventory: observation expired");
+  if (observedAt < drain.since) throw new CodingError("Scope inventory predates the drain");
+}
+
+export async function withFreshInventory(tasks: TaskStore, authority: CodingAuthority, source: Drain, inventory: Inventory,
+  transition: (tx: Tx, drain: Drain, proof: Inventory) => Promise<void>) {
+  const drain = structuredClone(source), proof = structuredClone(inventory);
   await tasks.session.commit(async tx => {
     authority.requireSupervisor(tasks);
-    const now = Date.now();
-    if (!keys.length || keys.length > 128 || observedToken !== token || quiescent !== true || !Number.isSafeInteger(observedAt) ||
-        observedAt < since || observedAt > now || now - observedAt > 60_000) throw new CodingError("Missing fresh scope inventory");
+    requireInventory(drain, proof);
+    await transition(tx, drain, proof);
+    requireInventory(drain, proof);
+  }, BACKGROUND_CONTEXT, { persistence: { kind: "immediate" } });
+}
+
+/** The trusted inventory reader must attest to this entire drained set, including old flights. */
+export function completeCodingDrain(tasks: TaskStore, authority: CodingAuthority, source: Drain, inventory: Inventory) {
+  return withFreshInventory(tasks, authority, source, inventory, async (tx, drain, proof) => {
+    const { keys, token, since } = drain, { inventoryRef, observedAt } = proof;
+    const batch = codingDigest(keys);
     const open = parseCoding("open", await tx.doc(codingOpen));
     const occupied = new Set([...open.outside, ...open.leads ?? []].flatMap(item => item.claimKeys));
     for (const key of keys) {
@@ -167,5 +189,5 @@ export async function completeCodingDrain(tasks: TaskStore, authority: CodingAut
       claim.revision++;
       parseCoding("claim", claim);
     }
-  }, BACKGROUND_CONTEXT);
+  });
 }

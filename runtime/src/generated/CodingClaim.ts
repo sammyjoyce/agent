@@ -3,9 +3,10 @@ import type { CodingGate } from "./CodingGate.js";
 import type { CodingLink } from "./CodingLink.js";
 import type { CodingQuota } from "./CodingQuota.js";
 import type { CodingReservation } from "./CodingReservation.js";
+import type { Sha256Hex } from "./Sha256Hex.js";
 
 export type CodingClaim = { version: number, key: string, revision: number, reservations: Array<CodingReservation>,
 /**
  * Missing on legacy scopes and cause receipts.
  */
-gate?: CodingGate, link?: CodingLink, quota?: CodingQuota, };
+gate?: CodingGate, releasedBy?: Sha256Hex, link?: CodingLink, quota?: CodingQuota, };

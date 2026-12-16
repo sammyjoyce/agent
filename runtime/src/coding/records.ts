@@ -55,6 +55,10 @@ export function codingDigest(value: unknown): string {
   return createHash("sha256").update(json).digest("hex");
 }
 
+export function isReleased(route: CodingAssignment["route"] | undefined) {
+  return route?.type === "retired" && route.releasedBy !== undefined;
+}
+
 export function piTaskId(id: number): TaskId<null> {
   if (!Number.isSafeInteger(id) || id < 1) throw new CodingError("Invalid coding supervisor ID");
   // SAFETY: Pi serializes its branded positive integer IDs as JSON numbers.

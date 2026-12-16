@@ -9,7 +9,7 @@ import type { TaskStore } from "../tasks.js";
 import { causeKey, checkIntake, claimLink, finding, holderFor, intakeFact, leadIndex, sameChange } from "./changes.js";
 import { reconcileDecisions } from "./decision-state.js";
 import { intakeProducer, markChanged, signalCodingChangeIn } from "./facts.js";
-import { assignmentIn, codingClaims, codingDigest, CodingError, codingKind, codingSupervisorVersion, factBytes,
+import { assignmentIn, codingClaims, codingDigest, CodingError, codingKind, codingSupervisorVersion, factBytes, isReleased,
   parseCoding, piTaskId } from "./records.js";
 import { checkScopeClaim, claimKey, conflicts, reserve } from "./scopes.js";
 
@@ -54,8 +54,12 @@ export async function replayIn(tx: Tx, tasks: TaskStore, open: CodingOpen, reque
   if (link.fingerprint !== fingerprint) throw new CodingError("Coding request changed under the same identity");
   const { result } = link;
   if (result.type === "created" || result.type === "joined") {
-    const { parent } = await leadIn(tx, tasks, open, result.assignmentId);
-    if (result.parentId !== parent.objectiveId || !parent.intake?.some(ref => ref.key === key)) throw new CodingError("Unlinked coding receipt");
+    const { route } = await assignmentIn(tx, result.assignmentId);
+    const saved = isReleased(route) ? await tasks.codingIn(tx, result.parentId)
+      : await leadIn(tx, tasks, open, result.assignmentId);
+    const parent = saved?.parent;
+    if (!parent || result.parentId !== parent.objectiveId || parent.assignments[0]?.id !== result.assignmentId ||
+        !parent.intake?.some(ref => ref.key === key && ref.digest === codingDigest(link))) throw new CodingError("Unlinked coding receipt");
     return { type: result.type, parentId: result.parentId, assignmentId: result.assignmentId };
   }
   return { type: result.type };

@@ -9,6 +9,7 @@ import { admitChange, changeScopes } from "../src/coding/admission.js";
 import { recordCodingFact } from "../src/coding/facts.js";
 import { stagePublication, type PublisherAccess } from "../src/coding/publisher.js";
 import { codingDigest, CodingError, codingOperations } from "../src/coding/records.js";
+import { releaseCodingScope } from "../src/coding/release.js";
 import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingProof } from "../src/generated/CodingProof.js";
@@ -97,7 +98,9 @@ async function fixture(t: TestContext, action: CodingPublication["action"]["type
     await app.parked(member.id);
     return async () => { await recordCodingFact(app.session, fact(member.id, 1)); };
   }
-  return { ...forge, view, subject, policy, sibling, stage: () => stagePublication(access, subject), reopen, read, clock,
+  const release = () => releaseCodingScope(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "rollback",
+    observedAt: Date.now(), quiescent: true });
+  return { ...forge, view, subject, policy, sibling, release, stage: () => stagePublication(access, subject), reopen, read, clock,
     resolve: async () => (await settlement(app, parentId, proofs(), subject.result, action)).resolve(),
     parked: () => app.parked(assignmentId, 1, 2), keys: async () => (await app.assignment(assignmentId)).operationKeys };
 }
@@ -238,6 +241,7 @@ test("a lost merge reply is read back after reopening without a second condition
   const key = await f.stage();
   const pending = await f.read(key);
   assert.equal(pending.disposition, "unknown");
+  await assert.rejects(f.release(), /uncertain publication/);
   await assert.rejects(f.resolve(), CodingError);
   assert.equal(f.main(), f.head);
   await f.reopen();

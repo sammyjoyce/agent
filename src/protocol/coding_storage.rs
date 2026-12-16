@@ -533,6 +533,10 @@ pub struct CodingClaim {
     pub gate: Option<CodingGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(with = "Option<String>", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub released_by: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub link: Option<CodingLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -904,6 +908,10 @@ pub enum CodingSupervisorRoute {
         previous_task_id: u64,
         ordinal: u32,
         arm: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(with = "Option<String>", regex(pattern = r"^[0-9a-f]{64}$"))]
+        released_by: Option<Sha256Hex>,
     },
     #[serde(rename_all = "camelCase")]
     Orphaned {
