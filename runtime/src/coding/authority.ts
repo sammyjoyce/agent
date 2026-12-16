@@ -5,6 +5,7 @@ import { Harness, type HarnessOptions, type Registry, type Storage } from "@eare
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import type { ConversationModels } from "../models.js";
 import { TaskStore } from "../tasks.js";
+import type { AnswerAccess } from "./answers.js";
 import type { CounterAccess } from "./counter.js";
 import { CodingError, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
@@ -34,7 +35,19 @@ async function quarantined(directory: string): Promise<boolean> {
 
 /** Reader compatibility permits local supervision, never an external effect or a grant. */
 export class CodingAuthority {
-  private constructor(private readonly tasks: TaskStore, private readonly access: Access) {}
+  private constructor(private readonly tasks: TaskStore, private readonly access: Access, readonly now: () => number) {}
+
+  private answers?: AnswerAccess;
+
+  connectAnswers(access: AnswerAccess): void {
+    this.requireSupervisor(access.tasks);
+    if (access.authority !== this || access.closed.aborted || (this.answers && !this.answers.closed.aborted)) {
+      throw new CodingError("Invalid native decision channel");
+    }
+    this.answers = access;
+  }
+
+  get held() { return this.access.kind === "held"; }
 
   requireSupervisor(tasks: TaskStore): ReconcileTask {
     if (this.tasks !== tasks) throw new CodingError("Coding authority belongs to another session");
@@ -51,6 +64,7 @@ export class CodingAuthority {
       const installed = installCodingSupervisor(options.registry, {
         ready,
         counter: () => channel,
+        answers: () => authority?.answers,
         requireTasks() {
           if (!authority) throw new CodingError("Coding session has not opened");
           authority.requireSupervisor(authority.tasks);
@@ -65,7 +79,7 @@ export class CodingAuthority {
       if (access.kind === "held") installed.unregisterSupervisor();
       const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
       const tasks = new TaskStore(harness, inference);
-      authority = new CodingAuthority(tasks, access);
+      authority = new CodingAuthority(tasks, access, options.now ?? Date.now);
       if (access.kind === "compatible") channel = counter?.(tasks);
       return { harness, tasks, authority };
     } catch (error) {

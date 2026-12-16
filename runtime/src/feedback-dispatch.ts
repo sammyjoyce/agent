@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { CodingIntake } from "./coding/intake.js";
 import type { CoordinatorEnvironment } from "./environment.js";
 import type { FeedbackStore } from "./feedback.js";
 import type { FeedbackBundle } from "./generated/FeedbackBundle.js";
@@ -9,9 +10,10 @@ import { TaskError, type HostCall, type TaskStore } from "./tasks.js";
 export class FeedbackDispatcher {
   private readonly launching = new Map<string, Promise<FeedbackReceipt>>();
   constructor(private readonly store: FeedbackStore, private readonly tasks: TaskStore,
-    private readonly environment: CoordinatorEnvironment) {}
+    private readonly environment: CoordinatorEnvironment, private readonly coding?: CodingIntake) {}
 
   async dispatch(bundle: FeedbackBundle, call: HostCall): Promise<FeedbackReceipt> {
+    if (this.coding?.reservedFeedback(bundle)) throw new TaskError("Feedback saved. The repair requires coding admission.");
     const origin = bundle.context.origin_host_id;
     const previous = this.launching.get(origin) ?? Promise.resolve();
     const operation = previous.catch(() => {}).then(() => this.launch(bundle, call));
@@ -26,7 +28,7 @@ export class FeedbackDispatcher {
       throw new TaskError(`Feedback ${bundle.id} was saved, but its terminal belongs to another machine.`);
     }
     const source = { provider: "agent_feedback", account: "local", thread_id: context.origin_host_id };
-    let task = (await this.tasks.list()).find((task) => task.sources.some((saved) =>
+    let task = (await this.tasks.list("native")).find((task) => task.sources.some((saved) =>
       saved.provider === source.provider && saved.account === source.account && saved.thread_id === source.thread_id));
     if (task !== undefined) {
       const conversation = await this.tasks.conversation(task.conversation_id);

@@ -16,7 +16,10 @@ use crate::{
     broker::Broker,
     host::effects::{Admission, Capacity, HostEffects},
     native::{NativeEvent, NativeRequest},
-    protocol::{AgentNode, CoordinatorBootstrap, RuntimeCommand, RuntimeEventKind, WorkerLaunch},
+    protocol::{
+        AgentNode, CoordinatorBootstrap, ErrorCode, RuntimeCommand, RuntimeEventKind, WorkerLaunch,
+        coding_client::CodingIdentity,
+    },
     runtime::lifecycle::{RequestLifecycle, View},
 };
 use anyhow::{Context, Result, ensure};
@@ -43,12 +46,12 @@ pub async fn connect(state: &Path) -> io::Result<UnixStream> {
 /// SSH carries this same local protocol without another database or listener.
 pub async fn relay(stream: UnixStream) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
-    let mut input = tokio::io::stdin();
+    let input = tokio::io::stdin();
     let mut output = tokio::io::stdout();
     let incoming = async {
-        tokio::io::copy(&mut input, &mut writer).await?;
+        relay_unattested_commands(input, &mut writer).await?;
         writer.shutdown().await?;
-        Ok::<(), io::Error>(())
+        Ok::<(), anyhow::Error>(())
     };
     let outgoing = async {
         tokio::io::copy(&mut reader, &mut output).await?;
@@ -59,6 +62,23 @@ pub async fn relay(stream: UnixStream) -> Result<()> {
     tokio::select! {
         result = &mut incoming => { result?; outgoing.await?; }
         result = &mut outgoing => { result?; }
+    }
+    Ok(())
+}
+
+async fn relay_unattested_commands(
+    input: impl AsyncRead + Unpin,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<()> {
+    let mut frames = FrameReader::new(BufReader::new(input));
+    while let Some(frame) = frames.next_frame().await? {
+        if let Ok(command) = serde_json::from_slice::<RuntimeCommand>(&frame) {
+            ensure!(
+                !is_coding_request(&command),
+                "Coding requires a verified connection"
+            );
+        }
+        writer.write_all(&frame).await?;
     }
     Ok(())
 }
@@ -261,6 +281,9 @@ async fn serve_owner(
         config.as_ref().and_then(|config| config.apns.as_ref()),
         StartRecord::for_config(config.as_ref()),
         sdk_server,
+        config
+            .as_ref()
+            .and_then(|config| config.coding_intake.as_ref()),
     )?;
     let background = if owner.restore_held() {
         eprintln!("{}", crate::backup::hold_notice(state));
@@ -336,7 +359,10 @@ async fn serve_owner(
                 Ok((stream, _)) => {
                     let runtime = owner.clone();
                     let broker = broker.clone();
-                    clients.spawn(async move { handle(stream, runtime, broker, None).await });
+                    clients.spawn(async move {
+                        ensure!(stream.peer_cred()?.uid() == unsafe { libc::geteuid() }, "Coordinator socket requires its owner");
+                        handle(stream, runtime, broker, Some(CodingIdentity::UnixOwner {})).await
+                    });
                 }
                 Err(error) => break Err(error.into()),
             },
@@ -459,14 +485,42 @@ async fn authenticated(
         runtime.record_peer_rejected(peer, &error.to_string());
     })?;
     crate::tailnet::keepalive(&stream)?;
-    handle(stream, runtime, broker, authenticated_peer).await
+    let identity = authenticated_peer
+        .filter(|id| crate::tailnet::valid_stable_id(id))
+        .map(|peer_id| CodingIdentity::Peer { peer_id });
+    handle(stream, runtime, broker, identity).await
+}
+
+fn is_coding_request(command: &RuntimeCommand) -> bool {
+    matches!(
+        command,
+        RuntimeCommand::Coding { .. }
+            | RuntimeCommand::Native {
+                request: NativeRequest::Coding { .. }
+            }
+    )
+}
+
+fn client_command(frame: &[u8]) -> Result<RuntimeCommand> {
+    let invalid = || anyhow::anyhow!("Invalid client command");
+    let command = serde_json::from_slice(frame).map_err(|_| invalid())?;
+    ensure!(
+        !matches!(command, RuntimeCommand::AuthorizedCoding { .. }),
+        "Service-only command"
+    );
+    if is_coding_request(&command) {
+        let exact_envelope = serde_json::to_value(&command)?;
+        let wire: serde_json::Value = serde_json::from_slice(frame).map_err(|_| invalid())?;
+        ensure!(wire == exact_envelope, "Invalid coding envelope");
+    }
+    Ok(command)
 }
 
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     runtime: Arc<Runtime>,
     broker: Arc<Broker>,
-    authenticated_peer: Option<String>,
+    identity: Option<CodingIdentity>,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(BufReader::new(reader));
@@ -474,8 +528,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         frame = reader.next_frame() => frame?.context("Client sent no command")?,
         _ = runtime.stopping() => return Ok(()),
     };
-    let mut command: RuntimeCommand =
-        serde_json::from_slice(&initial).context("Client sent an invalid command")?;
+    let mut command = client_command(&initial)?;
     if matches!(
         command,
         RuntimeCommand::Native {
@@ -523,7 +576,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             }) else {
                 return Ok(());
             };
-            request = match serde_json::from_slice::<RuntimeCommand>(&frame)? {
+            request = match client_command(&frame)? {
                 RuntimeCommand::Attachment { request } if !native => request,
                 RuntimeCommand::Native {
                     request: crate::native::NativeRequest::Attachment { request },
@@ -570,16 +623,47 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         }
         command => command,
     };
+    if let RuntimeCommand::Coding { command } = command {
+        let reply = match identity {
+            Some(identity) => tokio::select! {
+                result = runtime.request_from_authenticated_caller(identity, command) => result,
+                _ = runtime.stopping() => return Ok(()),
+            },
+            None => Err(ErrorCode::AuthenticationRequired),
+        };
+        match reply {
+            Ok(result) if native => {
+                write_client_frame(&mut writer, &NativeEvent::CodingResult { result }, &runtime)
+                    .await?
+            }
+            Ok(result) => {
+                write_client_frame(
+                    &mut writer,
+                    &RuntimeEventKind::CodingResult { result },
+                    &runtime,
+                )
+                .await?
+            }
+            Err(code) => {
+                write_client_frame(
+                    &mut writer,
+                    &RuntimeEventKind::Failure {
+                        code,
+                        message: "Coding request refused".into(),
+                    },
+                    &runtime,
+                )
+                .await?
+            }
+        }
+        return write_client_frame(&mut writer, &RuntimeEventKind::Done, &runtime).await;
+    }
     if let RuntimeCommand::ConnectWorker { node } = command {
-        return broker
-            .worker(
-                reader,
-                writer,
-                &runtime,
-                node,
-                authenticated_peer.as_deref(),
-            )
-            .await;
+        let peer = match &identity {
+            Some(CodingIdentity::Peer { peer_id }) => Some(peer_id.as_str()),
+            _ => None,
+        };
+        return broker.worker(reader, writer, &runtime, node, peer).await;
     }
     if matches!(command, RuntimeCommand::Watch) {
         let mut notices = runtime.subscribe();
@@ -711,8 +795,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                         release_client_reads(&runtime, call.request_id, &mut client_reads).await?;
                         continue;
                     };
-                    let control: RuntimeCommand = serde_json::from_slice(&bytes)
-                        .context("Client sent an invalid control")?;
+                    let control = client_command(&bytes)?;
                     match control {
                         RuntimeCommand::HostReply { call_id, result } if client_reads.remove(&call_id) => {
                             runtime.reply(call.request_id, call_id, result).await?;
@@ -767,8 +850,7 @@ async fn identify<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     }) else {
         return Ok(None);
     };
-    let next: RuntimeCommand =
-        serde_json::from_slice(&frame).context("Client sent an invalid command")?;
+    let next = client_command(&frame)?;
     ensure!(
         matches!(next, RuntimeCommand::Native { .. }),
         "An identified connection must carry native requests"
@@ -857,6 +939,7 @@ mod reset_tests;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    mod coding;
     mod ownership;
     mod scrawl_feedback;
     mod startup;

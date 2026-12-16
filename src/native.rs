@@ -23,6 +23,9 @@ pub enum NativeCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NativeRequest {
+    Coding {
+        command: crate::protocol::coding_client::CodingCommand,
+    },
     Attachment {
         request: crate::attachments::AttachmentRequest,
     },
@@ -335,6 +338,9 @@ pub struct DreamsRunDetail {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NativeEvent {
+    CodingResult {
+        result: crate::protocol::coding_client::CodingResult,
+    },
     FeedbackReady {
         input_id: String,
         receipt: crate::feedback::FeedbackReceipt,
@@ -567,6 +573,7 @@ const MAX_DISMISSED_OWNER_WAITS: usize = 64;
 
 pub fn prepare(request: NativeRequest) -> Result<Operation> {
     let command = match request {
+        NativeRequest::Coding { command } => RuntimeCommand::Coding { command },
         NativeRequest::Attachment { request } => RuntimeCommand::Attachment { request },
         NativeRequest::Observe {
             input_ids,

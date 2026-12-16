@@ -1,6 +1,6 @@
 //! Private session data. None of these types are part of a client task response.
 use super::coding::EffectTarget;
-use crate::jobs::UtcMillis;
+use crate::{failover::Sha256Hex, jobs::UtcMillis};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -8,7 +8,10 @@ use ts_rs::TS;
 /// Entry points for the generated storage validators, separate from the wire schemas.
 #[derive(JsonSchema, TS)]
 pub struct CodingStorage {
+    pub startup: CodingStartup,
     pub request: CodingRequest,
+    pub change: CodingChange,
+    pub scope: CodingScope,
     pub parent: CodingParent,
     pub assignment: CodingAssignment,
     pub open: CodingOpen,
@@ -16,8 +19,101 @@ pub struct CodingStorage {
     pub operation: CodingOperation,
     pub outside: CodingOutside,
     pub fact: CodingFact,
+    pub handoff: CodingHandoff,
+    pub audience: CodingAudience,
+    pub offer: CodingDecisionOffer,
+    pub reply: CodingDecisionReply,
+    pub control: CodingControlCommand,
     pub input: CodingSupervisorInput,
     pub checkpoint: CodingCheckpoint,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingIdentity {
+    UnixOwner {},
+    #[serde(rename_all = "camelCase")]
+    Peer {
+        peer_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CodingOrigin {
+    Chat {
+        project: String,
+    },
+    Job {
+        job_id: String,
+        schedule_id: String,
+        digest: String,
+    },
+    Github {
+        account: String,
+        event_id: String,
+        version: String,
+        digest: String,
+    },
+    Feedback {
+        host_id: String,
+        digest: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingAdmissionPlan {
+    pub origin: CodingOrigin,
+    pub request: CodingRequest,
+    pub change: CodingChange,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    #[schemars(length(min = 1, max = 16))]
+    pub responders: Vec<CodingIdentity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingPolicy {
+    pub coordinator: String,
+    #[schemars(length(min = 1, max = 64))]
+    pub plans: Vec<CodingAdmissionPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
+    #[ts(optional)]
+    pub native_rules: Option<Vec<CodingNativeRule>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingNativeRule {
+    pub task_id: String,
+    #[schemars(with = "String", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub target_digest: Sha256Hex,
+    pub observed_at: UtcMillis,
+    pub expires_at: UtcMillis,
+    pub permission: CodingNativePermission,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingNativePermission {
+    General,
+    Legacy { outside: CodingOutside },
+}
+
+#[derive(Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingStartup {
+    pub lane: String,
+    pub epoch: String,
+    pub policy: CodingPolicy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -67,13 +163,81 @@ pub struct CodingParent {
     pub revision: u32,
     pub activation: u32,
     pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(max = 128))]
+    pub controls: Option<Vec<CodingControlCommand>>,
     #[schemars(length(min = 1, max = 16))]
     pub assignments: Vec<CodingMember>,
     /// Prefix with committed assignments and Pi tasks. Equal to length once sealed.
     pub seeded: u32,
     pub accepted_evidence: Vec<String>,
     pub continuation_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(max = 64))]
+    pub handoffs: Option<Vec<CodingHandoff>>,
     pub cleanup_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(min = 1, max = 128))]
+    pub intake: Option<Vec<CodingLinkRef>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingCondition {
+    pub parent_id: String,
+    pub producer_id: String,
+    pub revision: u32,
+    pub activation: u32,
+    pub writer_generation: u32,
+    pub principal: String,
+    pub isolation: String,
+    pub destination: String,
+    pub grant_ref: String,
+    pub predicate: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingNextStep {
+    Summarize,
+    DraftReply,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingVerifiedResult {
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub result_id: String,
+    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub artifact_digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingHandoffState {
+    Armed {
+        next: CodingNextStep,
+    },
+    Verified {
+        result: CodingVerifiedResult,
+    },
+    #[serde(rename_all = "camelCase")]
+    Admitted {
+        next: CodingNextStep,
+        result: CodingVerifiedResult,
+        input_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingHandoff {
+    pub condition: CodingCondition,
+    pub state: CodingHandoffState,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -83,6 +247,18 @@ pub struct CodingOpen {
     pub assignments: Vec<String>,
     #[schemars(length(max = 128))]
     pub outside: Vec<CodingProtection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(max = 64))]
+    pub leads: Option<Vec<CodingProtection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(
+        with = "Option<Vec<String>>",
+        length(max = 128),
+        inner(regex(pattern = r"^[0-9a-f]{64}$"))
+    )]
+    pub native_dispatch_exclusions: Option<Vec<Sha256Hex>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -90,6 +266,9 @@ pub struct CodingOpen {
 pub struct CodingProtection {
     pub id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope_digest: Option<String>,
     #[schemars(length(min = 1, max = 16))]
     pub claim_keys: Vec<String>,
 }
@@ -190,10 +369,16 @@ pub enum CodingHolder {
         assignment_id: String,
         writer_generation: u32,
         role: CodingRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        read_only_ref: Option<String>,
     },
     Outside {
         principal: String,
         provenance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        legacy: Option<bool>,
     },
 }
 
@@ -214,6 +399,105 @@ pub struct CodingClaim {
     pub revision: u32,
     #[schemars(length(max = 128))]
     pub reservations: Vec<CodingReservation>,
+    /// Missing on legacy scopes and cause receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub gate: Option<CodingGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub link: Option<CodingLink>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingGate {
+    Draining {
+        token: String,
+        since: UtcMillis,
+        batch: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Managed {
+        token: String,
+        since: UtcMillis,
+        batch: String,
+        observed_at: UtcMillis,
+        inventory_ref: String,
+    },
+}
+
+/// Authenticated resolution of one change, not a client request or a permission grant.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingChange {
+    pub forge: String,
+    pub base_repository_id: String,
+    pub head_repository_id: String,
+    pub base_ref: String,
+    pub branch: String,
+    pub checkout: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pull_number: Option<u32>,
+    pub head: String,
+    pub partition: String,
+    pub intent: CodingChangeIntent,
+    pub evidence_id: String,
+    pub evidence_version: String,
+    pub state: CodingPullState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingChangeIntent {
+    Repair,
+    Review,
+    PostMerge,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingPullState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingLinkRef {
+    pub key: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingLink {
+    pub cause: CodingCause,
+    pub isolation: String,
+    pub fingerprint: String,
+    pub change: CodingChange,
+    pub result: CodingMatch,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingMatch {
+    #[serde(rename_all = "camelCase")]
+    Created {
+        parent_id: String,
+        assignment_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Joined {
+        parent_id: String,
+        assignment_id: String,
+    },
+    Held,
+    Obsolete,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -272,7 +556,143 @@ pub enum CodingSupervisorRoute {
 #[serde(rename_all = "camelCase")]
 pub enum CodingIntent {
     Inspect,
+    Pause,
     Drain,
+}
+
+/// Authenticated by the serving coordinator. Never part of a client command.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingAudience {
+    pub coordinator: String,
+    pub lane: String,
+    pub epoch: String,
+    pub principal: String,
+    pub isolation: String,
+    pub destination: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingControlCommand {
+    pub coordinator: String,
+    pub lane: String,
+    pub epoch: String,
+    pub parent_id: String,
+    pub request_id: String,
+    pub expected_revision: u32,
+    pub expected_activation: u32,
+    pub expected_control_version: u32,
+    pub action: CodingControlAction,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingDecisionAction {
+    RunChecks,
+    ContinueReview,
+    UseWorkspace,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingChoice {
+    ApproveOnce,
+    Decline,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingDecisionOffer {
+    pub parent_id: String,
+    pub assignment_id: String,
+    pub revision: u32,
+    pub activation: u32,
+    pub writer_generation: u32,
+    pub producer: CodingProducer,
+    pub turn_id: String,
+    pub native_request_id: String,
+    pub head: String,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub digest: String,
+    pub action: CodingDecisionAction,
+    #[schemars(length(min = 1, max = 3))]
+    pub choices: Vec<CodingChoice>,
+    pub expires_at: UtcMillis,
+    #[schemars(range(min = 1))]
+    pub version: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingDecisionReply {
+    pub coordinator: String,
+    pub lane: String,
+    pub epoch: String,
+    pub parent_id: String,
+    pub assignment_id: String,
+    pub decision_id: String,
+    pub request_id: String,
+    pub expected_revision: u32,
+    pub expected_version: u32,
+    pub digest: String,
+    pub choice: CodingChoice,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingAnswerDelivery {
+    Pending,
+    Unknown,
+    #[serde(rename_all = "camelCase")]
+    Resolved {
+        resolution_ref: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingAnswer {
+    pub request_id: String,
+    pub receipt_id: String,
+    pub choice: CodingChoice,
+    pub delivery: CodingAnswerDelivery,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CodingDecisionClosure {
+    Superseded,
+    Cancelled,
+    Expired,
+    Withdrawn,
+}
+
+/// Closing a question never erases a possibly outstanding answer.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingDecision {
+    pub id: String,
+    pub audience: CodingAudience,
+    pub offer: CodingDecisionOffer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub answer: Option<CodingAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub closed: Option<CodingDecisionClosure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notice_submission_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -292,6 +712,13 @@ pub struct CodingAssignment {
     pub draining_attempt_refs: Vec<String>,
     pub prior_attempt_refs: Vec<String>,
     pub decision_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(max = 32))]
+    pub decisions: Option<Vec<CodingDecision>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub change_count: Option<u32>,
     pub proof_refs: Vec<String>,
     pub fact_rev: u32,
     pub processed_rev: u32,

@@ -269,6 +269,13 @@ pub fn hold_notice(state: &Path) -> String {
 /// The refusal a held store gives a request that waits for `backup release`.
 pub fn held_after_restore(command: &RuntimeCommand) -> Option<&'static str> {
     match command {
+        RuntimeCommand::Coding { command } | RuntimeCommand::AuthorizedCoding { command, .. } => {
+            (!matches!(
+                command,
+                crate::protocol::coding_client::CodingCommand::Inspect {}
+            ))
+            .then_some("Coding changes are held after a restore")
+        }
         RuntimeCommand::RunTask { .. } => {
             Some("Task workers are held after a restore until `backup release`")
         }

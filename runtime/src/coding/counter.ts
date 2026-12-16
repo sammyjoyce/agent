@@ -13,7 +13,8 @@ import type { EffectTarget } from "../generated/EffectTarget.js";
 import type { HostCommand } from "../generated/HostCommand.js";
 import type { HostResult } from "../generated/HostResult.js";
 import type { TaskStore } from "../tasks.js";
-import { claimKey, codingTaskId, conflicts } from "./admission.js";
+import { codingTaskId } from "./admission.js";
+import { claimKey, conflicts } from "./scopes.js";
 import { codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, reservationIn, retainOperationIn } from "./records.js";
 
 /** One increment against one exclusive target and one non-renewing capacity reservation. */
@@ -77,7 +78,8 @@ async function eligibleIn(tx: Tx, { tasks, assignment, parent }: Subject, access
       codingDigest(scopes.map(claimKey)) !== codingDigest(assignment.claimKeys) || codingDigest(member.claimKeys) !== codingDigest(assignment.claimKeys)) return;
   for (const scope of scopes) {
     const { claim, reservation } = await reservationIn(tx, assignment, claimKey(scope));
-    if (reservation.holder.type !== "assignment" || reservation.holder.role !== "writer" || reservation.releaseEvidence.length ||
+    if ((claim.gate?.type ?? "legacy") !== (parent.intake ? "managed" : "legacy") ||
+        reservation.holder.type !== "assignment" || reservation.holder.role !== "writer" || reservation.releaseEvidence.length ||
         codingDigest(reservation.scope) !== codingDigest(scope) || codingDigest(reservation.operationKeys) !== codingDigest(assignment.operationKeys) ||
         claim.reservations.some(other => other !== reservation && conflicts(other, scope, reservation.holder))) return;
   }

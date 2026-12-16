@@ -6,8 +6,10 @@ import type { CodingParent } from "../generated/CodingParent.js";
 import type { CodingSupervisorInput } from "../generated/CodingSupervisorInput.js";
 import type { TaskStore } from "../tasks.js";
 import { seedMember } from "./admission.js";
+import { actAnswer, nextAnswer, type AnswerAccess } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
 import { actCounter, nextCounterIn, settleCounterIn, type CounterAccess } from "./counter.js";
+import { reconcileDecisions } from "./decision-state.js";
 import { codingChanged } from "./facts.js";
 import { assignmentIn, CodingError, codingDigest, codingKind, codingOperations, codingSupervisorVersion, operationKey, parseCoding, piTaskId, reservationIn, type ReconcileTask } from "./records.js";
 
@@ -93,6 +95,7 @@ export async function recoverAborted(tasks: TaskStore, authority: CodingAuthorit
 function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingParent, now: number): Next {
   const route = assignment.route;
   if (route.type !== "current") return retired;
+  reconcileDecisions(parent, assignment, now);
   const last = assignment.lastCompleteInspection;
   const full = last === undefined || now < last || now >= last + backstop ? now : last;
   assignment.lastCompleteInspection = full;
@@ -101,6 +104,9 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
   if (deadline !== undefined && deadline > now) until = Math.min(until, deadline);
   for (const fact of assignment.facts) {
     if (fact.deadline !== undefined && fact.deadline > now) until = Math.min(until, fact.deadline);
+  }
+  for (const decision of assignment.decisions ?? []) {
+    if (!decision.closed && !decision.answer && decision.offer.expiresAt > now) until = Math.min(until, decision.offer.expiresAt);
   }
   assignment.processedRev = assignment.factRev;
   route.arm = assignment.supervisorGeneration + ":" + ++route.ordinal;
@@ -111,6 +117,7 @@ function armAfterLocalInspection(assignment: CodingAssignment, parent: CodingPar
 export function installCodingSupervisor(registry: Registry, binding?: {
   requireTasks(): TaskStore;
   counter(): CounterAccess | undefined;
+  answers(): AnswerAccess | undefined;
   ready(signal: AbortSignal): Promise<void>;
 }) {
   function bound() {
@@ -147,7 +154,8 @@ export function installCodingSupervisor(registry: Registry, binding?: {
             parent.seeded++;
             return { status: "running", checkpoint: { phase: "inspect", seeded: parent.seeded } };
           }
-          const key = await nextCounterIn(tx, { tasks, parent, assignment }, bound().counter(), runtime.now());
+          const key = nextAnswer(assignment, bound().answers(), runtime.now()) ??
+            await nextCounterIn(tx, { tasks, parent, assignment }, bound().counter(), runtime.now());
           const observed = await parkingObservationDigest(tx, parent, assignment);
           if (key) return { status: "running", checkpoint: { phase: "act", key, observed } };
           return { status: "running", checkpoint: { phase: "park", observed } };
@@ -164,8 +172,12 @@ export function installCodingSupervisor(registry: Registry, binding?: {
           const parent = await parentIn(tx, tasks, assignment, task.conversationId);
           return { tasks, parent, assignment, observed: await parkingObservationDigest(tx, parent, assignment) };
         };
-        const evidence = await actCounter(runtime, context, task.state.checkpoint, owner.counter(), owner.requireTasks, read);
+        const { checkpoint } = task.state;
+        const operation = parseCoding("operation", await codingOperations.get(owner.requireTasks().session, checkpoint.key));
+        const settle = operation.slot === "answer" ? await actAnswer(runtime, context, checkpoint, owner.answers(), read) : undefined;
+        const evidence = operation.slot === "answer" ? undefined : await actCounter(runtime, context, checkpoint, owner.counter(), owner.requireTasks, read);
         await runtime.commit(async tx => {
+          await settle?.(tx);
           const subject = await read(tx);
           if (evidence) await settleCounterIn(tx, evidence, subject, runtime.now());
           if (!subject) return retired;
@@ -201,11 +213,13 @@ export function installCodingSupervisor(registry: Registry, binding?: {
     },
     abort: async (task, runtime, context) => {
       await runtime.commit(async tx => {
-        bound().requireTasks();
+        const tasks = bound().requireTasks();
         const assignment = await currentIn(tx, task);
         if (assignment) {
+          const parent = await parentIn(tx, tasks, assignment, task.conversationId);
           assignment.route = { type: "aborted", previousTaskId: task.id };
           assignment.desired = "drain";
+          reconcileDecisions(parent, assignment, runtime.now());
         }
         return { status: "terminal", outcome: { status: "aborted" } };
       }, context);

@@ -20,6 +20,7 @@ import { validRequest, validEvent, validApnsConfig, errorEvent, invalidHostReply
 import { nativeConversationId, TaskError, type TaskStore, type ActorExecution, type HostCall } from "./tasks.js";
 import { TaskBudgetController } from "./task_budget.js";
 import { CodingAuthority } from "./coding/authority.js";
+import { CodingIntake } from "./coding/intake.js";
 import { readTaskGraph, watchTaskGraph } from "./task-graph.js";
 import { HistoryStore } from "./history.js";
 import { HistoryImports } from "./importer.js";
@@ -64,6 +65,8 @@ import { effectGate, exitFenced, openReplicatedOwnership, type Ownership } from 
 // Defense-in-depth: never let the runtime or any child it spawns (MCP servers,
 // browser scripts, codemode workers) inherit a terminal's OSC 7577 token.
 delete process.env.OSC7577_TOKEN;
+const codingStartup = process.env.AGENT_CODING_INTAKE;
+delete process.env.AGENT_CODING_INTAKE;
 
 function notificationConfig(): ApnsConfig | undefined {
   const saved = process.env.AGENT_APNS_CONFIG;
@@ -201,7 +204,7 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
   return hostRequests.call(backgroundOwner, command, signal);
 }
 
-type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; taskBudget: TaskBudgetController; sidechats: SidechatStore; resources: ResourceStore; notifications: Notifications;
+type Application = TriageApplication & { coding: CodingIntake; stopInputDelivery(): void; harness: Harness; tasks: TaskStore; taskBudget: TaskBudgetController; sidechats: SidechatStore; resources: ResourceStore; notifications: Notifications;
   histories: HistoryStore; catalog: ConversationCatalog; attachments: AttachmentStore; feedback: FeedbackStore; repairs: FeedbackDispatcher; background: BackgroundScheduler;
   telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; discovery: ToolDiscovery; serviceExecution: ActorExecution; goals: GoalStore; rexTools: RexTools | undefined };
 async function openApplication(): Promise<Application> {
@@ -209,7 +212,7 @@ async function openApplication(): Promise<Application> {
   const registry = createRegistry();
   inference.register(registry);
   const telemetry = await DiagnosticsTelemetry.open(state);
-  const { harness, tasks } = await startup.run("harness_recovery", () => CodingAuthority.open(state, storage, {
+  const { harness, tasks, authority } = await startup.run("harness_recovery", () => CodingAuthority.open(state, storage, {
     models, registry, identity: { attribution: null }, telemetry: telemetry.context,
     settings: { steeringMode: "all", followUpMode: "one-at-a-time" },
   }, inference, waitForBackground)).catch(async (error: unknown) => { await telemetry.close(); throw error; });
@@ -232,7 +235,8 @@ async function openApplication(): Promise<Application> {
   const imports = new HistoryImports(harness, histories, files);
   const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"), sidechats);
   const feedback = new FeedbackStore(files, tasks);
-  const repairs = new FeedbackDispatcher(feedback, tasks, environment);
+  const coding = await CodingIntake.install(tasks, authority, codingStartup === undefined ? undefined : JSON.parse(codingStartup), feedback);
+  const repairs = new FeedbackDispatcher(feedback, tasks, environment, coding);
   const executions = new Executions();
   await executions.prepareRecovery(harness);
   const sources = new SourceJournal(harness, tasks, executions);
@@ -275,7 +279,7 @@ async function openApplication(): Promise<Application> {
     // still need its terminal receipts, exactly once per commit.
     if (!mirroredToObservers) publishToObservers(conversationId, event);
   });
-  const core = { stopInputDelivery, harness, tasks, taskBudget, sidechats, environment, executions, sources, resources, histories, catalog, imports, retrieval, attachments, feedback, repairs, notifications, telemetry };
+  const core = { stopInputDelivery, harness, tasks, coding, taskBudget, sidechats, environment, executions, sources, resources, histories, catalog, imports, retrieval, attachments, feedback, repairs, notifications, telemetry };
   const background = new BackgroundScheduler(harness, registry, tasks, {
     ready: waitForBackground,
     async plan(cadence, after, now, signal) {
@@ -295,7 +299,7 @@ async function openApplication(): Promise<Application> {
         signal.throwIfAborted();
         if (result.type !== "background" || result.response.type !== "sources") throw new TaskError("Background source coverage could not be read");
         for (const read of result.response.reads) {
-          signal.throwIfAborted(); await sources.admit(read.batch, read.expected_checkpoint);
+          signal.throwIfAborted(); await sources.admitPoll(read.batch, read.expected_checkpoint, coding.source(read.batch.source));
         }
         signal.throwIfAborted(); await sources.retire(result.response.retired);
         cursor = result.response.cursor;
@@ -318,6 +322,7 @@ async function openApplication(): Promise<Application> {
     async indexHistory(signal) {
       signal.throwIfAborted(); await retrieval.sync((command) => backgroundCall(command, signal), false, signal);
     },
+    ...(coding.hasHolds ? { codingJob: occurrence => coding.job(occurrence) } : {}),
     jobActor: (job) => openJobActor(job, tasks),
     async runJob(occurrence, signal, actor) { await runScheduled(occurrence, signal, { session: harness, tasks, sources, sidechats }, actor); },
   });
@@ -471,6 +476,10 @@ function observeTaskGraph(
   );
 }
 
+async function requireOrdinaryInput(inputId: string) {
+  if ((await app()).coding.reservedInput(inputId)) throw new TaskError("This request requires coding admission");
+}
+
 function submitInput(id: number, input: TurnInput, responseId = id): Promise<void> {
   if (!activeCommands.has(id) || ending.has(id)) {
     emit(responseId, { type: "input_rejected", input_id: input.input_id, message: "The turn ended before admission; retry this input." });
@@ -482,6 +491,7 @@ function submitInput(id: number, input: TurnInput, responseId = id): Promise<voi
   const operation = (async () => {
     validateInput(input.input, input.attachments);
     if (turn !== undefined && !await turn.ready) throw new TaskError("The turn could not start; this input was not accepted");
+    await requireOrdinaryInput(input.input_id);
     const stopping = interrupts.get(id); await stopping;
     if (worker !== undefined) {
       if (worker.controller.signal.aborted) throw new TaskError("This worker is detaching");
@@ -540,6 +550,7 @@ async function runConversationTurn(options: {
     if (interrupted.has(id)) { emit(id, { type: "interrupted" }); return; }
     publishToObservers(conversationId, { type: "conversation_state", working: true });
     if (command.model !== null) await inference.preflight(command.model);
+    if (command.input_id !== undefined) await requireOrdinaryInput(command.input_id);
     const application = await app();
     const { harness, tasks, sidechats, environment, executions, toolsets } = application;
     const conversation = kind === "main"
@@ -760,6 +771,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
   if (initial.type === "chat") activeTurns.set(id, conversationTurn(ROOT_CONVERSATION_ID.toString(), "main"));
   if (initial.type === "run_task") workers.set(id, { command: initial, controller: new AbortController() });
   try {
+    if (initial.type !== "chat" && "input_id" in initial && initial.input_id !== undefined) await requireOrdinaryInput(initial.input_id);
     if (effective.type === "conversation_input") {
       if (effective.conversation_id === ROOT_CONVERSATION_ID.toString()) {
         effective = { type: "main_input", ...(effective.origin === undefined ? {} : { origin: effective.origin }), input_id: effective.input_id, input: effective.input, mode: effective.mode,
@@ -796,6 +808,11 @@ async function handle(request: RuntimeRequest): Promise<void> {
     }
     const command = effective;
     switch (command.type) {
+      case "authorized_coding": {
+        const result = await (await app()).coding.run(command.caller, command.command);
+        emit(id, { type: "coding_result", result });
+        break;
+      }
       case "attachment": emit(id, { type: "attachment", response: await (await app()).attachments.request(command.request) }); break;
       case "run_background": {
         if (backgroundOwner !== undefined) throw new TaskError("The coordinator already owns background execution");
@@ -1196,7 +1213,9 @@ async function handle(request: RuntimeRequest): Promise<void> {
       }
       case "source_states": emit(id, { type: "sources", sources: await (await app()).sources.states() }); break;
       case "ingest_source": {
-        const result = await (await app()).sources.admit(command.batch, command.expected_checkpoint);
+        const { coding, sources } = await app();
+        if (coding.source(command.batch.source)) throw new TaskError("This account requires an authenticated source read");
+        const result = await sources.admit(command.batch, command.expected_checkpoint);
         emit(id, { type: "source_admitted", ...result });
         break;
       }
@@ -1366,6 +1385,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       if (stopping === undefined) emit(id, { type: "interrupted" });
       else await stopping.catch(() => failure(id, "internal", "Interruption could not be confirmed; inspect current work"));
     }
+    else if (initial.type === "authorized_coding") failure(id, "invalid_request", "Coding request refused");
     else if (error instanceof TaskError || error instanceof ModelError || error instanceof EnvironmentError || error instanceof AttachmentError || error instanceof NotificationError || error instanceof TranscriptAnnotationError) failure(id, "invalid_request", error.message);
     else emit(id, errorEvent(error));
   } finally {
@@ -1467,6 +1487,7 @@ try {
         inputControls.set(request.id, operations);
         const operation = (async () => {
           if (worker.controller.signal.aborted) throw new TaskError("This worker is detaching");
+          await requireOrdinaryInput(input_id);
           await (await app()).tasks.input(worker.command, input, input_id, undefined, attachments);
         })().catch((error: unknown) => {
           emit(request.id, { type: "input_rejected", input_id,

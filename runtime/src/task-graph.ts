@@ -10,6 +10,7 @@ import type { TaskGraphSidechat } from "./generated/TaskGraphSidechat.js";
 import type { TaskGraphSnapshot } from "./generated/TaskGraphSnapshot.js";
 import type { TaskGraphState } from "./generated/TaskGraphState.js";
 import { buildActiveWork, OWNER_WAIT_STALE_AFTER_MS } from "./active-work.js";
+import { readCodingWork, type CodingAccess } from "./coding/decisions.js";
 import { codingKind } from "./coding/records.js";
 import { firstMeaningfulLine, piToolPresentation, toolPresentationSummary } from "./message-presentation.js";
 import type { SidechatStore } from "./sidechats.js";
@@ -204,7 +205,7 @@ function projectGraph(graph: TaskGraphSnapshot, version: number | undefined): Ta
   };
 }
 
-async function taskGraphFrame(tasks: TaskStore, sidechats?: SidechatStore) {
+async function graphFrame(tasks: TaskStore, sidechats?: SidechatStore, version?: number, access?: CodingAccess) {
   const live = await liveFrame(tasks);
   const listed = shallowestFirst(live, TASK_GRAPH_NODE_LIMIT);
   const [liveDocs, inspected, { actors, sidechatActors }, records] = await Promise.all([
@@ -230,6 +231,7 @@ async function taskGraphFrame(tasks: TaskStore, sidechats?: SidechatStore) {
     };
   });
 
+  const coding = access ? await readCodingWork(tasks, access) : [];
   const snapshot: TaskGraphSnapshot = {
     nodes,
     conversations: [...actors].sort(([left], [right]) => Number(left) - Number(right))
@@ -238,28 +240,27 @@ async function taskGraphFrame(tasks: TaskStore, sidechats?: SidechatStore) {
         return { conversation_id, actor, ...(sidechat === undefined ? {} : { sidechat }) };
       }),
     omitted: live.length - listed.length,
-    work: buildActiveWork(nodes, records, actors, sidechatActors),
+    work: buildActiveWork(nodes, records, actors, sidechatActors, Date.now(), coding),
   };
-  return { snapshot, records };
-}
-
-export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore, version?: number): Promise<TaskGraphSnapshot> {
-  const { snapshot } = await taskGraphFrame(tasks, sidechats);
-  return projectGraph(snapshot, version);
+  return { graph: projectGraph(snapshot, version), coding, records, snapshot };
 }
 
 /** Pair each visible wait with the full summary from the same read, not a later task revision. */
 export async function readOwnerWaits(tasks: TaskStore) {
-  const { snapshot, records } = await taskGraphFrame(tasks);
+  const { snapshot, records } = await graphFrame(tasks);
   const summaries = new Map(records.map((task) => [task.id, task.summary]));
   return snapshot.work.flatMap((row) => row.owner_wait === undefined || row.task_id === undefined ? [] : [{
     task_id: row.task_id, title: row.title, summary: summaries.get(row.task_id), ...row.owner_wait,
   }]);
 }
 
-function shownToWatchers(graph: TaskGraphSnapshot): string {
-  const coding = graph.nodes.filter(node => node.kind.type === "other" && node.kind.name === codingKind);
-  return JSON.stringify([graph.work, graph.omitted, graph.omitted_work, coding]);
+export async function readTaskGraph(tasks: TaskStore, sidechats?: SidechatStore, version?: number, access?: CodingAccess): Promise<TaskGraphSnapshot> {
+  return (await graphFrame(tasks, sidechats, version, access)).graph;
+}
+
+function shownToWatchers({ graph, coding }: Awaited<ReturnType<typeof graphFrame>>): string {
+  const supervisors = graph.nodes.filter(node => node.kind.type === "other" && node.kind.name === codingKind);
+  return JSON.stringify([graph.work, graph.omitted, graph.omitted_work, supervisors, coding]);
 }
 
 export async function watchTaskGraph(
@@ -268,21 +269,22 @@ export async function watchTaskGraph(
   failed: (error: unknown) => void,
   sidechats?: SidechatStore,
   version?: number,
+  access?: CodingAccess,
 ): Promise<() => Promise<void>> {
   let expiry: NodeJS.Timeout | undefined;
   let refresh: (() => void) | undefined;
   return watchDerived({
     async read() {
-      const graph = await readTaskGraph(tasks, sidechats, version);
+      const frame = await graphFrame(tasks, sidechats, version, access);
       clearTimeout(expiry);
       let next = Infinity;
-      for (const { owner_wait } of graph.work) {
+      for (const { owner_wait } of frame.graph.work) {
         if (owner_wait !== undefined && !owner_wait.stale) next = Math.min(next, owner_wait.since + OWNER_WAIT_STALE_AFTER_MS);
       }
       if (refresh !== undefined && Number.isFinite(next)) {
         expiry = setTimeout(refresh, Math.min(OWNER_WAIT_STALE_AFTER_MS, Math.max(1, next - Date.now())));
       }
-      return graph;
+      return frame;
     },
     identity: shownToWatchers,
     subscribe: async (schedule) => {
@@ -316,7 +318,7 @@ export async function watchTaskGraph(
         graphObs.detach();
       };
     },
-    emit,
+    emit: ({ graph }) => emit(graph),
     failed,
   });
 }

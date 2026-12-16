@@ -14,6 +14,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 pub mod coding;
+pub mod coding_client;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -411,6 +412,13 @@ pub struct RuntimeRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeCommand {
+    Coding {
+        command: coding_client::CodingCommand,
+    },
+    AuthorizedCoding {
+        caller: coding_client::CodingCaller,
+        command: coding_client::CodingCommand,
+    },
     ConversationUsage {
         conversation_id: String,
     },
@@ -1973,6 +1981,9 @@ pub struct RuntimeEvent {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEventKind {
+    CodingResult {
+        result: coding_client::CodingResult,
+    },
     ConversationUsage {
         usage: ConversationUsage,
     },

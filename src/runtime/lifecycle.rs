@@ -14,6 +14,7 @@ pub enum View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestLifecycle {
     Once,
+    Coding,
     Login,
     Chat,
     Worker { interactive: bool },
@@ -42,7 +43,9 @@ impl RequestLifecycle {
             RuntimeCommand::ConfigureCoordinator { .. }
             | RuntimeCommand::RegisterNode { .. }
             | RuntimeCommand::SetConnectedNodes { .. } => Self::Coordinator,
-            RuntimeCommand::OAuthCallback { .. }
+            RuntimeCommand::Coding { .. }
+            | RuntimeCommand::AuthorizedCoding { .. }
+            | RuntimeCommand::OAuthCallback { .. }
             | RuntimeCommand::WorkerInput { .. }
             | RuntimeCommand::SubmitInput { .. }
             | RuntimeCommand::DetachWorker
@@ -148,7 +151,7 @@ impl RequestLifecycle {
     }
 
     pub fn owns_host_effects(self) -> bool {
-        !self.is_worker()
+        !matches!(self, Self::Worker { .. } | Self::Coding)
     }
 
     pub fn serves_client_history(self, command: &HostCommand) -> bool {
@@ -157,6 +160,9 @@ impl RequestLifecycle {
 
     /// Release a connection's attachment once, without revoking admitted work.
     pub fn detach(&mut self) -> Option<RuntimeCommand> {
+        if *self == Self::Coding {
+            return None;
+        }
         std::mem::replace(self, Self::Detached).disconnect_command()
     }
 

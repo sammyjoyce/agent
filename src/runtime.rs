@@ -23,6 +23,7 @@ use tokio::{
     time::timeout,
 };
 
+mod coding;
 pub(crate) mod diagnostics;
 pub(crate) mod effects;
 pub mod lifecycle;
@@ -127,6 +128,7 @@ pub struct Runtime {
     service_diagnostics: Mutex<Diagnostics>,
     stopping: watch::Sender<bool>,
     coordinator_id: CoordinatorId,
+    coding_lane: uuid::Uuid,
     owner_epoch: Option<crate::failover::OwnerEpoch>,
     restore_held: bool,
     /// Shared with the actor. The state directory stays locked until the
@@ -172,7 +174,7 @@ struct Pending {
 
 impl Runtime {
     pub fn start(script: &Path, claim: OwnerClaim) -> Result<Self> {
-        Self::start_with_notifications(script, claim, None, StartRecord::BestEffort, None)
+        Self::start_with_notifications(script, claim, None, StartRecord::BestEffort, None, None)
     }
 
     pub(crate) fn start_with_notifications(
@@ -181,6 +183,7 @@ impl Runtime {
         apns: Option<&crate::notifications::ApnsConfig>,
         start_record: StartRecord,
         rex_sdk_server: Option<&str>,
+        intake: Option<&crate::protocol::coding_storage::CodingPolicy>,
     ) -> Result<Self> {
         ensure!(
             script.is_file(),
@@ -218,6 +221,23 @@ impl Runtime {
             .kill_on_drop(true);
         // This is a local child bootstrap, never a public command or shared
         // setting. Workers and ad-hoc runtimes must not inherit this capability.
+        let coding_lane = uuid::Uuid::new_v4();
+        command.env_remove("AGENT_CODING_INTAKE");
+        if let Some(policy) = intake.filter(|_| !restore_held) {
+            ensure!(
+                policy.coordinator == coordinator_id.to_string(),
+                "Wrong coding coordinator"
+            );
+            let lane = coding_lane.to_string();
+            let startup = crate::protocol::coding_storage::CodingStartup {
+                epoch: owner_epoch.map_or_else(|| lane.clone(), |epoch| epoch.get().to_string()),
+                lane,
+                policy: policy.clone(),
+            };
+            let bytes = serde_json::to_string(&startup)?;
+            ensure!(bytes.len() <= 64 * 1024, "Coding policy exceeds 64 KiB");
+            command.env("AGENT_CODING_INTAKE", bytes);
+        }
         command.env_remove("AGENT_APNS_CONFIG");
         if let Some(config) = apns.filter(|_| !restore_held) {
             config.validate()?;
@@ -296,6 +316,7 @@ impl Runtime {
             service_diagnostics,
             stopping: quiescing,
             coordinator_id,
+            coding_lane,
             owner_epoch,
             restore_held,
             claim: held,
@@ -328,6 +349,14 @@ impl Runtime {
     pub async fn request(&self, command: RuntimeCommand) -> Result<RuntimeCall> {
         let lifecycle = RequestLifecycle::for_command(&command)
             .context("Transport control commands do not create Pi requests")?;
+        self.admit(command, lifecycle).await
+    }
+
+    async fn admit(
+        &self,
+        command: RuntimeCommand,
+        lifecycle: RequestLifecycle,
+    ) -> Result<RuntimeCall> {
         ensure!(
             !*self.stopping.borrow() || lifecycle.is_service_owned(),
             "The coordinator is shutting down"
@@ -696,7 +725,10 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                         };
                         format!("Pi returned {event} for unknown request ID {}", frame.id)
                     })?;
-                    if matches!(frame.event, RuntimeEventKind::Notice { .. }) {
+                    if matches!(frame.event, RuntimeEventKind::CodingResult { .. }) && call.lifecycle != RequestLifecycle::Coding {
+                        continue;
+                    }
+                    if matches!(frame.event, RuntimeEventKind::Notice { .. }) && call.lifecycle != RequestLifecycle::Coding {
                         let _ = notices.send(RuntimeNotice { request_id: frame.id, event: frame.event.clone() });
                     }
                     if let RuntimeEventKind::HostCall { call_id, command } = &frame.event {
@@ -875,6 +907,7 @@ setInterval(()=>{},1000);
                 crate::runtime::OwnerClaim::acquire(state.path(), &script, None).unwrap(),
                 Some(&apns),
                 crate::runtime::StartRecord::BestEffort,
+                None,
                 None,
             )
             .unwrap();
@@ -1644,6 +1677,7 @@ createInterface({input:process.stdin}).on('line',line=>{
             OwnerClaim::acquire(state.path(), &script, None).unwrap(),
             None,
             StartRecord::RequiredByDreams,
+            None,
             None,
         ) else {
             panic!("A runtime whose log cannot record its start must not serve");

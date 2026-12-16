@@ -94,6 +94,9 @@ pub struct ClientConfig {
     /// Absent preserves ordinary registrations and disables all managed reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_policy: Option<NodePolicy>,
+    /// Private admission pins for this coordinator only. Never forwarded to workers.
+    #[serde(default, skip_serializing)]
+    pub coding_intake: Option<crate::protocol::coding_storage::CodingPolicy>,
     /// Local Chrome connection settings never travel to another host.
     pub browser: Option<crate::browser::BrowserConfig>,
     /// APNs credentials are coordinator-local and never announced to workers.
@@ -212,6 +215,7 @@ impl Default for ClientConfig {
             trusted_user_ids: Vec::new(),
             node_name: None,
             node_policy: None,
+            coding_intake: None,
             browser: None,
             apns: None,
             failover: None,

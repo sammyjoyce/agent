@@ -30,7 +30,7 @@ export const factBytes = 64 * 1024;
 const documentBytes = 256 * 1024;
 
 export function parseCoding<K extends keyof CodingStorage>(kind: K, value: unknown): CodingStorage[K] {
-  if (!validCoding(kind, value) || ("version" in value && value.version !== 1)) {
+  if (!validCoding(kind, value) || (kind !== "offer" && "version" in value && value.version !== 1)) {
     throw new CodingError(`Unsupported or malformed coding ${kind}`);
   }
   const json = JSON.stringify(value, (key, field: unknown) => {
@@ -41,7 +41,8 @@ export function parseCoding<K extends keyof CodingStorage>(kind: K, value: unkno
     }
     return field;
   });
-  if (Buffer.byteLength(json) > documentBytes) throw new CodingError(`Oversized coding ${kind}`);
+  const limit = kind === "offer" ? 4096 : kind === "audience" || kind === "reply" || kind === "control" ? 1024 : documentBytes;
+  if (Buffer.byteLength(json) > limit) throw new CodingError(`Oversized coding ${kind}`);
   return value;
 }
 

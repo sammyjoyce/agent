@@ -21,12 +21,14 @@ import type { TaskInputReceipt } from "./generated/TaskInputReceipt.js";
 import type { TaskState } from "./generated/TaskState.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { CodingParent } from "./generated/CodingParent.js";
-import { parseCoding } from "./coding/records.js";
 import type { TaskDismissal } from "./generated/TaskDismissal.js";
 import type { TaskDismissalActor } from "./generated/TaskDismissalActor.js";
 import type { OwnerWaitRef } from "./generated/OwnerWaitRef.js";
 import type { OwnerWaitDismissalOutcome } from "./generated/OwnerWaitDismissalOutcome.js";
 import type { OwnerWaitDismissalResult } from "./generated/OwnerWaitDismissalResult.js";
+import type { CodingAuthority } from "./coding/authority.js";
+import { LegacyGate, type LegacyResolver, type NativeTarget } from "./coding/legacy.js";
+import { CodingError, parseCoding } from "./coding/records.js";
 import type { JobRunReceipt } from "./generated/JobRunReceipt.js";
 import { TASK_SUMMARY_MAX_UTF16_UNITS } from "./generated/task-limits.js";
 import { noticeContextModel, placeNoticeContext } from "./notice_context.js";
@@ -353,6 +355,7 @@ function paneWithoutWorker(presence: WorkerPresence | undefined): boolean {
 /** Application metadata lives on Pi's commit line, beside its conversations. */
 export class TaskStore {
   private readonly recordsStore = new PartitionedRecords<StoredTask>("agent.task");
+  private readonly legacy = new LegacyGate(this);
   private readonly running = new Map<string, TaskActor>();
   /** Turns a Stop ended, as opposed to a pause, which aborts the same signal but keeps the actor's inputs. */
   private readonly stoppedTurns = new WeakSet<AbortController>();
@@ -374,6 +377,7 @@ export class TaskStore {
   private observerReleaseAfter = OBSERVER_RELEASE_AFTER_MS;
   constructor(readonly session: Harness, readonly inference = new ConversationModels()) { inference.bind(session); }
   async prepare(): Promise<void> {
+    await this.legacy.prepare();
     await this.recordsStore.prepare(this.session, async () => (await this.session.snapshot(Tasks, BACKGROUND_CONTEXT))?.tasks ?? [], task => task.id,
       (tx, task) => this.indexTaskIn(tx, task));
     await this.outcomes?.prepare?.();
@@ -407,6 +411,7 @@ export class TaskStore {
     if (legacy === undefined) return undefined;
     const { value: copied } = await this.recordsStore.insertIn(tx, id, legacy); await this.indexTaskIn(tx, copied); return copied;
   }
+  useLegacyPolicy(authority: CodingAuthority, resolve: LegacyResolver): void { this.legacy.install(authority, resolve); }
   useEnvironment(environment: CoordinatorEnvironment): void { this.environment = environment; }
   useHistory(history: HistoryStore): void { this.histories = history; }
   useSidechats(sidechats: SidechatStore): void { this.sidechats = sidechats; }
@@ -494,6 +499,8 @@ export class TaskStore {
       const placement = await this.placement(task, ref, mode);
       if (placement.type === "unplaced" || placement.type === "host_offline") return { state: placement.type, reason: placement.reason };
       if (!await this.hasAdmittedWork(task, ref)) return { state: "no_work" };
+      if (placement.type === "placed") await this.workerPermit(ref, placement.host,
+        this.actor(task, ref.agent_id).worker.state === "unassigned" ? "reserve" : "check");
       if (this.running.has(key)) continue;
       const actor = this.claim(ref, mode, execution, { conversation_id: this.actor(task, ref.agent_id).conversation_id, call: execution.call,
         ...(placement.type === "placed" ? { host: placement.host } : {}) });
@@ -1052,6 +1059,30 @@ export class TaskStore {
     if (saved === undefined) throw new TaskError("Unknown task");
     if (only === "native") requireNative(saved);
     return this.savedTask(saved);
+  }
+  async nativePermitIn(tx: Tx, target: NativeTarget, action: "reserve" | "check"): Promise<string> {
+    const task = await this.taskIn(tx, target.task_id);
+    if (!task) throw new TaskError("Unknown task");
+    requireNative(task);
+    if (task.coding && target.type === "worktree") throw new TaskError("A coding parent cannot acquire a native worktree");
+    return this.legacy.authorizeIn(tx, target, action, task.coding !== undefined);
+  }
+  async verifyNative(target: NativeTarget, expected: string, allocationId?: string): Promise<void> {
+    if (!this.legacy.active && expected === "general") return;
+    const permit = await this.session.commit(async tx => {
+      if (target.type === "worker" && allocationId !== undefined) {
+        const task = await this.taskIn(tx, target.task_id);
+        const worker = task && this.actor(task, target.agent_id).worker;
+        if (!worker || (worker.state !== "allocating" && worker.state !== "resuming") || worker.allocation_id !== allocationId ||
+            worker.host.host_id !== target.host_id || worker.host.cwd !== target.cwd) throw new TaskError("Worker launch is stale");
+      }
+      return this.nativePermitIn(tx, target, "check");
+    }, BACKGROUND_CONTEXT);
+    if (permit !== expected) throw new CodingError("Native launch authorization changed");
+  }
+  async isCodingOnlyIn(tx: Tx, id: string): Promise<boolean> {
+    const task = await this.taskIn(tx, id);
+    return task !== undefined && codingOnly(task);
   }
   /** Private parent draft. Unlike findIn, this must never cross the client boundary. */
   async codingIn(tx: Tx, id: string): Promise<{ conversationId: ConversationId; parent: CodingParent } | undefined> {
@@ -1622,13 +1653,14 @@ export class TaskStore {
   }
   private async presentAgentPane(taskId: string, agentId: string, call: HostCall): Promise<TaskRecord> {
     const key = this.actorKey(taskId, agentId);
-    let task = await this.get(taskId);
+    let task = await this.get(taskId, "native");
     let existing = this.actor(task, agentId);
     if ("binding" in existing.worker) {
       if (this.resuming.has(key)) throw new TaskError("An agent resume is already in progress; its pending input is retained");
       this.resuming.add(key);
       try {
         let previous = { ...existing.worker, host: await this.workerHost(taskId, agentId) };
+        const resume = await this.workerCall({ task_id: taskId, agent_id: agentId }, previous.host, "check", call);
         let presence = await this.inspect(previous.binding, call), reopened = false;
         if (presence?.state === "missing_session") {
           // A child read cannot own its parent's folder transition. Claim the
@@ -1677,7 +1709,7 @@ export class TaskStore {
             return { result: { type: "pending" }, reason: "Resuming the confirmed exited agent in its existing task session" };
           }, agentId);
           let result: HostResult;
-          try { result = await call({ type: "resume_agent_worker", host: previous.host, binding: previous.binding,
+          try { result = await resume({ type: "resume_agent_worker", host: previous.host, binding: previous.binding,
             task_id: taskId, agent_id: agentId, allocation_id: previous.allocation_id }); }
           catch { result = { type: "creation_uncertain", session_id: previous.binding.session_id }; }
           task = await this.allocation(taskId, "resume", (saved) => {
@@ -1697,6 +1729,7 @@ export class TaskStore {
     if (existing.worker.state !== "unassigned") throw new TaskError("Agent allocation needs reconciliation; its pending input is retained");
     if (task.worker.state !== "bound") throw new TaskError("A bound task worker must own the agent's Rex session");
     const parent = { ...task.worker, host: await this.workerHost(taskId) };
+    const spawn = await this.workerCall({ task_id: taskId, agent_id: agentId }, parent.host, "reserve", call);
     const allocation_id = randomUUID();
     let title = "";
     await this.update(taskId, (saved) => {
@@ -1705,7 +1738,7 @@ export class TaskStore {
       agent.worker = { state: "allocating", allocation_id, host: parent.host }; title = agent.title;
     });
     let result: HostResult;
-    try { result = await call({ type: "spawn_subagent", host: parent.host, parent: parent.binding,
+    try { result = await spawn({ type: "spawn_subagent", host: parent.host, parent: parent.binding,
       task_id: taskId, agent_id: agentId, allocation_id, title }); }
     catch { result = { type: "creation_uncertain", session_id: parent.binding.session_id }; }
     const updated = await this.update(taskId, (saved) => {
@@ -1928,13 +1961,34 @@ export class TaskStore {
       throw new TaskError("Worker allocation changed; its late creation result was ignored");
     }
   }
+  private async workerPermit(ref: ActorRef, host: WorkerHost, action: "reserve" | "check") {
+    const target = { type: "worker", task_id: ref.task_id, ...(ref.agent_id === undefined ? {} : { agent_id: ref.agent_id }),
+      host_id: host.host_id, cwd: host.cwd } as const;
+    const permit = this.legacy.active ? await this.session.commit(tx => this.nativePermitIn(tx, target, action), BACKGROUND_CONTEXT) : "general";
+    return { target, permit };
+  }
+  private async workerCall(ref: ActorRef, host: WorkerHost, action: "reserve" | "check", call: HostCall): Promise<HostCall> {
+    const { target, permit } = await this.workerPermit(ref, host, action);
+    return async command => {
+      if (!("allocation_id" in command)) return call(command);
+      try {
+        await this.verifyNative(target, permit, command.allocation_id);
+      } catch (error) {
+        if (!(error instanceof CodingError || error instanceof TaskError)) throw error;
+        // A lost fence is a local refusal, not an unanswered creation or resume.
+        return command.type === "resume_worker" || command.type === "resume_agent_worker"
+          ? { type: "failed", delivery: "not_started", message: error.message } : { type: "not_started", message: error.message };
+      }
+      return call(command);
+    };
+  }
   async dispatch(id: string, host: WorkerHost, call: HostCall, origin?: WorkerRef): Promise<TaskRecord> {
     await this.get(id, "native");
     await this.resources?.attach(id);
-    return this.ownThenPresent({ task_id: id }, () => this.presentPane(id, host, call, origin));
+    return this.ownThenPresent({ task_id: id }, () => this.presentPane(id, { ...host }, call, origin));
   }
   private async presentPane(id: string, host: WorkerHost, call: HostCall, origin?: WorkerRef): Promise<TaskRecord> {
-    let current = await this.get(id);
+    let current = await this.get(id, "native");
     if (current.worker.state === "allocating" || current.worker.state === "uncertain") {
       throw new TaskError("Worker allocation needs reconciliation; no duplicate session was created");
     }
@@ -1943,6 +1997,7 @@ export class TaskStore {
       const previous = current.worker;
       this.resuming.add(id);
       try {
+        await this.workerPermit({ task_id: id }, previous.host, "check");
         const presence = await this.inspect(previous.binding, call);
         if (presence?.state === "missing_session") return await this.reopen(id, previous, call);
         const stopped = paneWithoutWorker(presence);
@@ -1968,6 +2023,7 @@ export class TaskStore {
         : current.worker.binding.host_id === host.host_id;
       if (!sameHost) throw new TaskError("Continue this task on its owning host");
       const previous = { ...current.worker, host: await this.workerHost(id) };
+      const resume = await this.workerCall({ task_id: id }, previous.host, "check", call);
       if (this.resuming.has(id)) throw new TaskError("A worker resume is already in progress; its session is retained");
       this.resuming.add(id);
       try {
@@ -1978,7 +2034,7 @@ export class TaskStore {
           return { result: { type: "pending" }, reason: "Resuming the existing session without discarding its binding" };
         });
         let result: HostResult;
-        try { result = await call({ type: "resume_worker", host: previous.host, allocation_id: previous.allocation_id,
+        try { result = await resume({ type: "resume_worker", host: previous.host, allocation_id: previous.allocation_id,
           binding: previous.binding, task_id: id }); }
         catch { result = { type: "creation_uncertain", session_id: previous.binding.session_id }; }
         const resumed = await this.allocation(id, "resume", (task) => {
@@ -1995,6 +2051,7 @@ export class TaskStore {
         });
         if (resumed.worker.state !== "bound") throw new TaskError("Worker resume needs reconciliation; its known session and pending input are retained");
         if (result.type === "failed") {
+          await this.workerPermit({ task_id: id }, previous.host, "check");
           const presence = await this.inspect(previous.binding, call);
           if (presence?.state === "missing_session") return await this.reopen(id, previous, call);
           throw new TaskError("Worker resume failed; its known session and pending input are retained for retry");
@@ -2004,6 +2061,7 @@ export class TaskStore {
       } finally { this.resuming.delete(id); }
     }
     host = await this.environment?.deployment(host, undefined, current.model) ?? host;
+    call = await this.workerCall({ task_id: id }, host, "reserve", call);
     const allocation_id = randomUUID();
     await this.allocation(id, "create", (task) => {
       if (task.worker.state !== "unassigned") throw new TaskError("A worker allocation already owns this task");
@@ -2064,6 +2122,7 @@ export class TaskStore {
   }
   private async reopen(id: string, previous: Extract<WorkerState, { state: "bound" | "resuming" | "resume_uncertain" }>, call: HostCall): Promise<TaskRecord> {
     const host = await this.workerHost(id);
+    call = await this.workerCall({ task_id: id }, host, "check", call);
     await this.workspaceTurn(host, () => this.retireMissingWorkspace(host, previous.binding, call, { id, previous }));
     const refreshed = await this.get(id);
     const retired = refreshed.worker.state === "unassigned";
@@ -2339,6 +2398,7 @@ export class TaskStore {
     return this.session.commit(async (tx) => {
       const saved = await this.taskIn(tx, input.task_id);
       if (saved === undefined) throw new TaskError("Unknown task");
+      requireNative(saved);
       // The saved record is a draft that settles with this commit, so the decision is made on a copy that outlives it.
       const decided = this.savedTask(JSON.parse(JSON.stringify(saved)) as TaskRecord);
       const worker = this.actor(decided, input.agent_id).worker;
@@ -2441,13 +2501,17 @@ export class TaskStore {
     const ref: ActorRef = { task_id: input.task_id, ...(input.agent_id === undefined ? {} : { agent_id: input.agent_id }) };
     const key = this.actorKey(ref.task_id, ref.agent_id);
     if (observer === undefined && (this.running.get(key)?.phase ?? "closing") !== "closing") throw new TaskError("This task already has an attached worker");
-    this.requireSchedulerAdmission(await this.get(input.task_id, "native"));
+    const initial = await this.get(input.task_id, "native");
+    this.requireSchedulerAdmission(initial);
+    const recorded = this.actor(initial, input.agent_id).worker;
+    if (recorded.state !== "unassigned") await this.workerPermit(ref, recorded.host, "check");
     const confirmed = await this.confirmBinding(input, call);
     let task = confirmed.task, worker: Extract<WorkerState, { state: "bound" | "resuming" }> = confirmed.worker;
     const attached: ActorObserver | undefined = observer === undefined ? undefined
       : { session: observer, interactive: input.interactive === true, held: [], attachedAt: Date.now(), lifetime: { state: "attached" },
         released: new AbortController() };
     for (;;) {
+      await this.workerPermit(ref, worker.host, "check");
       let actor = this.running.get(key);
       if (actor?.phase === "closing") {
         await actor.exit.catch(() => {});
@@ -2598,7 +2662,7 @@ export class TaskStore {
     // so only this still shows a Stop that landed before the selected input reached Pi.
     let turnInHand: AbortController | undefined = active.turn.controller;
     try {
-      let task = await this.get(input.task_id);
+      let task = await this.get(input.task_id, "native");
       let actor = this.actor(task, input.agent_id);
       const confined = this.confinement(task);
       if (confined !== undefined && (active.mode !== "job" || input.agent_id !== undefined)) throw new TaskError(CONFINED_ACTOR_ONLY);
@@ -2613,6 +2677,7 @@ export class TaskStore {
       if (active.mode === "job") active.conversation = conversation;
       if (isAbortedJob(active)) throw new TaskError("Background execution stopped; its native input is retained");
       let executionHost = active.host ?? await this.backgroundHost(task, input.agent_id);
+      const launch = await this.workerPermit(input, executionHost, active.mode === "job" ? "reserve" : "check");
       const pending = actor.pending[0];
       // A new file selection must be able to replace a retired model on
       // reconnect. A live or already admitted native turn keeps its settings.
@@ -2648,6 +2713,7 @@ export class TaskStore {
       };
       if (bootstrap === undefined) selected = await this.inference.configureCurrent(conversation, selected, initial);
       else await this.inference.configure(conversation, selected, initial);
+      await this.verifyNative(launch.target, launch.permit);
       active.host = executionHost;
       unbind = execution.bind(conversation, executionHost, selected, scope);
       active.phase = "bound";
@@ -2780,6 +2846,7 @@ export class TaskStore {
           task = await this.get(task.id);
           selected = { ...job.model };
           executionHost = { ...executionHost, cwd: job.cwd };
+          await this.workerPermit(input, executionHost, "check");
           unbind?.(); active.host = executionHost; unbind = execution.bind(conversation, executionHost, selected, scope);
           for (const observer of [...active.observers]) {
             if (observer.held === undefined) await observer.session.configured?.(conversation, task.title);

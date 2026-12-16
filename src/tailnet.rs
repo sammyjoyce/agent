@@ -103,6 +103,14 @@ enum PeerTrust {
     },
 }
 
+pub(crate) fn valid_stable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
 impl PeerPolicy {
     pub fn new(stable_node_ids: &[String], trusted_user_ids: &[NonZeroU64]) -> Result<Self> {
         if stable_node_ids.is_empty() && trusted_user_ids.is_empty() {
@@ -113,11 +121,7 @@ impl PeerPolicy {
         let mut nodes = BTreeSet::new();
         for id in stable_node_ids {
             ensure!(
-                !id.is_empty()
-                    && id.len() <= 128
-                    && !id
-                        .chars()
-                        .any(|character| character.is_whitespace() || character.is_control()),
+                valid_stable_id(id),
                 "Trusted Tailscale stable node IDs require 1 to 128 bytes without whitespace or control characters"
             );
             ensure!(

@@ -721,6 +721,257 @@
         "summary"
       ]
     },
+    "CodingCaller": {
+      "type": "object",
+      "properties": {
+        "coordinator": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "identity": {
+          "$ref": "#/$defs/CodingIdentity"
+        },
+        "lane": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "coordinator",
+        "lane",
+        "epoch",
+        "identity"
+      ]
+    },
+    "CodingChangeIntent": {
+      "type": "string",
+      "enum": [
+        "repair",
+        "review",
+        "postMerge"
+      ]
+    },
+    "CodingChoice": {
+      "type": "string",
+      "enum": [
+        "approveOnce",
+        "decline",
+        "cancel"
+      ]
+    },
+    "CodingCommand": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "inspect"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "coordinator": {
+              "type": "string"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "effect": {
+              "$ref": "#/$defs/CodingChangeIntent"
+            },
+            "epoch": {
+              "type": "string"
+            },
+            "head": {
+              "type": "string"
+            },
+            "lane": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "request"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "coordinator",
+            "lane",
+            "epoch",
+            "requestId",
+            "project",
+            "head",
+            "effect",
+            "digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/CodingControlCommand"
+            },
+            "type": {
+              "type": "string",
+              "const": "control"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "input"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/CodingDecisionReply"
+            },
+            "type": {
+              "type": "string",
+              "const": "respondDecision"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "input"
+          ]
+        }
+      ]
+    },
+    "CodingControlAction": {
+      "type": "string",
+      "enum": [
+        "pause",
+        "resume",
+        "stop"
+      ]
+    },
+    "CodingControlCommand": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/CodingControlAction"
+        },
+        "coordinator": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "expectedActivation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "expectedControlVersion": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "lane": {
+          "type": "string"
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "coordinator",
+        "lane",
+        "epoch",
+        "parentId",
+        "requestId",
+        "expectedRevision",
+        "expectedActivation",
+        "expectedControlVersion",
+        "action"
+      ]
+    },
+    "CodingDecisionReply": {
+      "type": "object",
+      "properties": {
+        "assignmentId": {
+          "type": "string"
+        },
+        "choice": {
+          "$ref": "#/$defs/CodingChoice"
+        },
+        "coordinator": {
+          "type": "string"
+        },
+        "decisionId": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "lane": {
+          "type": "string"
+        },
+        "parentId": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "coordinator",
+        "lane",
+        "epoch",
+        "parentId",
+        "assignmentId",
+        "decisionId",
+        "requestId",
+        "expectedRevision",
+        "expectedVersion",
+        "digest",
+        "choice"
+      ]
+    },
     "CodingEndpoint": {
       "type": "object",
       "properties": {
@@ -736,6 +987,40 @@
       "required": [
         "socket_sha256",
         "instance_id"
+      ]
+    },
+    "CodingIdentity": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unixOwner"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "peerId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "peer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "peerId"
+          ]
+        }
       ]
     },
     "CodingProfile": {
@@ -2697,6 +2982,23 @@
         {
           "type": "object",
           "properties": {
+            "command": {
+              "$ref": "#/$defs/CodingCommand"
+            },
+            "type": {
+              "type": "string",
+              "const": "coding"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "command"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "request": {
               "$ref": "#/$defs/AttachmentRequest"
             },
@@ -4006,6 +4308,42 @@
     },
     "RuntimeCommand": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/CodingCommand"
+            },
+            "type": {
+              "type": "string",
+              "const": "coding"
+            }
+          },
+          "required": [
+            "type",
+            "command"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "caller": {
+              "$ref": "#/$defs/CodingCaller"
+            },
+            "command": {
+              "$ref": "#/$defs/CodingCommand"
+            },
+            "type": {
+              "type": "string",
+              "const": "authorized_coding"
+            }
+          },
+          "required": [
+            "type",
+            "caller",
+            "command"
+          ]
+        },
         {
           "type": "object",
           "properties": {

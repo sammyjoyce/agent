@@ -3,8 +3,10 @@ import { createRegistry, type ConversationId, type Cursor, type DocumentRecord, 
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import type { CodingAssignment } from "../generated/CodingAssignment.js";
+import type { CodingChange } from "../generated/CodingChange.js";
 import type { CodingClaim } from "../generated/CodingClaim.js";
 import type { CodingHoldReason } from "../generated/CodingHoldReason.js";
+import type { CodingLink } from "../generated/CodingLink.js";
 import type { CodingMember } from "../generated/CodingMember.js";
 import type { CodingOperation } from "../generated/CodingOperation.js";
 import type { CodingParent } from "../generated/CodingParent.js";
@@ -12,10 +14,14 @@ import type { CodingRecovery } from "../generated/CodingRecovery.js";
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import { PartitionedRecords } from "../partitioned-records.js";
 import { nativeConversationId } from "../tasks.js";
-import { claimKey, codingTaskId } from "./admission.js";
+import { codingTaskId } from "./admission.js";
+import { checkIntake, claimLink, holderFor, leadIndex } from "./changes.js";
 import { counterBindingMatches } from "./counter.js";
+import { answerBindingMatches, answerOperation, episodeId, nativeQuestion, noticeRequest, ownsParent } from "./decision-state.js";
 import { codingChanged, codingRevision } from "./facts.js";
+import { linkedHandoff } from "./handoff.js";
 import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, type ReconcileTask } from "./records.js";
+import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { installCodingSupervisor } from "./supervisor.js";
 
 type Hold = (reason: CodingHoldReason, ...subject: unknown[]) => void;
@@ -106,17 +112,54 @@ async function inventory(storage: Storage, hold: Hold) {
 
 type Inventory = Awaited<ReturnType<typeof inventory>>;
 
-function plannedReservations(parentId: string, { id, spec }: CodingMember, assignment: CodingAssignment | undefined) {
-  const holder = { type: "assignment", parentId, assignmentId: id, role: spec.role, writerGeneration: assignment?.writerGeneration ?? 1 };
-  return spec.scopes.map(scope => codingDigest([claimKey(scope), holder, scope, assignment?.operationKeys ?? []]));
+function checkLinks({ parents, assignments, claims, open }: Inventory, hold: Hold) {
+  const index = new Map(open.leads?.map(item => [item.id, item]));
+  if (index.size !== (open.leads?.length ?? 0)) hold("missing_link", "leads");
+  const leads = new Map<string, CodingChange>(), links = new Map<string, CodingLink>();
+  for (const [key, claim] of claims) {
+    if (!key.startsWith("cause:") && !claim.link) continue;
+    try {
+      const link = claimLink(key, claim);
+      if (link.result.type === "created" || link.result.type === "joined") links.set(key, link);
+    } catch { hold("missing_link", "cause", key); }
+  }
+  for (const [id, { parent }] of parents) {
+    if (!parent.intake) continue;
+    const member = parent.assignments[0], assignment = member && assignments.get(member.id);
+    if (!member || !assignment) { hold("missing_link", "lead", id); continue; }
+    const pointer = index.get(member.id);
+    if (!pointer || codingDigest(pointer) !== codingDigest(leadIndex(member, parent.fingerprint))) hold("missing_link", "lead", id);
+    index.delete(member.id);
+    const receipts: CodingLink[] = [];
+    for (const { key } of parent.intake) {
+      const saved = links.get(key);
+      if (saved) receipts.push(saved);
+      links.delete(key);
+    }
+    try { leads.set(id, checkIntake(parent, assignment, receipts).root); }
+    catch { hold("missing_link", "lead", id); }
+  }
+  for (const id of index.keys()) hold("missing_link", "lead", id);
+  for (const key of links.keys()) hold("missing_link", "cause", key);
+  return leads;
 }
 
-function checkMembership({ parents, assignments, claims, open }: Inventory, hold: Hold) {
+function plannedReservations(parentId: string, member: CodingMember, assignment: CodingAssignment | undefined, change?: CodingChange) {
+  const holder = holderFor(parentId, member, assignment?.writerGeneration ?? 1, change);
+  return member.spec.scopes.map(scope => codingDigest([claimKey(scope), holder, scope, assignment?.operationKeys ?? []]));
+}
+
+function checkMembership(inventory: Inventory, hold: Hold) {
+  const { parents, assignments, claims, open } = inventory, leads = checkLinks(inventory, hold);
   const unlinked = new Set(open.assignments), expected = new Set<string>(), outside = new Set<string>();
   if (unlinked.size !== open.assignments.length) hold("incomplete_history", "open");
   for (const item of open.outside) {
     if (outside.has(item.id) || !digest.test(item.fingerprint)) hold("missing_link", "outside", item.id);
     outside.add(item.id);
+    if (item.scopeDigest) {
+      const scopes = item.claimKeys.map(key => claims.get(key)?.reservations.find(row => codingDigest(row.holder) === item.id)?.scope);
+      if (item.scopeDigest !== codingDigest(scopes)) hold("missing_link", "outside", item.id);
+    }
     for (const key of item.claimKeys) {
       const link = codingDigest([key, item.id]);
       if (expected.has(link)) hold("missing_link", "outside", item.id);
@@ -128,6 +171,13 @@ function checkMembership({ parents, assignments, claims, open }: Inventory, hold
     if (!parent.seeded || parent.seeded > parent.assignments.length || !parent.revision || !parent.activation ||
         !digest.test(parent.fingerprint)) hold("incomplete_history", "parent", parentId);
     if (parent.stopped) hold("stop_debt", "parent", parentId);
+    const conditions = new Set<string>();
+    for (const handoff of parent.handoffs ?? []) {
+      const key = codingDigest(handoff.condition);
+      const producer = assignments.get(handoff.condition.producerId);
+      if (!producer || conditions.has(key) || !linkedHandoff(parent, producer, handoff)) hold("missing_link", "handoff", key);
+      conditions.add(key);
+    }
     for (const [index, member] of parent.assignments.entries()) {
       const { id, spec, claimKeys } = member;
       if (!unlinked.delete(id) || id !== codingDigest(["agent.coding.assignment", 1, parentId, spec.slot]) ||
@@ -147,15 +197,19 @@ function checkMembership({ parents, assignments, claims, open }: Inventory, hold
             codingDigest(assignment.claimKeys) !== codingDigest(claimKeys) ||
             codingDigest(assignment.cursors.map(cursor => cursor.producer)) !== codingDigest(spec.producers)) hold("missing_link", "member", id);
       }
-      for (const link of plannedReservations(parentId, member, assignment)) expected.add(link);
+      for (const link of plannedReservations(parentId, member, assignment, leads.get(parentId))) expected.add(link);
     }
   }
   for (const id of unlinked) hold("missing_link", "open", id);
   for (const id of assignments.keys()) if (!seeded.has(id)) hold("missing_link", "member", id);
   for (const [key, claim] of claims) {
-    if (claim.key !== key) hold("missing_link", "claim", key);
-    if (claim.revision < claim.reservations.length) hold("incomplete_history", "claim", key);
-    for (const { holder, scope, operationKeys } of claim.reservations) {
+    if (claim.link && !claim.reservations.length) continue;
+    try { checkScopeClaim(key, claim); } catch { hold("missing_link", "claim", key); }
+    const gate = claim.gate;
+    for (const [index, { holder, scope, operationKeys }] of claim.reservations.entries()) {
+      const managed = holder.type === "assignment" && leads.has(holder.parentId);
+      if ((managed && !gate) || (!managed && gate?.type === "managed" && (holder.type === "assignment" || holder.legacy)) ||
+          claim.reservations.slice(0, index).some(saved => conflicts(saved, scope, holder))) hold("missing_link", "exclusion", key);
       hold("protected_claim", "claim", key, holder);
       const link = holder.type === "outside" ? codingDigest([key, codingDigest(holder)]) : codingDigest([key, holder, scope, operationKeys]);
       if (!expected.delete(link) || claimKey(scope) !== key || (holder.type === "outside" && operationKeys.length)) hold("missing_link", "claim", key);
@@ -174,7 +228,7 @@ function checkAssignment(id: string, assignment: CodingAssignment, operations: M
   if (assignment.route.type === "orphaned") hold("orphan_supervisor", "task", assignment.route.previousTaskId);
   const cursors = new Map(assignment.cursors.map(cursor => [codingDigest(cursor.producer), cursor.through]));
   const received = new Set<string>();
-  let incomplete = assignment.incomplete || assignment.processedRev > assignment.factRev || assignment.factRev !== assignment.facts.length ||
+  let incomplete = assignment.incomplete || assignment.processedRev > assignment.factRev || assignment.factRev !== assignment.facts.length + (assignment.changeCount ?? 0) ||
     cursors.size !== assignment.cursors.length || assignment.cursors.reduce((count, cursor) => count + cursor.through, 0) !== assignment.facts.length;
   for (const fact of assignment.facts) {
     const source = codingDigest(fact.producer), key = source + ":" + fact.sequence;
@@ -185,12 +239,56 @@ function checkAssignment(id: string, assignment: CodingAssignment, operations: M
   if (incomplete) hold("incomplete_history", "assignment", id);
 }
 
-function checkOperations({ assignments, operations, parents }: Inventory, hold: Hold) {
+async function checkDecisions(storage: Storage, { parents, assignments, operations }: Inventory, hold: Hold) {
+  const settled = new Set<string>();
+  for (const [parentId, { parent }] of parents) {
+    const requests = new Set<string>();
+    const controls = parent.controls ?? [];
+    for (const [index, command] of controls.entries()) {
+      if (command.expectedControlVersion !== index || command.parentId !== parentId || command.coordinator !== parent.cause.coordinator ||
+          requests.has(command.requestId) || (command.action === "stop" && (!parent.stopped || index + 1 !== controls.length))) {
+        hold("incomplete_history", "control", parentId);
+      }
+      requests.add(command.requestId);
+    }
+    for (const { id } of parent.assignments) {
+      const assignment = assignments.get(id);
+      if (!assignment) continue;
+      const latest = new Map<string, number>();
+      for (const decision of assignment.decisions ?? []) {
+        const { audience, offer, answer } = decision, slot = nativeQuestion(offer);
+        if (offer.parentId !== parentId || offer.assignmentId !== id || !ownsParent(parent, audience) ||
+            decision.id !== episodeId(audience, offer) || new Set(offer.choices).size !== offer.choices.length ||
+            offer.version <= (latest.get(slot) ?? 0)) hold("missing_link", "decision", id);
+        latest.set(slot, offer.version);
+        if (decision.noticeSubmissionId) {
+          const destination = nativeConversationId(audience.destination);
+          const saved = await storage.submissionByRequest(destination, noticeRequest(decision), context);
+          if (saved?.type !== "write" || saved.id.toString() !== decision.noticeSubmissionId || saved.conversationId !== destination) {
+            hold("missing_link", "notice", decision.id);
+          }
+        }
+        if (answer ? answer.delivery.type !== "resolved" : !decision.closed) hold("pending_decision", id, decision.id);
+        if (!answer) continue;
+        const expected = answerOperation(decision, answer.choice), operation = operations.get(expected.key);
+        if (requests.has(answer.requestId) || !operation || !answerBindingMatches(decision, operation)) hold("missing_link", "answer", decision.id);
+        requests.add(answer.requestId);
+        if (answer.delivery.type === "resolved") settled.add(expected.key);
+        if (answer.delivery.type === "unknown") hold("uncertain_operation", "operation", expected.key);
+      }
+    }
+  }
+  return settled;
+}
+
+function checkOperations({ assignments, operations, parents }: Inventory, hold: Hold, settled: Set<string>) {
   for (const [key, operation] of operations) {
     const assignment = assignments.get(operation.assignmentId), parent = assignment && parents.get(assignment.parentId)?.parent;
     if (operation.key !== key || operationKey(operation) !== key || !assignment?.operationKeys.includes(key) ||
         !parent || parent.cause.coordinator !== operation.coordinator || parent.seeded !== parent.assignments.length) hold("missing_link", "operation", key);
-    if (!operation.ordinals.length) hold("pending_operation", "operation", key);
+    if (operation.slot === "answer" && !assignment?.decisions?.some(item => item.answer && item.id === operation.cause &&
+        answerOperation(item, item.answer.choice).key === key)) hold("missing_link", "answer", key);
+    if (!operation.ordinals.length && !settled.has(key)) hold("pending_operation", "operation", key);
     const dispatches = new Set<string>();
     for (const [index, dispatch] of operation.ordinals.entries()) {
       if (((dispatch.counter || operation.slot === "counter") && !counterBindingMatches(operation, dispatch)) ||
@@ -332,7 +430,8 @@ export async function inspectCoding(storage: Storage, installed = installCodingS
     const records = await inventory(storage, hold);
     checkMembership(records, hold);
     for (const [id, assignment] of records.assignments) checkAssignment(id, assignment, records.operations, hold);
-    checkOperations(records, hold);
+    const settled = await checkDecisions(storage, records, hold);
+    checkOperations(records, hold, settled);
     section = "supervisors";
     await checkSupervisors(storage, records, hold, definition);
     return { assignments: records.assignments.size, claims: records.claims.size, operations: records.operations.size,

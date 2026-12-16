@@ -1,4 +1,5 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import type { CodingWork } from "./generated/CodingWork.js";
 import type { ActiveWorkChild } from "./generated/ActiveWorkChild.js";
 import type { ActiveWorkItem } from "./generated/ActiveWorkItem.js";
 import type { ActiveWorkStatus } from "./generated/ActiveWorkStatus.js";
@@ -209,12 +210,30 @@ function taskRow(
   };
 }
 
+const actionLabel: Record<CodingWork["questions"][number]["action"], string> = {
+  runChecks: "Run checks?", continueReview: "Continue the review?", useWorkspace: "Use the workspace?",
+};
+
+function codingRow(item: CodingWork): ActiveWorkItem {
+  const [first] = item.questions;
+  const detail: Record<CodingWork["state"], string> = {
+    decision: first && item.questions.length === 1 ? actionLabel[first.action] : item.questions.length + " coding decisions need review",
+    answerPending: "Answer pending confirmation", answerUnknown: "Answer delivery unknown",
+    paused: "Paused", stopping: "Grants stopped. Cleanup unconfirmed.",
+    unavailable: "Supervision unavailable", inspecting: "Checking current state", waiting: "Waiting for an update",
+  };
+  return { id: "coding:" + item.assignmentId, task_id: item.parentId, conversation_id: item.conversationId,
+    title: "Coding assignment", is_job: false, detail: detail[item.state],
+    status: item.state === "decision" ? "waiting_owner" : item.state === "inspecting" ? "running" : "waiting_external" };
+}
+
 export function buildActiveWork(
   nodes: readonly TaskGraphNode[],
   records: readonly TaskRecord[],
   actors: ReadonlyMap<string, TaskGraphActor>,
   sidechats?: ReadonlyMap<string, TaskGraphSidechat>,
   now = Date.now(),
+  coding: readonly CodingWork[] = [],
 ): ActiveWorkItem[] {
   const visibleNodes = nodes.filter((node) => !node.background);
   const nodesByConv = new Map<string, TaskGraphNode[]>();
@@ -224,7 +243,8 @@ export function buildActiveWork(
     else existing.push(node);
   }
 
-  const items: ActiveWorkItem[] = [];
+  const items = coding.map(codingRow);
+  const questions = new Set(items.filter(row => row.status === "waiting_owner"));
   const handledConversations = new Set<string>();
   const mainId = ROOT_CONVERSATION_ID.toString();
   const mainNodes = nodesByConv.get(mainId) ?? [];
@@ -255,6 +275,7 @@ export function buildActiveWork(
 
   const rank = (status: ActiveWorkStatus): number => status === "running" ? 0 : status === "waiting_owner" ? 1 : 2;
   items.sort((left, right) => {
+    if (questions.has(left) !== questions.has(right)) return questions.has(left) ? -1 : 1;
     const byStatus = rank(left.status) - rank(right.status);
     if (byStatus !== 0) return byStatus;
     if (left.owner_wait !== undefined && right.owner_wait !== undefined) {
