@@ -24,7 +24,7 @@ import { codingChanged, codingRevision } from "./facts.js";
 import { completedHandoff, linkedHandoff } from "./handoff.js";
 import { checkProofHistory } from "./proofs.js";
 import { checkResolution } from "./resolution.js";
-import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, operationKey, parseCoding, quotaPrefix, type ReconcileTask } from "./records.js";
+import { codingAssignments, codingClaims, codingDigest, CodingError, codingOpen, codingOperations, isReleased, operationKey, parseCoding, quotaPrefix, type ReconcileTask } from "./records.js";
 import { checkQuotaClaim, quotaSubjectDigest } from "./quota.js";
 import { checkScopeClaim, claimKey, conflicts } from "./scopes.js";
 import { installCodingSupervisor } from "./supervisor.js";
@@ -135,7 +135,10 @@ function checkLinks({ parents, assignments, claims, open }: Inventory, hold: Hol
     const member = parent.assignments[0], assignment = member && assignments.get(member.id);
     if (!member || !assignment) { hold("missing_link", "lead", id); continue; }
     const pointer = index.get(member.id);
-    if (!pointer || codingDigest(pointer) !== codingDigest(leadIndex(member, parent.fingerprint))) hold("missing_link", "lead", id);
+    if (isReleased(assignment.route)) {
+      if (pointer || parent.retirements?.some(({ disposition, attempt }) => disposition.type === "cleanupPending" &&
+          attempt?.state.type !== "proven")) hold("missing_link", "release", id);
+    } else if (!pointer || codingDigest(pointer) !== codingDigest(leadIndex(member, parent.fingerprint))) hold("missing_link", "lead", id);
     index.delete(member.id);
     const receipts: CodingLink[] = [];
     for (const { key } of parent.intake) {
@@ -234,7 +237,9 @@ function checkMembership(inventory: Inventory, hold: Hold) {
     }
     for (const [index, member] of parent.assignments.entries()) {
       const { id, spec, claimKeys } = member;
-      if (!unlinked.delete(id) || id !== codingDigest(["agent.coding.assignment", 1, parentId, spec.slot]) ||
+      const assignment = assignments.get(id);
+      const released = isReleased(assignment?.route);
+      if (unlinked.delete(id) === released || id !== codingDigest(["agent.coding.assignment", 1, parentId, spec.slot]) ||
           codingDigest(claimKeys) !== codingDigest(spec.scopes.map(claimKey)) || new Set(claimKeys).size !== claimKeys.length) {
         hold("missing_link", "member", id);
       }
@@ -244,14 +249,13 @@ function checkMembership(inventory: Inventory, hold: Hold) {
           hold("missing_link", "prerequisite", id);
         }
       }
-      const assignment = assignments.get(id);
       if (index < parent.seeded) {
         seeded.add(id);
         if (!assignment || assignment.parentId !== parentId || assignment.revision !== parent.revision ||
             codingDigest(assignment.claimKeys) !== codingDigest(claimKeys) ||
             codingDigest(assignment.cursors.map(cursor => cursor.producer)) !== codingDigest(spec.producers)) hold("missing_link", "member", id);
       }
-      for (const link of plannedReservations(parentId, member, assignment, leads.get(parentId))) expected.add(link);
+      if (!released) for (const link of plannedReservations(parentId, member, assignment, leads.get(parentId))) expected.add(link);
     }
   }
   for (const id of unlinked) hold("missing_link", "open", id);
@@ -517,7 +521,8 @@ async function checkSupervisors(storage: Storage, { assignments, parents }: Inve
 }
 
 /** Inspect a consistent Pi copy without opening a Harness or publishing any state. */
-export async function inspectCoding(storage: Storage, installed = installCodingSupervisor(createRegistry())): Promise<CodingRecovery> {
+export async function inspectCoding(storage: Storage, installed = installCodingSupervisor(createRegistry()),
+  onGate?: (claim: CodingClaim) => void): Promise<CodingRecovery> {
   const { definition } = installed.registered();
   const holds = new Map<string, CodingRecoveryHold>();
   const hold: Hold = (reason, ...identity) => {
@@ -529,6 +534,7 @@ export async function inspectCoding(storage: Storage, installed = installCodingS
     const records = await inventory(storage, hold);
     checkQuotas(records, hold);
     checkMembership(records, hold);
+    if (onGate) for (const [key, claim] of records.claims) if (claim.gate) onGate(checkScopeClaim(key, claim));
     for (const [id, assignment] of records.assignments) checkAssignment(id, assignment, records.operations, hold);
     const settled = await checkDeliveries(storage, records, hold);
     checkOperations(records, hold, settled);

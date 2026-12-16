@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { admitChange, changeScopes } from "../src/coding/admission.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { SourceJournal } from "../src/sources.js";
 import { settlement } from "./fixtures/coding-settlement.js";
 import { localForge } from "./fixtures/publication-forge.js";
@@ -40,7 +40,7 @@ async function setup(t: TestContext, mode: "mixed" | "codingOnly" | "repair" = "
     if (!git) return app.admit(input);
     const change = { ...target, checkout: "fixture:checkout", pullNumber: 12, head: git.head, partition: "team", intent: "repair",
       evidenceId: "fixture-test", evidenceVersion: "v1", state: "open" } as const;
-    const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+    const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
     await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, quiescent: true,
       observedAt: Date.now(), inventoryRef: codingDigest([]) });
     const created = await admitChange(app.tasks, app.authority, input, change);

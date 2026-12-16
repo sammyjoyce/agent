@@ -23,12 +23,12 @@ import { assignmentIn, codingAssignments, codingDigest, CodingError, codingKind,
 export type CodingAccess = {
   authority: CodingAuthority;
   current(parentId: string): CodingAudience | undefined;
-  grantRef?(parentId: string, fingerprint: string): string | undefined;
+  admissionGrant?(parentId: string, fingerprint: string): string | undefined;
   currentQuestion?(parent: CodingParent, offer: CodingDecisionOffer): boolean;
 };
 
 type Member = { assignment: CodingAssignment; live: boolean };
-type Owner = { parent: CodingParent; conversationId: ConversationId; members: Member[]; audience: CodingAudience };
+type Owner = { parent: CodingParent; conversationId: ConversationId; members: Member[]; audience: CodingAudience; canResume: boolean };
 type Address = Pick<CodingDecisionOffer, "parentId" | "assignmentId">;
 type Lane = Pick<CodingAudience, "coordinator" | "lane" | "epoch">;
 
@@ -74,7 +74,7 @@ async function ownerIn(tx: Tx, tasks: TaskStore, access: CodingAccess, parentId:
     members.push({ assignment, live: await liveDecisionIn(tx, assignment, conversationId) });
   }
   current(tasks, access, parent, audience);
-  return { parent, conversationId, audience, members };
+  return { parent, conversationId, audience, members, canResume: !open.admissionsDisabled };
 }
 
 function available(owner: Owner, member: Member): boolean {
@@ -234,8 +234,8 @@ function controls(owner: Owner, access: CodingAccess): CodingControlAction[] {
   const choices: CodingControlAction[] = ["stop"];
   if ((parent.controls?.length ?? 0) >= 127 || !members.length || members.some(item => item.assignment.transfer)) return choices;
   if (members.every(item => item.assignment.desired === "inspect")) choices.unshift("pause");
-  if (members.every(({ live, assignment }) => live && assignment.desired === "pause" && assignment.processedRev === assignment.factRev) &&
-      access.grantRef?.(parent.objectiveId, parent.fingerprint) === parent.grantRef) choices.unshift("resume");
+  if (owner.canResume && members.every(({ live, assignment }) => live && assignment.desired === "pause" && assignment.processedRev === assignment.factRev) &&
+      access.admissionGrant?.(parent.objectiveId, parent.fingerprint) === parent.grantRef) choices.unshift("resume");
   return choices;
 }
 

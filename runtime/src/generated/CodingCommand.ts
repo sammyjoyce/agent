@@ -2,6 +2,7 @@
 import type { CodingChangeIntent } from "./CodingChangeIntent.js";
 import type { CodingControlCommand } from "./CodingControlCommand.js";
 import type { CodingDecisionReply } from "./CodingDecisionReply.js";
+import type { CodingOperatorAction } from "./CodingOperatorAction.js";
 import type { Sha256Hex } from "./Sha256Hex.js";
 
-export type CodingCommand = { "type": "inspect", } | { "type": "request", coordinator: string, lane: string, epoch: string, requestId: string, project: string, head: string, effect: CodingChangeIntent, digest: Sha256Hex, } | { "type": "control", input: CodingControlCommand, } | { "type": "respondDecision", input: CodingDecisionReply, };
+export type CodingCommand = { "type": "inspect", } | { "type": "operate", coordinator: string, lane: string, epoch: string, action: CodingOperatorAction, } | { "type": "request", coordinator: string, lane: string, epoch: string, requestId: string, project: string, head: string, effect: CodingChangeIntent, digest: Sha256Hex, } | { "type": "control", input: CodingControlCommand, } | { "type": "respondDecision", input: CodingDecisionReply, };

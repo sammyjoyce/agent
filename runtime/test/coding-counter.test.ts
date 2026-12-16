@@ -10,7 +10,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { protectOutside } from "../src/coding/admission.js";
 import { recordCodingFact } from "../src/coding/facts.js";
 import { assignmentIn, codingClaims, codingDigest, CodingError, parseCoding, retainOperationIn } from "../src/coding/records.js";
-import { beginCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain } from "../src/coding/scopes.js";
 import { recoverAborted } from "../src/coding/supervisor.js";
 import type { CodingScope } from "../src/generated/CodingScope.js";
 import type { EffectReceipt } from "../src/generated/EffectReceipt.js";
@@ -118,7 +118,7 @@ test("a drained scope cannot regain permission when a grant appears on reopen", 
     await original.admit(input);
     await original.parked(assignmentId);
     const member = input.assignments[0]; assert.ok(member);
-    await beginCodingDrain(original.tasks, original.authority, member.scopes);
+    await beginFenceDrain(original.tasks, original.authority, member.scopes);
   } finally { await original.close(); }
   const next = await counterFixture(directory, { route });
   try {
@@ -264,7 +264,7 @@ for (const reason of ["expired", "changed-route", "revoked", "stopped", "drainin
     if (reason === "expired") app.clock.advance(10_000);
     if (reason === "draining") {
       const member = app.input.assignments[0]; assert.ok(member);
-      await beginCodingDrain(app.tasks, app.authority, member.scopes);
+      await beginFenceDrain(app.tasks, app.authority, member.scopes);
     }
     if (reason === "stopped") await app.session.commit(async tx => {
       const saved = await app.tasks.codingIn(tx, app.parentId); assert.ok(saved);

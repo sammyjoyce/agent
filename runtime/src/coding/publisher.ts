@@ -70,7 +70,9 @@ function matches(view: PublisherView, subject: CodingPublication) {
 async function allowedIn(tx: Tx, access: PublisherAccess, subject: CodingPublication) {
   const { tasks, authority, proofs } = access;
   authority.requireSupervisor(tasks);
-  const lead = await leadIn(tx, tasks, parseCoding("open", await tx.doc(codingOpen)), subject.assignmentId);
+  const open = parseCoding("open", await tx.doc(codingOpen));
+  if (open.admissionsDisabled) throw new CodingError("Coding publication grants are disabled");
+  const lead = await leadIn(tx, tasks, open, subject.assignmentId);
   const { parent, assignment, member, intake } = lead;
   const { root, pull } = intake;
   if (!lead.available || !holdsLeadClaims(lead) || !validPublication(subject) || root.intent !== "repair" || root.state !== "open" ||

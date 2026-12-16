@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { admitChange } from "../src/coding/admission.js";
 import { signalCodingChangeIn } from "../src/coding/facts.js";
 import { assignmentIn } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { WriterPolicy, writerTargets } from "../src/coding/writer.js";
 import { FakeClock, pump } from "./fixtures/background-runtime.js";
 import { openCoding } from "./fixtures/coding-runtime.js";
@@ -60,7 +60,7 @@ async function queue(t: TestContext, limit = 100) {
     }
     bind();
     connect.push(bind);
-    const drain = await beginCodingDrain(app.tasks, app.authority, scopes);
+    const drain = await beginFenceDrain(app.tasks, app.authority, scopes);
     await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: project, observedAt: Date.now(), quiescent: true });
     assert.equal((await admitChange(app.tasks, app.authority, admission, change)).type, "created");
     await app.parked(assignmentId);

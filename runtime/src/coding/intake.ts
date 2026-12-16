@@ -14,6 +14,7 @@ import type { AnswerAccess, NativeReceiver } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
 import { controlCoding, readCodingWork, respondCodingDecision, type CodingAccess } from "./decisions.js";
 import { signalCodingChangeIn } from "./facts.js";
+import { operateCoding } from "./operator.js";
 import { offerCodingNotice, resumeCodingNotices } from "./notices.js";
 import { assignmentIn, codingAssignments, codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
 import type { JobDecision } from "./job-intake.js";
@@ -45,6 +46,7 @@ function routeKeys({ origin, request }: CodingAdmissionPlan): string[] {
 
 export class CodingIntake {
   private readonly lane: Lane | undefined;
+  private readonly localOperator: boolean = false;
   private readonly plans = new Map<string, CodingAdmissionPlan>();
   private readonly holds = new Set<string>();
   private native?: AnswerAccess;
@@ -70,6 +72,7 @@ export class CodingIntake {
     if (startup === undefined) return;
     const { policy, lane, epoch } = parseCoding("startup", structuredClone(startup));
     this.lane = { coordinator: policy.coordinator, lane, epoch };
+    this.localOperator = policy.localOperator === true;
     const pins = new Set<string>();
     for (const plan of policy.plans) {
       const { request, change, origin } = plan;
@@ -96,15 +99,15 @@ export class CodingIntake {
       authority, tasks, closed: receiver.closed, timeoutMs: receiver.timeoutMs,
       current: id => {
         const plan = this.plans.get(id);
-        if (!plan || !plan.responders.length || receiver.closed.aborted || authority.now() >= plan.expiresAt) return;
+        if (!plan || !plan.responders.length || receiver.closed.aborted || !this.audienceOpen(plan)) return;
         const { cause, isolation, destination } = plan.request;
         return { ...lane, principal: cause.principal, isolation, destination };
       },
-      grantRef: (id, fingerprint) => this.grant(id, fingerprint),
+      answerGrant: (id, fingerprint) => this.grantFor("answer", id, fingerprint),
       currentOffer: key => {
         const offer = receiver.currentOffer(key);
         const plan = offer && this.plans.get(offer.parentId);
-        if (plan && offer.head === plan.change.head && this.fresh(plan) && !receiver.closed.aborted) return offer;
+        if (plan && offer.head === plan.change.head && this.audienceOpen(plan) && !receiver.closed.aborted) return offer;
       },
       currentTarget: key => receiver.currentTarget(key),
       prepare: (subject, signal) => receiver.prepare(subject, signal),
@@ -137,20 +140,21 @@ export class CodingIntake {
     return this.holds.has(codingDigest(["feedback", bundle.context.origin_host_id])) || this.holds.has(codingDigest(["bundle", bundle.id]));
   }
 
-  private fresh(plan: CodingAdmissionPlan) {
-    const now = this.authority.now();
-    return plan.observedAt <= now && now - plan.observedAt <= 60_000 && now < plan.expiresAt;
+  private audienceOpen(plan: CodingAdmissionPlan) {
+    return plan.observedAt <= this.authority.now();
   }
 
-  private grant(id: string, fingerprint: string) {
+  private grantFor(use: "answer" | "admission", id: string, fingerprint: string) {
     const plan = this.plans.get(id);
-    if (plan && this.fresh(plan) && codingDigest([plan.request, plan.change]) === fingerprint) return plan.request.grantRef;
+    if (!plan || codingDigest([plan.request, plan.change]) !== fingerprint) return;
+    const allowed = use === "answer" ? this.audienceOpen(plan) : this.authority.admissionFresh(plan);
+    if (allowed) return plan.request.grantRef;
   }
 
   private access(caller: CodingCaller): CodingAccess {
     const lane = this.lane;
     if (!lane || !sameLane(caller, lane)) throw new CodingError("Unknown coding lane");
-    const allowed = (plan: CodingAdmissionPlan) => permits(plan, caller) && this.authority.now() < plan.expiresAt;
+    const allowed = (plan: CodingAdmissionPlan) => permits(plan, caller) && this.audienceOpen(plan);
     if (![...this.plans.values()].some(allowed)) throw new CodingError("No coding audience");
     return {
       authority: this.authority,
@@ -160,11 +164,11 @@ export class CodingIntake {
         const { isolation, destination, cause } = plan.request;
         return { ...lane, principal: cause.principal, isolation, destination };
       },
-      grantRef: (id, fingerprint) => this.grant(id, fingerprint),
+      admissionGrant: (id, fingerprint) => this.grantFor("admission", id, fingerprint),
       currentQuestion: (parent, offer) => {
         const { assignmentId, producer, turnId, nativeRequestId } = offer;
         const live = this.native?.currentOffer({ assignmentId, producer: { ...producer }, turnId, nativeRequestId });
-        return !!live && codingDigest(live) === codingDigest(offer) && this.grant(parent.objectiveId, parent.fingerprint) === parent.grantRef;
+        return !!live && codingDigest(live) === codingDigest(offer) && this.grantFor("answer", parent.objectiveId, parent.fingerprint) === parent.grantRef;
       },
     };
   }
@@ -173,6 +177,18 @@ export class CodingIntake {
     const access = this.access(caller);
     const { coordinator, lane, epoch } = caller;
     switch (command.type) {
+      case "operate": {
+        if (!this.localOperator || caller.identity.type !== "unixOwner" || !sameLane(caller, command)) {
+          throw new CodingError("Coding scope control requires the local operator");
+        }
+        const resolveScope = (id: string) => {
+          const selected = [...this.plans.values()].filter(plan => plan.request.cause.requestId === id);
+          const [plan] = selected;
+          if (!plan || selected.length !== 1 || !access.current(codingTaskId(plan.request.cause))) throw new CodingError("Unauthorized coding scope");
+          return changeScopes(plan.request, plan.change);
+        };
+        return { type: "operate", outcome: await operateCoding(this.tasks, this.authority, command.action, resolveScope) };
+      }
       case "inspect": {
         const work = await readCodingWork(this.tasks, access);
         if (work.some(item => !access.current(item.parentId))) throw new CodingError("Coding audience expired");
@@ -183,7 +199,7 @@ export class CodingIntake {
       case "request": {
         const plan = [...this.plans.values()].find(item => (item.origin.type === "chat" || item.origin.type === "feedback") &&
           item.request.cause.requestId === command.requestId);
-        if (!plan || !sameLane(caller, command) || !permits(plan, caller) || !this.fresh(plan) ||
+        if (!plan || !sameLane(caller, command) || !permits(plan, caller) || !this.authority.admissionFresh(plan) ||
             command.project !== (plan.origin.type === "chat" ? plan.origin.project : plan.change.baseRepositoryId) ||
             command.head !== plan.change.head || command.effect !== plan.change.intent ||
             command.digest !== codingDigest(["agent.coding.plan", 1, plan.origin, plan.request, plan.change])) {
@@ -203,10 +219,10 @@ export class CodingIntake {
   private async admit(plan: CodingAdmissionPlan, access: CodingAccess) {
     await this.tasks.prepare();
     const saved = await this.tasks.session.commit(async tx => {
-      if (!this.fresh(plan)) throw new CodingError("Stale coding observation");
+      if (!this.authority.admissionFresh(plan)) throw new CodingError("Stale coding observation");
       const stage = await admitChangeIn(tx, this.tasks, this.authority, plan.request, plan.change);
       const match = stage.result.type === "replayed" ? stage.result.original : stage.result;
-      if (!this.fresh(plan) || ("parentId" in match && !access.current(match.parentId))) throw new CodingError("Coding authority changed");
+      if (!this.authority.admissionFresh(plan) || ("parentId" in match && !access.current(match.parentId))) throw new CodingError("Coding authority changed");
       return { stage, match };
     }, BACKGROUND_CONTEXT);
     afterChangeCommit(this.tasks, saved.stage);
@@ -221,9 +237,9 @@ export class CodingIntake {
     }
     const plan = pins.find(item => item.request.cause.requestId === id);
     if (this.authority.held || !plan || plan.origin.type !== "job" || plan.origin.scheduleId !== schedule_id ||
-        plan.origin.digest !== codingDigest(job) || !this.fresh(plan)) return { type: "held" };
+        plan.origin.digest !== codingDigest(job) || !this.authority.admissionFresh(plan)) return { type: "held" };
     return { type: "managed", authority: this.authority, request: structuredClone(plan.request), change: structuredClone(plan.change),
-      stillPermitted: () => this.fresh(plan) };
+      stillPermitted: () => this.authority.admissionFresh(plan) };
   }
 
   source(source: SourceKey): CodingSourceIntake | undefined {
@@ -245,7 +261,7 @@ export class CodingIntake {
       current: (event, resolved) => {
         const plan = this.plans.get(codingTaskId(resolved.request.cause));
         return !!plan && plan.origin.type === "github" && plan.origin.account === source.account && plan.origin.eventId === event.id &&
-          plan.origin.version === event.version && plan.origin.digest === codingDigest(event) && this.fresh(plan) &&
+          plan.origin.version === event.version && plan.origin.digest === codingDigest(event) && this.authority.admissionFresh(plan) &&
           codingDigest([plan.request, plan.change]) === codingDigest([resolved.request, resolved.change]);
       },
     };

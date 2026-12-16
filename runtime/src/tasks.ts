@@ -3,7 +3,7 @@ import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { AttachmentStore, validateInput } from "./attachments.js";
 import type { AttachmentRef } from "./generated/AttachmentRef.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AgentDoc, AssistantEntry, defineDoc, defineDocFamily, defineEntry, GenerationTask, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Extension, type Harness, type SettledSubmissionRecord, type Submission, type TaskId as NativeTaskId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, defineDoc, defineDocFamily, defineEntry, GenerationTask, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Extension, type Harness, type InputSubmissionDraft, type SettledSubmissionRecord, type Submission, type TaskId as NativeTaskId, type Tx } from "@earendil-works/pi-durable";
 import type { ImageLimits } from "@earendil-works/pi-durable/tools";
 import { EnvironmentError, type CoordinatorEnvironment } from "./environment.js";
 import { ConversationModels, DEFAULT_MODEL, ModelError, modelFailureMessage, savedHost, savedModel } from "./models.js";
@@ -20,6 +20,8 @@ import type { TaskInputReconciliation } from "./generated/TaskInputReconciliatio
 import type { TaskInputReceipt } from "./generated/TaskInputReceipt.js";
 import type { TaskState } from "./generated/TaskState.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
+import type { CodingClaim } from "./generated/CodingClaim.js";
+import type { CodingScope } from "./generated/CodingScope.js";
 import type { CodingParent } from "./generated/CodingParent.js";
 import type { TaskDismissal } from "./generated/TaskDismissal.js";
 import type { TaskDismissalActor } from "./generated/TaskDismissalActor.js";
@@ -362,7 +364,7 @@ function paneWithoutWorker(presence: WorkerPresence | undefined): boolean {
 /** Application metadata lives on Pi's commit line, beside its conversations. */
 export class TaskStore {
   private readonly recordsStore = new PartitionedRecords<StoredTask>("agent.task");
-  private readonly legacy = new LegacyGate(this);
+  private readonly legacy: LegacyGate;
   private readonly running = new Map<string, TaskActor>();
   /** Turns a Stop ended, as opposed to a pause, which aborts the same signal but keeps the actor's inputs. */
   private readonly stoppedTurns = new WeakSet<AbortController>();
@@ -382,7 +384,10 @@ export class TaskStore {
   private budget: TaskBudgetPolicy | undefined;
   private confinement: ActorConfinement = () => undefined;
   private observerReleaseAfter = OBSERVER_RELEASE_AFTER_MS;
-  constructor(readonly session: Harness, readonly inference = new ConversationModels()) { inference.bind(session); }
+  constructor(readonly session: Harness, readonly inference = new ConversationModels(), gates: readonly CodingClaim[] = []) {
+    inference.bind(session);
+    this.legacy = new LegacyGate(this, gates);
+  }
   async prepare(): Promise<void> {
     await this.legacy.prepare();
     await this.recordsStore.prepare(this.session, async () => (await this.session.snapshot(Tasks, BACKGROUND_CONTEXT))?.tasks ?? [], task => task.id,
@@ -419,6 +424,26 @@ export class TaskStore {
     const { value: copied } = await this.recordsStore.insertIn(tx, id, legacy); await this.indexTaskIn(tx, copied); return copied;
   }
   useLegacyPolicy(authority: CodingAuthority, resolve: LegacyResolver): void { this.legacy.install(authority, resolve); }
+  async commitScopeDrain<T>(scopes: Iterable<CodingScope>, drain: (tx: Tx) => Promise<T>) {
+    const release = this.legacy.fenceUntilPublished(scopes);
+    try { return await this.session.commit(drain, BACKGROUND_CONTEXT, { persistence: { kind: "immediate" } }); }
+    finally { release(); }
+  }
+  private async admitOrdinaryIn(tx: Tx, conversationId: ConversationId, requestId: string | undefined, ...cwds: (string | undefined)[]) {
+    if (!cwds.some(cwd => cwd !== undefined && this.legacy.covered(cwd))) return;
+    const prior = requestId === undefined ? undefined : await tx.submissionByRequest(conversationId, requestId);
+    if (prior?.type !== "input") throw new TaskError("This target requires coding admission");
+  }
+  async admitOrdinaryTurn(conversation: Conversation, target: { cwd: string; default_host?: WorkerHost | null },
+    input: Omit<InputSubmissionDraft, "type">, requestedCwd?: string): Promise<Submission> {
+    const id = await conversation.commit(async tx => {
+      await this.admitOrdinaryIn(tx, conversation.id, input.requestId, requestedCwd, target.cwd, target.default_host?.cwd);
+      return conversation.admit(tx, { type: "input", ...input });
+    }, BACKGROUND_CONTEXT);
+    const submission = await this.session.submission(id, BACKGROUND_CONTEXT);
+    if (!submission) throw new TaskError("The admitted input could not be recovered; its original is retained");
+    return submission;
+  }
   useEnvironment(environment: CoordinatorEnvironment): void { this.environment = environment; }
   useHistory(history: HistoryStore): void { this.histories = history; }
   useSidechats(sidechats: SidechatStore): void { this.sidechats = sidechats; }
@@ -1075,7 +1100,6 @@ export class TaskStore {
     return this.legacy.authorizeIn(tx, target, action, task.coding !== undefined);
   }
   async verifyNative(target: NativeTarget, expected: string, allocationId?: string): Promise<void> {
-    if (!this.legacy.active && expected === "general") return;
     const permit = await this.session.commit(async tx => {
       if (target.type === "worker" && allocationId !== undefined) {
         const task = await this.taskIn(tx, target.task_id);
@@ -1085,7 +1109,7 @@ export class TaskStore {
       }
       return this.nativePermitIn(tx, target, "check");
     }, BACKGROUND_CONTEXT);
-    if (permit !== expected) throw new CodingError("Native launch authorization changed");
+    if (permit !== expected || this.legacy.covered(target)) throw new CodingError("Native launch authorization changed");
   }
   async isCodingOnlyIn(tx: Tx, id: string): Promise<boolean> {
     const task = await this.taskIn(tx, id);
@@ -1567,31 +1591,32 @@ export class TaskStore {
     return this.get(id);
   }
   async enqueue(id: string, content: string, inputId: string = randomUUID(), delivered?: TaskOutcome, mode?: InputMode, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
-    return this.enqueueActor(id, content, inputId, undefined, delivered, mode, attachments, undefined, origin, sender);
+    return this.enqueueActor({ task_id: id }, content, inputId, delivered, mode, attachments, undefined, origin, sender);
   }
   async enqueueScheduled(id: string, content: string, occurrence: ScheduledOccurrence): Promise<TaskRecord> {
     await this.budget?.resetSlice(await this.get(id, "native"));
-    return this.enqueueActor(id, content, occurrence.id, undefined, undefined, undefined, undefined, occurrence);
+    return this.enqueueActor({ task_id: id }, content, occurrence.id, undefined, undefined, undefined, occurrence);
   }
   async input(input: WorkerInput, content: string, inputId: string, mode?: InputMode, attachments?: AttachmentRef[], origin?: InputOrigin): Promise<TaskRecord> {
     const active = this.running.get(this.actorKey(input.task_id, input.agent_id));
     if (active?.turn.phase === "stopping") await active.turn.finished.catch(() => {});
     // A direct user message begins a fresh budget slice for this task.
     await this.budget?.resetSlice(await this.get(input.task_id, "native"));
-    return this.enqueueActor(input.task_id, content, inputId, input.agent_id, undefined, mode, attachments, undefined, origin);
+    return this.enqueueActor(input, content, inputId, undefined, mode, attachments, undefined, origin);
   }
   async continueAgent(id: string, agentId: string, content: string, inputId: string, call?: HostCall, mode?: InputMode, admitted?: () => void, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
     const active = this.running.get(this.actorKey(id, agentId));
     const owned = (active !== undefined && active.phase !== "closing") || call !== undefined || this.execution?.available() === true;
     if (!owned) throw new TaskError("This agent is no longer attached; its conversation is retained");
-    const task = await this.enqueueActor(id, content, inputId, agentId, undefined, mode, attachments, undefined, origin, sender);
+    const task = await this.enqueueActor({ task_id: id, agent_id: agentId }, content, inputId, undefined, mode, attachments, undefined, origin, sender);
     admitted?.();
     if (call !== undefined) return this.dispatchAgent(id, agentId, call);
     const start = await this.ensureActor({ task_id: id, agent_id: agentId });
     if (start.state === "unplaced" || start.state === "host_offline" || start.state === "unavailable") throw new TaskError(start.reason);
     return task;
   }
-  private async enqueueActor(id: string, content: string, inputId: string, agentId?: string, delivered?: TaskOutcome, mode?: InputMode, attachments?: AttachmentRef[], scheduled?: ScheduledOccurrence, origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
+  private async enqueueActor({ task_id: id, agent_id: agentId, cwd }: ActorRef & { cwd?: string }, content: string, inputId: string,
+    delivered?: TaskOutcome, mode?: InputMode, attachments?: AttachmentRef[], scheduled?: ScheduledOccurrence, origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
     validateInput(content, attachments);
     const owner = await this.get(id, "native");
     this.requireSchedulerAdmission(owner, scheduled);
@@ -1612,7 +1637,7 @@ export class TaskStore {
       await this.admit(attachments, () => this.session.commit(async (tx) => {
       await this.updateIn(tx, id, async (task) => {
         if (delivered !== undefined) this.assertSource(delivered.conversation_id);
-        await this.pushIn(tx, task, this.actor(task, agentId), input);
+        await this.pushIn(tx, task, this.actor(task, agentId), input, cwd);
       });
       if (delivered !== undefined) await this.outcomes?.deliveredIn(tx, delivered);
       }, BACKGROUND_CONTEXT));
@@ -1626,8 +1651,14 @@ export class TaskStore {
     return task;
   }
   private wakeActor(taskId: string, agentId?: string): void { this.running.get(this.actorKey(taskId, agentId))?.wake?.(); }
-  private async pushIn(tx: Tx, task: TaskRecord, actor: TaskRecord | TaskAgentRecord, input: TaskInput): Promise<void> {
-    if (queuedInput(actor, input) === undefined) actor.pending.push(input);
+  private async pushIn(tx: Tx, task: TaskRecord, actor: TaskRecord | TaskAgentRecord, input: TaskInput, requestedCwd?: string): Promise<void> {
+    if (queuedInput(actor, input) === undefined) {
+      const agentId = actor === task ? undefined : actor.id;
+      const active = this.running.get(this.actorKey(task.id, agentId));
+      const host = active?.host ?? this.recordedWorker(task, agentId)?.host;
+      await this.admitOrdinaryIn(tx, nativeConversationId(actor.conversation_id), input.id, requestedCwd, input.scheduled?.job.cwd, host?.cwd);
+      actor.pending.push(input);
+    }
     actor.state = { state: "open" };
     task.state = { state: "open" };
     await this.resetOwnerWaitIn(tx, task, actor === task);
@@ -1671,9 +1702,9 @@ export class TaskStore {
         if (input.scheduled !== undefined) { scheduled = true; continue; }
         if (scheduled && input.mode !== "steer") continue;
         const prepared = await this.prepareInput(conversation, input.content, input.attachments, active.call, input.origin, input.sender, this.actor(task, active.ref.agent_id).model ?? task.model);
-        if (!admitting()) break;
-        await conversation.submit({ type: "input", ...prepared, requestId: input.id,
-          whenBusy: input.mode === "steer" ? "steer" : "followUp" }, BACKGROUND_CONTEXT);
+        if (!admitting() || !active.host) break;
+        await this.admitOrdinaryTurn(conversation, active.host, { ...prepared, requestId: input.id,
+          whenBusy: input.mode === "steer" ? "steer" : "followUp" });
       }
     } catch { /* The durable outbox still owns admission through this actor. */ }
   }
@@ -2958,8 +2989,8 @@ export class TaskStore {
           continue;
         }
         const turnSlice = await this.budget?.currentSlice(input.task_id) ?? 0;
-        const submission = await conversation.submit({ type: "input", ...prepared, requestId: next.id,
-          whenBusy: next.mode === "steer" ? "steer" : "followUp" }, BACKGROUND_CONTEXT);
+        const submission = await this.admitOrdinaryTurn(conversation, executionHost, { ...prepared, requestId: next.id,
+          whenBusy: next.mode === "steer" ? "steer" : "followUp" });
         active.nativeActive = true;
         await this.update(task.id, (current) => {
           const currentActor = this.actor(current, input.agent_id);

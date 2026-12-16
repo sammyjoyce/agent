@@ -9,7 +9,8 @@ import { admitChange, changeScopes } from "../src/coding/admission.js";
 import { recordCodingFact } from "../src/coding/facts.js";
 import { stagePublication, type PublisherAccess } from "../src/coding/publisher.js";
 import { codingDigest, CodingError, codingOperations } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { releaseCodingScope } from "../src/coding/release.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingProof } from "../src/generated/CodingProof.js";
 import type { CodingPublication } from "../src/generated/CodingPublication.js";
@@ -42,7 +43,7 @@ async function fixture(t: TestContext, action: CodingPublication["action"]["type
   const member = input.assignments[0]; assert.ok(member);
   member.subject = head;
   for (const scope of member.scopes) if (scope.type === "repository") scope.pulls = change.pullNumber ? [change.pullNumber] : [];
-  const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+  const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "fixture", quiescent: true, observedAt: Date.now() });
   const lead = await admitChange(app.tasks, app.authority, input, change);
   assert.equal(lead.type, "created");
@@ -97,7 +98,10 @@ async function fixture(t: TestContext, action: CodingPublication["action"]["type
     await app.parked(member.id);
     return async () => { await recordCodingFact(app.session, fact(member.id, 1)); };
   }
-  return { ...forge, view, subject, policy, sibling, stage: () => stagePublication(access, subject), reopen, read, clock,
+  const release = () => releaseCodingScope(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "rollback",
+    observedAt: Date.now(), quiescent: true });
+  return { ...forge, view, subject, policy, sibling, release, admissions: (enabled: boolean) => app.authority.setAdmissions(enabled),
+    stage: () => stagePublication(access, subject), reopen, read, clock,
     resolve: async () => (await settlement(app, parentId, proofs(), subject.result, action)).resolve(),
     parked: () => app.parked(assignmentId, 1, 2), keys: async () => (await app.assignment(assignmentId)).operationKeys };
 }
@@ -153,6 +157,19 @@ for (const fault of ["head", "base", "approval", "no steps", "writer grant", "ve
     assert.equal(f.main(), f.base);
   });
 }
+
+test("disable fences publication grants, including one racing a receiver handoff", async t => {
+  const f = await fixture(t);
+  await f.admissions(false);
+  await assert.rejects(f.stage(), /disabled/);
+  assert.deepEqual(await f.keys(), []);
+  await f.admissions(true);
+  f.controls.onApply = () => f.admissions(false);
+  const key = await f.stage();
+  assert.equal((await f.read(key)).disposition, "unknown");
+  assert.deepEqual(f.consumed, []);
+  assert.equal(f.main(), f.base);
+});
 
 test("a sibling's progress during handoff cannot strand a confirmed publication", async t => {
   const f = await fixture(t);
@@ -238,6 +255,7 @@ test("a lost merge reply is read back after reopening without a second condition
   const key = await f.stage();
   const pending = await f.read(key);
   assert.equal(pending.disposition, "unknown");
+  await assert.rejects(f.release(), /uncertain publication/);
   await assert.rejects(f.resolve(), CodingError);
   assert.equal(f.main(), f.head);
   await f.reopen();

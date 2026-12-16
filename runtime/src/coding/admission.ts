@@ -154,6 +154,7 @@ export async function admitChangeIn(tx: Tx, tasks: TaskStore, authority: CodingA
   const open = parseCoding("open", await tx.doc(codingOpen));
   const original = await replayIn(tx, tasks, open, request, fingerprint);
   if (original) return { result: { type: "replayed", original } };
+  if (open.admissionsDisabled) return { result: { type: "held" } };
   if (await tasks.codingIn(tx, id)) throw new CodingError("Coding cause already in use");
   const match = change.state === "merged" && change.intent !== "postMerge" ? "obsolete"
     : await matchIn(tx, tasks, open, request, change, member, id);

@@ -26,7 +26,7 @@ type App = Awaited<ReturnType<typeof openCoding>>;
 const lane = { coordinator: "fixture", lane: "owner", epoch: "7" };
 const audience = { ...lane, principal: "fixture-owner", isolation: "private", destination: "1" };
 function access(app: App, who = audience): CodingAccess {
-  return { authority: app.authority, current: () => who, grantRef: () => "private-grant" };
+  return { authority: app.authority, current: () => who, admissionGrant: () => "private-grant" };
 }
 
 async function fixture(t: TestContext, ready?: (signal: AbortSignal) => Promise<void>) {
@@ -314,7 +314,11 @@ test("pause and stop fence siblings before wakes, resume requires a fresh grant,
   await assert.rejects(respondCodingDecision(app.tasks, a, reply(id)), CodingError);
   assert.deepEqual((await readCodingWork(app.tasks, a)).map(item => item.state), ["paused", "paused"]);
   await pump(async () => (await readCodingWork(app.tasks, a)).every(item => item.controls.includes("resume")));
-  await assert.rejects(controlCoding(app.tasks, { ...a, grantRef: () => "revoked" }, resume), CodingError);
+  await app.authority.setAdmissions(false);
+  assert.ok((await readCodingWork(app.tasks, a)).every(item => !item.controls.includes("resume")));
+  await assert.rejects(controlCoding(app.tasks, a, resume), CodingError);
+  await app.authority.setAdmissions(true);
+  await assert.rejects(controlCoding(app.tasks, { ...a, admissionGrant: () => "revoked" }, resume), CodingError);
   assert.equal(await controlCoding(app.tasks, a, resume), 2);
   assert.equal(await controlCoding(app.tasks, a, pause), 1, "replay cannot pause a later activation");
   await pump(async () => (await readCodingWork(app.tasks, a)).every(item => item.state === "waiting"));

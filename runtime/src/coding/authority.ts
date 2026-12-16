@@ -2,6 +2,8 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, type HarnessOptions, type Registry, type Storage } from "@earendil-works/pi-durable";
+import type { CodingAdmissionPlan } from "../generated/CodingAdmissionPlan.js";
+import type { CodingClaim } from "../generated/CodingClaim.js";
 import type { CodingRecoveryHold } from "../generated/CodingRecoveryHold.js";
 import type { CodingSettlement } from "../generated/CodingSettlement.js";
 import type { CodingTrustInputs } from "../generated/CodingTrustInputs.js";
@@ -12,9 +14,11 @@ import type { WriterAccess } from "./writer.js";
 import type { OperationAccess } from "./operations.js";
 import { CodingProofs } from "./proofs.js";
 import type { PublisherAccess } from "./publisher.js";
-import { CodingError, parseCoding, type ReconcileTask } from "./records.js";
+import { CodingError, codingOpen, parseCoding, type ReconcileTask } from "./records.js";
 import { inspectCoding } from "./recovery.js";
 import { installCodingSupervisor } from "./supervisor.js";
+
+const ADMISSION_MAX_AGE_MS = 60_000;
 
 type Access = { kind: "held"; reason: "restored archive" | "incomplete history" } | { kind: "compatible"; registered(): ReconcileTask };
 
@@ -91,6 +95,20 @@ export class CodingAuthority {
   private publisher?: PublisherAccess;
   private readonly writers = new Map<string, WriterAccess>();
 
+  admissionFresh({ observedAt, expiresAt }: Pick<CodingAdmissionPlan, "observedAt" | "expiresAt">) {
+    const now = this.now();
+    return observedAt <= now && now - observedAt <= ADMISSION_MAX_AGE_MS && now < expiresAt;
+  }
+
+  async setAdmissions(enabled: boolean) {
+    await this.tasks.session.commit(async tx => {
+      this.requireSupervisor(this.tasks);
+      const open = parseCoding("open", await tx.doc(codingOpen));
+      if (enabled) delete open.admissionsDisabled;
+      else open.admissionsDisabled = true;
+    }, BACKGROUND_CONTEXT, { persistence: { kind: "immediate" } });
+  }
+
   installProofs(reads: ProofReads) {
     this.requireSupervisor(this.tasks);
     return new CodingProofs(this.tasks, this, new ProofTrust(reads));
@@ -152,14 +170,15 @@ export class CodingAuthority {
           return authority.tasks;
         },
       });
-      const report = await inspectCoding(storage, installed);
+      const gates: CodingClaim[] = [];
+      const report = await inspectCoding(storage, installed, claim => gates.push(claim));
       const access: Access = await quarantined(directory) ? { kind: "held", reason: "restored archive" }
         : report.holds.some(namespaceHold) ? { kind: "held", reason: "incomplete history" }
         : { kind: "compatible", registered: installed.registered };
       installed.registered();
       if (access.kind === "held") installed.unregisterSupervisor();
       const harness = await Harness.open(storage, options, BACKGROUND_CONTEXT);
-      const tasks = new TaskStore(harness, inference);
+      const tasks = new TaskStore(harness, inference, gates);
       authority = new CodingAuthority(tasks, access, options.now ?? Date.now);
       if (access.kind === "compatible") {
         const bound = operations?.(tasks);

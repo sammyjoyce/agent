@@ -2,4 +2,4 @@
 import type { CodingProtection } from "./CodingProtection.js";
 import type { Sha256Hex } from "./Sha256Hex.js";
 
-export type CodingOpen = { assignments: Array<string>, outside: Array<CodingProtection>, leads?: Array<CodingProtection>, nativeDispatchExclusions?: Array<Sha256Hex>, };
+export type CodingOpen = { admissionsDisabled?: boolean, assignments: Array<string>, outside: Array<CodingProtection>, leads?: Array<CodingProtection>, nativeDispatchExclusions?: Array<Sha256Hex>, };

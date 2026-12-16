@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { admitChange, changeScopes, codingTaskId, protectOutside } from "../src/coding/admission.js";
 import { codingClaims, CodingError } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingSourceIntake, ResolvedSource } from "../src/coding/source-intake.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { SourceBatch } from "../src/generated/SourceBatch.js";
@@ -55,7 +55,7 @@ async function fixture(t: TestContext) {
   let active = app;
   t.after(async () => { await active.close(); await rm(directory, { recursive: true, force: true }); });
   const scopes = changeScopes(request("setup", "base"), change);
-  const drain = await beginCodingDrain(app.tasks, app.authority, scopes);
+  const drain = await beginFenceDrain(app.tasks, app.authority, scopes);
   await completeCodingDrain(app.tasks, app.authority, drain,
     { token: drain.token, inventoryRef: "empty-fixture", observedAt: Date.now(), quiescent: true });
   return { ...app, scopes, async reopen() { await active.close(); active = await open(directory); return active; } };

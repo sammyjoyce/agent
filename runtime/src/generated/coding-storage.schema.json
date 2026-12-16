@@ -759,6 +759,13 @@
             }
           ]
         },
+        "releasedBy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
         "reservations": {
           "type": "array",
           "items": {
@@ -1385,6 +1392,9 @@
             "batch": {
               "type": "string"
             },
+            "scope": {
+              "$ref": "#/$defs/CodingScope"
+            },
             "since": {
               "$ref": "#/$defs/UtcMillis"
             },
@@ -1401,7 +1411,8 @@
             "type",
             "token",
             "since",
-            "batch"
+            "batch",
+            "scope"
           ]
         },
         {
@@ -1415,6 +1426,9 @@
             },
             "observedAt": {
               "$ref": "#/$defs/UtcMillis"
+            },
+            "scope": {
+              "$ref": "#/$defs/CodingScope"
             },
             "since": {
               "$ref": "#/$defs/UtcMillis"
@@ -1433,6 +1447,7 @@
             "token",
             "since",
             "batch",
+            "scope",
             "observedAt",
             "inventoryRef"
           ]
@@ -1854,6 +1869,12 @@
     "CodingOpen": {
       "type": "object",
       "properties": {
+        "admissionsDisabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "assignments": {
           "type": "array",
           "items": {
@@ -2274,6 +2295,12 @@
       "properties": {
         "coordinator": {
           "type": "string"
+        },
+        "localOperator": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "nativeRules": {
           "type": [
@@ -4369,6 +4396,13 @@
               "type": "integer",
               "format": "uint64",
               "minimum": 0
+            },
+            "releasedBy": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
             },
             "type": {
               "type": "string",

@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { admitChange, changeScopes } from "../src/coding/admission.js";
 import { assignmentIn, codingDigest, CodingError } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingProof } from "../src/generated/CodingProof.js";
 import type { CodingProofObservation } from "../src/generated/CodingProofObservation.js";
@@ -50,7 +50,7 @@ async function fixture(t: TestContext, mode: "single" | "graph" | "managed" | "f
     evidenceId: "review", evidenceVersion: "1", state: "open" };
   let parentId: string;
   if (mode === "managed") {
-    const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+    const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
     await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "disposable", quiescent: true, observedAt: Date.now() });
     const match = await admitChange(app.tasks, app.authority, input, change);
     assert.ok(match.type === "created");

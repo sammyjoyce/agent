@@ -8,7 +8,7 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { admitChange, admitChangeIn, afterChangeCommit, changeScopes, claimKey, protectOutside } from "../src/coding/admission.js";
 import { offerCodingDecision, readCodingWork, respondCodingDecision } from "../src/coding/decisions.js";
 import { assignmentIn, codingClaims, CodingError, codingOpen, parseCoding } from "../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain, reserveLegacy } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain, reserveLegacy } from "../src/coding/scopes.js";
 import { inspectCoding } from "../src/coding/recovery.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
@@ -42,7 +42,7 @@ async function fixture(t: TestContext) {
   let closed = false;
   const close = async () => { if (!closed) await app.close(); closed = true; };
   t.after(async () => { await close(); await rm(directory, { recursive: true, force: true }); });
-  const drain = (set = scopes()) => beginCodingDrain(app.tasks, app.authority, set);
+  const drain = (set = scopes()) => beginFenceDrain(app.tasks, app.authority, set);
   const manage = async (set = scopes()) => {
     const pending = await drain(set);
     await completeCodingDrain(app.tasks, app.authority, pending, inventory(pending));

@@ -9,10 +9,11 @@ import { defineDoc } from "@earendil-works/pi-durable";
 import { admitChange, changeScopes } from "../src/coding/admission.js";
 import { offerCodingDecision, respondCodingDecision, withdrawCodingDecision } from "../src/coding/decisions.js";
 import { recordCodingFact } from "../src/coding/facts.js";
-import { assignmentIn, codingDigest, CodingError, piTaskId, reservationIn } from "../src/coding/records.js";
+import { assignmentIn, codingClaims, codingDigest, CodingError, codingOpen, piTaskId, reservationIn } from "../src/coding/records.js";
 import { codingDeliveryStatus } from "../src/coding/resolution.js";
 import { RetirementAccess, type RetirementHost, type RetirementRoute } from "../src/coding/retirement.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { releaseCodingScope } from "../src/coding/release.js";
+import { beginFenceDrain, completeCodingDrain, protectOutside, reserveLegacy } from "../src/coding/scopes.js";
 import type { CleanupPlan } from "../src/generated/CleanupPlan.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingResourceDisposition } from "../src/generated/CodingResourceDisposition.js";
@@ -57,7 +58,7 @@ async function inventory(t: TestContext, ready?: (signal: AbortSignal) => Promis
   const app = await database(t, ready);
   const input = request("retirement", "base");
   input.outcome = "Verify the isolated worktree inventory against the saved resources";
-  const drain = await beginCodingDrain(app.tasks, app.authority, changeScopes(input, change));
+  const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, change));
   const prior = await app.resources.list();
   assert.equal(prior.length, 0);
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, quiescent: true,
@@ -74,8 +75,83 @@ async function inventory(t: TestContext, ready?: (signal: AbortSignal) => Promis
     await app.resources.recordCodingResourceIn(tx, active);
     await app.resources.recordCodingResourceIn(tx, retained);
   }, context);
-  return { ...app, parentId, assignmentId, active, retained, decisions };
+  const outside = { principal: "fixture", provenance: "rollback", scopes: changeScopes(input, change) };
+  const legacy = () => reserveLegacy(app.tasks, app.authority, outside);
+  const release = () => releaseCodingScope(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "after",
+    observedAt: Date.now(), quiescent: true });
+  return { ...app, parentId, assignmentId, active, retained, decisions, release, legacy, outside, input, result };
 }
+
+test("rollback needs a fresh managed inventory and refuses outside reservations", async t => {
+  const f = await database(t);
+  const scopes = spec("base").scopes;
+  const drain = await beginFenceDrain(f.tasks, f.authority, scopes);
+  const proof = { token: drain.token, inventoryRef: "first", observedAt: Date.now(), quiescent: true } as const;
+  const release = (patch: Partial<typeof proof> = {}) => releaseCodingScope(f.tasks, f.authority, drain, { ...proof, ...patch });
+  await assert.rejects(release(), /not managed/);
+  await completeCodingDrain(f.tasks, f.authority, drain, proof);
+  await assert.rejects(release(), /fresh scope inventory/);
+  await assert.rejects(release({ observedAt: Date.now() - 60_001 }), /fresh scope inventory/);
+  await assert.rejects(release({ token: randomUUID() }), /fresh scope inventory/);
+  await protectOutside(f.session, { principal: "fixture", provenance: "external", scopes });
+  await assert.rejects(releaseCodingScope(f.tasks, f.authority, drain, { ...proof, inventoryRef: "latest", observedAt: Date.now() }), /outside reservation/);
+});
+
+test("rollback checks both directions of the claim index and the whole inventory batch", async t => {
+  const f = await database(t);
+  const scopes = [...spec("base").scopes, ...spec("other").scopes];
+  const drain = await beginFenceDrain(f.tasks, f.authority, scopes);
+  const proof = { token: drain.token, observedAt: Date.now(), inventoryRef: "fixture", quiescent: true } as const;
+  await completeCodingDrain(f.tasks, f.authority, drain, proof);
+  const fresh = { ...proof, inventoryRef: "rollback", observedAt: Date.now() };
+  const release = () => releaseCodingScope(f.tasks, f.authority, drain, fresh);
+  await assert.rejects(releaseCodingScope(f.tasks, f.authority, { ...drain, keys: drain.keys.slice(1) }, fresh), /Stale coding drain/);
+  const outside = { principal: "other", provenance: "protected", scopes: scopes.slice(1) };
+  await protectOutside(f.session, outside);
+  await f.session.commit(async tx => { (await tx.doc(codingOpen)).outside = []; }, context);
+  await assert.rejects(release(), /outstanding reservations/);
+  await assert.rejects(reserveLegacy(f.tasks, f.authority, { ...outside, scopes: scopes.slice(0, 1) }), /not available/);
+  await f.session.commit(async tx => {
+    for (const key of drain.keys) {
+      const claim = await codingClaims.valueIn(tx, key);
+      assert.ok(claim);
+      claim.reservations = [];
+    }
+    (await tx.doc(codingOpen)).leads = [{ id: "missing", fingerprint: head, claimKeys: drain.keys }];
+  }, context);
+  await assert.rejects(release(), /assignment/);
+});
+
+test("rollback never hands a live lead to a legacy writer", async t => {
+  const f = await inventory(t);
+  await assert.rejects(f.release(), /live coding lead/);
+  await assert.rejects(f.legacy(), /not available/);
+  const { resolve } = await verified(f);
+  await resolve();
+  await assert.rejects(f.release(), /pending retirement/);
+  await assert.rejects(f.legacy(), /not available/);
+});
+
+test("rollback releases only settled claims and preserves proof and admission receipts across reopen", async t => {
+  const f = await fixture(t);
+  await f.plan();
+  await f.resources.collect(host, f.access);
+  const route = (await f.assignment(f.assignmentId)).route;
+  assert.equal(route.type, "retired");
+  await f.session.waitForTask(piTaskId(route.previousTaskId), context);
+  const saved = await f.assignment(f.assignmentId);
+  await f.session.commit(async tx => { (await assignmentIn(tx, f.assignmentId)).proofRefs = []; }, context);
+  await assert.rejects(f.release(), /proof/);
+  await assert.rejects(f.legacy(), /not available/);
+  await f.session.commit(async tx => { (await assignmentIn(tx, f.assignmentId)).proofRefs = saved.proofRefs; }, context);
+  await f.release();
+  const next = await f.reopen();
+  assert.deepEqual((await next.assignment(f.assignmentId)).proofs, saved.proofs);
+  assert.deepEqual(await admitChange(next.tasks, next.authority, f.input, change), { type: "replayed", original: f.result });
+  assert.deepEqual(await admitChange(next.tasks, next.authority, request("another", "base"), change), { type: "held" });
+  assert.equal(await reserveLegacy(next.tasks, next.authority, f.outside), "reserved");
+  await f.reopen();
+});
 
 const forbidden: HostCall = async () => { throw new Error("Generic host must not receive protected work"); };
 
@@ -334,7 +410,7 @@ test("a new scope drain fences a reviewed removal even when its independent gran
   const f = await fixture(t);
   await f.plan();
   const member = (await f.parent(f.parentId)).assignments[0]; assert.ok(member);
-  await beginCodingDrain(f.tasks, f.authority, member.spec.scopes);
+  await beginFenceDrain(f.tasks, f.authority, member.spec.scopes);
   await f.resources.collect(host, f.install({ authorizedIn: async () => true }));
   assert.deepEqual(f.trace, ["resource_inspect", "resource_plan_cleanup"]);
   assert.equal(f.trees.size, 2);
@@ -437,6 +513,7 @@ for (const fault of ["lost", "wrong-receipt", "wrong-proof", "revoked", "expired
     assert.equal(invoked, 1);
     const sent = fault === "lost" || fault === "wrong-receipt" || fault === "wrong-proof";
     assert.equal(f.trees.has(f.active.id), !sent);
+    if (fault === "lost") await assert.rejects(f.release(), /uncertain removal/);
     const next = await f.reopen();
     const attempt = (await next.parent(f.parentId)).retirements?.[0]?.attempt;
     assert.deepEqual(attempt?.state, { type: "possiblySent" });

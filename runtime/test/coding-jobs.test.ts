@@ -8,7 +8,7 @@ import { createRegistry, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable
 import { BackgroundScheduler, JobRunReceiptEntry, type JobDecision } from "../src/background.js";
 import { admitChange, changeScopes } from "../src/coding/admission.js";
 import { controlCoding } from "../src/coding/decisions.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { ScheduledOccurrence } from "../src/generated/ScheduledOccurrence.js";
 import { scheduledTaskId } from "../src/scheduled.js";
@@ -56,7 +56,7 @@ async function fixture(t: TestContext, policy: Policy = async (_occurrence, plan
   }
   t.after(async () => { try { await close(); } finally { await rm(directory, { recursive: true, force: true }); } });
   async function reopen() { await close(); app = await open(); return app; }
-  const pending = await beginCodingDrain(app.tasks, app.authority, changeScopes(request("fixture", "base"), change));
+  const pending = await beginFenceDrain(app.tasks, app.authority, changeScopes(request("fixture", "base"), change));
   await completeCodingDrain(app.tasks, app.authority, pending, { token: pending.token, inventoryRef: "fixture-empty", observedAt: Date.now(), quiescent: true });
   await app.scheduler.syncJobs([job, other]);
   return { ...app, reopen, lookups, runs, plannedJobs };
@@ -111,7 +111,7 @@ test("held, obsolete and paused occurrences leave no receipt or native fallback,
   const owner = await app.scheduler.runJob(run("lead"));
   const lane = { coordinator: "fixture", lane: "owner", epoch: "7" };
   await controlCoding(app.tasks, { authority: app.authority, current: () => ({ ...lane, principal: "fixture-owner", isolation: "private", destination: "1" }),
-    grantRef: () => "private-grant" }, { ...lane, parentId: owner.task_id, requestId: "pause", expectedRevision: 1,
+    admissionGrant: () => "private-grant" }, { ...lane, parentId: owner.task_id, requestId: "pause", expectedRevision: 1,
     expectedActivation: 1, expectedControlVersion: 0, action: "pause" });
   const held = [run("held"), run("obsolete"), run("paused")];
   for (const command of held) await assert.rejects(app.scheduler.runJob(command), TaskError);

@@ -16,7 +16,7 @@ import { actAnswer, type AnswerAccess } from "../src/coding/answers.js";
 import { controlCoding, offerCodingDecision, readCodingWork, recordLegacyResolution, respondCodingDecision } from "../src/coding/decisions.js";
 import { assignmentIn, codingClaims, codingDigest, CodingError, codingOperations, parseCoding, piTaskId } from "../src/coding/records.js";
 import { inspectCoding } from "../src/coding/recovery.js";
-import { beginCodingDrain, completeCodingDrain } from "../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { openConversationDatabase } from "../src/conversation-database.js";
 import type { CodingChange } from "../src/generated/CodingChange.js";
 import type { CodingDecisionOffer } from "../src/generated/CodingDecisionOffer.js";
@@ -46,7 +46,7 @@ async function fixture(t: TestContext) {
   const input = request("answer", "base");
   input.cause.origin = "chat";
   const scopes = changeScopes(input, change);
-  const drain = await beginCodingDrain(app.tasks, app.authority, scopes);
+  const drain = await beginFenceDrain(app.tasks, app.authority, scopes);
   await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, inventoryRef: "fixture", quiescent: true, observedAt: Date.now() });
   const lead = await admitChange(app.tasks, app.authority, input, change);
   assert.equal(lead.type, "created");
@@ -138,7 +138,7 @@ async function channel(t: TestContext) {
   let frame: Frame | undefined, loseReply = false;
   const access: AnswerAccess = {
     get tasks() { return f.app.tasks; }, get authority() { return f.app.authority; }, closed: revoked.signal, timeoutMs: 10_000,
-    current: () => audience, grantRef: () => input.grantRef, currentTarget: () => target,
+    current: () => audience, answerGrant: () => input.grantRef, currentTarget: () => target,
     currentOffer: id => {
       assert.deepEqual(id, { assignmentId: offer.assignmentId, producer, turnId: offer.turnId, nativeRequestId: offer.nativeRequestId });
       return offer;
@@ -208,6 +208,26 @@ test("a changed startup plan with the original lane, head and grant reference ca
   assert.deepEqual(events, []);
   assert.deepEqual(receipts(), []);
   assert.deepEqual((await f.operation()).ordinals, []);
+});
+
+test("an expired admission plan still delivers a bound native answer after disable and restart", async t => {
+  const { f, access, events, receipts } = await channel(t);
+  const observedAt = f.app.clock.now();
+  await f.app.authority.setAdmissions(false);
+  await f.reopen();
+  f.app.clock.advance(2);
+  const intake = await CodingIntake.install(f.app.tasks, f.app.authority, { lane: lane.lane, epoch: lane.epoch,
+    policy: { coordinator: lane.coordinator, plans: [
+      { origin: { type: "chat", project: "demo" }, request: f.input, change, responders: [{ type: "unixOwner" }],
+        observedAt, expiresAt: observedAt + 1 },
+    ] } });
+  const { route } = await f.assignment();
+  assert.equal(route.type, "current");
+  await intake.connectNative(access);
+  await f.app.parked(f.offer.assignmentId, 1, route.ordinal + 1);
+  assert.deepEqual(events, ["prepare", "apply", "inspect"]);
+  assert.equal((await f.operation()).ordinals[0]?.disposition, "observed");
+  assert.equal(receipts().length, 1);
 });
 
 test("Pi resumes a reserved answer through the private receiver and only inspects after a lost reply", { timeout: 15_000 }, async t => {
@@ -282,7 +302,7 @@ test("a withdrawn grant, foreign lane, changed native question or wrong target n
   for (const changed of [{ principal: "other" }, { epoch: "8" }, { isolation: "other" }, { lane: "observer" }, { destination: "2" }]) {
     await run({ ...access, current: () => ({ ...audience, ...changed }) });
   }
-  await run({ ...access, grantRef: () => undefined });
+  await run({ ...access, answerGrant: () => undefined });
   await run({ ...access, currentOffer: () => undefined });
   for (const changed of [{ digest: "c".repeat(64) }, { writerGeneration: 2 }, { producer: { ...producer, attempt: "other" } }, { turnId: "next" },
     { nativeRequestId: "other" }, { head: "other" }, { producer: { ...producer, incarnation: "next" } }, { activation: 2 },
@@ -316,7 +336,7 @@ test("a draining scope or a draining attempt cannot prepare", async t => {
   await f.app.session.commit(async tx => { (await assignmentIn(tx, f.offer.assignmentId)).drainingAttemptRefs.push(producer.attempt); }, context);
   await run(access);
   await f.app.session.commit(async tx => { (await assignmentIn(tx, f.offer.assignmentId)).drainingAttemptRefs = []; }, context);
-  await beginCodingDrain(f.app.tasks, f.app.authority, f.scopes);
+  await beginFenceDrain(f.app.tasks, f.app.authority, f.scopes);
   await run(access);
   assert.deepEqual(events, []);
   assert.deepEqual((await f.operation()).ordinals, []);
@@ -346,6 +366,16 @@ test("a fresh head that supersedes the question during prepare cannot consume th
   assert.deepEqual((await f.operation()).ordinals, []);
 });
 
+test("a disable racing an authorized answer handoff does not strand its durable claim", async t => {
+  const { f, run, access, receipts } = await channel(t);
+  await run({ ...access, async apply(take, signal) {
+    await f.app.authority.setAdmissions(false);
+    await access.apply(take, signal);
+  } });
+  assert.equal(receipts().length, 1);
+  assert.equal((await f.operation()).ordinals[0]?.disposition, "observed");
+});
+
 for (const fault of ["revoked", "expired", "offer", "target", "pause", "stop", "drain", "superseded"] as const) {
   test(fault + " after the durable claim fences handoff, including after reopen", async t => {
     const c = await channel(t), { f, run, access } = c;
@@ -358,7 +388,7 @@ for (const fault of ["revoked", "expired", "offer", "target", "pause", "stop", "
         case "offer": f.offer.nativeRequestId = "different"; break;
         case "target": c.target.head = "c".repeat(40); break;
         case "pause": case "stop": await c.control(fault); break;
-        case "drain": await beginCodingDrain(f.app.tasks, f.app.authority, f.scopes); break;
+        case "drain": await beginFenceDrain(f.app.tasks, f.app.authority, f.scopes); break;
         case "superseded": await offerCodingDecision(f.app.tasks, f.access(), { ...f.offer, version: 2 }); break;
         default: fault satisfies never;
       }

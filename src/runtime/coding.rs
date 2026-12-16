@@ -2,7 +2,10 @@ use crate::{
     failover::Sha256Hex,
     protocol::{
         ErrorCode, RuntimeCommand, RuntimeEventKind,
-        coding_client::{CodingCaller, CodingCommand, CodingIdentity, CodingResult},
+        coding_client::{
+            CodingCaller, CodingCommand, CodingIdentity, CodingOperatorAction,
+            CodingOperatorOutcome, CodingResult,
+        },
         coding_storage::CodingDecisionReply,
     },
     runtime::{Runtime, lifecycle::RequestLifecycle},
@@ -74,6 +77,16 @@ impl CodingCaller {
     fn accepts(&self, command: &CodingCommand) -> bool {
         match command {
             CodingCommand::Inspect {} => true,
+            CodingCommand::Operate {
+                coordinator,
+                lane,
+                epoch,
+                action,
+            } => {
+                matches!(self.identity, CodingIdentity::UnixOwner {})
+                    && self.current(coordinator, lane, epoch)
+                    && action.valid()
+            }
             CodingCommand::Request {
                 coordinator,
                 lane,
@@ -119,6 +132,9 @@ impl CodingCaller {
                     ..
                 },
             ) => self.current(coordinator, lane, epoch),
+            (CodingCommand::Operate { action, .. }, CodingResult::Operate { outcome }) => {
+                action.matches(outcome)
+            }
             (CodingCommand::Request { .. }, CodingResult::Request { .. }) => true,
             (CodingCommand::Control { input }, CodingResult::Control { control_version }) => {
                 input.expected_control_version.checked_add(1) == Some(*control_version)
@@ -129,6 +145,42 @@ impl CodingCaller {
             ) => answer_receipt(input) == *receipt_id,
             _ => false,
         }
+    }
+}
+
+impl CodingOperatorAction {
+    fn valid(&self) -> bool {
+        let ids = match self {
+            Self::Disable {} | Self::Enable {} => return true,
+            Self::BeginDrain { request_ids } => request_ids,
+            Self::CompleteDrain {
+                request_ids,
+                inventory,
+            }
+            | Self::Release {
+                request_ids,
+                inventory,
+            } => {
+                if inventory.token.is_nil() || !token(&inventory.inventory_ref) {
+                    return false;
+                }
+                request_ids
+            }
+        };
+        (1..=64).contains(&ids.len()) && ids.iter().all(|id| token(id))
+    }
+
+    fn matches(&self, outcome: &CodingOperatorOutcome) -> bool {
+        use CodingOperatorOutcome as Outcome;
+        matches!(
+            (self, outcome),
+            (Self::Disable {}, Outcome::Disabled {})
+                | (Self::Enable {}, Outcome::Enabled {})
+                | (Self::BeginDrain { .. }, Outcome::Draining { .. })
+                | (Self::CompleteDrain { .. }, Outcome::Managed {})
+                | (Self::Release { .. }, Outcome::Legacy {})
+                | (_, Outcome::Blocked { .. })
+        )
     }
 }
 

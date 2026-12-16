@@ -6,7 +6,7 @@ import { admitChange, changeScopes, codingTaskId } from "../../src/coding/admiss
 import { intakeProducer, signalCodingChangeIn } from "../../src/coding/facts.js";
 import type { QuotaRequest } from "../../src/coding/quota.js";
 import { assignmentIn, codingDigest, codingOperations, parseCoding } from "../../src/coding/records.js";
-import { beginCodingDrain, completeCodingDrain } from "../../src/coding/scopes.js";
+import { beginFenceDrain, completeCodingDrain } from "../../src/coding/scopes.js";
 import { digest, uuid, writerPayloadDigest, WriterPolicy, writerTargets, type WriterAccess, type WriterAction, type WriterOffer } from "../../src/coding/writer.js";
 import type { OwnerGate } from "../../src/failover/owner-gate.js";
 import type { CodingChange } from "../../src/generated/CodingChange.js";
@@ -117,7 +117,7 @@ export async function openWriter(directory: string, options: Options) {
   async function start() {
     app.authority.requireSupervisor(app.tasks);
     if (mode === "fresh") {
-      const drain = await beginCodingDrain(app.tasks, app.authority, plan.scopes);
+      const drain = await beginFenceDrain(app.tasks, app.authority, plan.scopes);
       await completeCodingDrain(app.tasks, app.authority, drain, {
         token: drain.token, inventoryRef: "disposable-writer", observedAt: Date.now(), quiescent: true,
       });

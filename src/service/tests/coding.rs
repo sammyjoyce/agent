@@ -39,6 +39,7 @@ for await (const line of createInterface({input:process.stdin})) {
     else if (type === 'request' && command.digest !== 'a'.repeat(64)) denied();
     else if (type === 'request' && command.project === 'mismatch') reply({type:'control',controlVersion:1});
     else if (type === 'request') reply({type,match:{type:'created',parentId:'task',assignmentId:'assignment'}});
+    else if (type === 'operate') reply({type,outcome:{type:'disabled'}});
     else if (type === 'control') reply({type,controlVersion:1});
     else if (type === 'respondDecision') {
       const sorted = Object.fromEntries(Object.entries(input).sort(([a],[b])=>a < b ? -1 : a > b ? 1 : 0));
@@ -191,6 +192,31 @@ async fn current_lane_scopes_both_envelopes_and_checks_each_reply() {
     decision["digest"] = json!("b".repeat(64));
     assert_eq!(first(&service, answer(&decision)).await["code"], "internal");
     status(service.client().await).await;
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn scope_commands_reject_stale_lanes_and_mismatched_results() {
+    let service = local().await;
+    let address = first(&service, coding(json!({"type":"inspect"}))).await;
+    let lane = &address["result"];
+    let mut command = json!({"type":"operate", "coordinator":lane["coordinator"], "lane":lane["lane"],
+        "epoch":lane["epoch"], "action":{"type":"disable"}});
+    assert_eq!(
+        first(&service, coding(command.clone())).await["result"]["outcome"]["type"],
+        "disabled"
+    );
+    command["action"]["type"] = json!("enable");
+    assert_eq!(
+        first(&service, coding(command.clone())).await["code"],
+        "internal"
+    );
+    command["lane"] = json!("stale");
+    assert_eq!(
+        first(&service, coding(command)).await["code"],
+        "invalid_request"
+    );
+    assert_eq!(received(service.directory.path()).len(), 3);
     service.stop().await;
 }
 

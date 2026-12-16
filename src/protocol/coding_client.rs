@@ -14,6 +14,12 @@ use ts_rs::TS;
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CodingCommand {
     Inspect {},
+    Operate {
+        coordinator: String,
+        lane: String,
+        epoch: String,
+        action: CodingOperatorAction,
+    },
     #[serde(rename_all = "camelCase")]
     Request {
         coordinator: String,
@@ -34,6 +40,53 @@ pub enum CodingCommand {
     },
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodingScopeInventory {
+    pub token: uuid::Uuid,
+    pub since: UtcMillis,
+    pub observed_at: UtcMillis,
+    pub inventory_ref: String,
+    pub quiescent: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CodingOperatorAction {
+    Disable {},
+    Enable {},
+    BeginDrain {
+        #[schemars(length(min = 1, max = 64))]
+        request_ids: Vec<String>,
+    },
+    CompleteDrain {
+        #[schemars(length(min = 1, max = 64))]
+        request_ids: Vec<String>,
+        inventory: CodingScopeInventory,
+    },
+    Release {
+        #[schemars(length(min = 1, max = 64))]
+        request_ids: Vec<String>,
+        inventory: CodingScopeInventory,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CodingOperatorOutcome {
+    Disabled {},
+    Enabled {},
+    Draining { token: uuid::Uuid, since: UtcMillis },
+    Managed {},
+    Legacy {},
+    Blocked { reason: String },
+}
+
 pub use crate::protocol::coding_storage::CodingIdentity;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -48,6 +101,9 @@ pub struct CodingCaller {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CodingResult {
+    Operate {
+        outcome: CodingOperatorOutcome,
+    },
     Inspect {
         coordinator: String,
         lane: String,
@@ -59,7 +115,9 @@ pub enum CodingResult {
         disposition: CodingMatch,
     },
     #[serde(rename_all = "camelCase")]
-    Control { control_version: u32 },
+    Control {
+        control_version: u32,
+    },
     #[serde(rename_all = "camelCase")]
     RespondDecision {
         receipt_id: String,

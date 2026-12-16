@@ -98,6 +98,9 @@ pub struct CodingAdmissionPlan {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingPolicy {
     pub coordinator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_operator: Option<bool>,
     #[schemars(length(min = 1, max = 64))]
     pub plans: Vec<CodingAdmissionPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +374,9 @@ pub struct CodingHandoff {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingOpen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub admissions_disabled: Option<bool>,
     #[schemars(length(max = 64))]
     pub assignments: Vec<String>,
     #[schemars(length(max = 128))]
@@ -531,6 +537,10 @@ pub struct CodingClaim {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub gate: Option<CodingGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(with = "Option<String>", regex(pattern = r"^[0-9a-f]{64}$"))]
+    pub released_by: Option<Sha256Hex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub link: Option<CodingLink>,
@@ -768,12 +778,14 @@ pub enum CodingGate {
         token: String,
         since: UtcMillis,
         batch: String,
+        scope: CodingScope,
     },
     #[serde(rename_all = "camelCase")]
     Managed {
         token: String,
         since: UtcMillis,
         batch: String,
+        scope: CodingScope,
         observed_at: UtcMillis,
         inventory_ref: String,
     },
@@ -904,6 +916,10 @@ pub enum CodingSupervisorRoute {
         previous_task_id: u64,
         ordinal: u32,
         arm: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(with = "Option<String>", regex(pattern = r"^[0-9a-f]{64}$"))]
+        released_by: Option<Sha256Hex>,
     },
     #[serde(rename_all = "camelCase")]
     Orphaned {

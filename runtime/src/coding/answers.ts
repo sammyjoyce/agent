@@ -5,7 +5,9 @@ import type { CodingAnswer } from "../generated/CodingAnswer.js";
 import type { CodingAssignment } from "../generated/CodingAssignment.js";
 import type { CodingCheckpoint } from "../generated/CodingCheckpoint.js";
 import type { CodingDecision } from "../generated/CodingDecision.js";
+import type { CodingOpen } from "../generated/CodingOpen.js";
 import type { CodingParent } from "../generated/CodingParent.js";
+import { validCoding } from "../protocol.js";
 import type { TaskStore } from "../tasks.js";
 import { codingTaskId } from "./admission.js";
 import { checkIntake, claimLink, holderFor, leadIndex } from "./changes.js";
@@ -30,14 +32,14 @@ export type AnswerAccess = CodingNoticeAccess & {
   readonly tasks: TaskStore;
   readonly closed: AbortSignal;
   readonly timeoutMs: number;
-  grantRef(parentId: string, fingerprint: string): string | undefined;
+  answerGrant(parentId: string, fingerprint: string): string | undefined;
   currentTarget(key: string): Target | undefined;
   prepare(subject: Subject, signal: AbortSignal): Promise<Challenge | undefined>;
   apply(take: () => Challenge | undefined, signal: AbortSignal): Promise<void>;
   inspect(key: string, signal: AbortSignal): Promise<Resolution | undefined>;
 };
 
-export type NativeReceiver = Omit<AnswerAccess, "tasks" | "authority" | "current" | "grantRef">;
+export type NativeReceiver = Omit<AnswerAccess, "tasks" | "authority" | "current" | "answerGrant">;
 
 export function nextAnswer(assignment: CodingAssignment, access: AnswerAccess | undefined, now: number) {
   if (!access || access.closed.aborted) return;
@@ -67,9 +69,13 @@ function owner(access: AnswerAccess, subject: Subject) {
 
 function current(access: AnswerAccess, { subject, target, fingerprint, deadline }: Extract<Work, { action: "prepare" }>, now: number) {
   const { assignmentId, producer, turnId, nativeRequestId } = subject.offer;
-  return now < deadline && owner(access, subject) && access.grantRef(subject.offer.parentId, fingerprint) === target.grantRef &&
+  return now < deadline && owner(access, subject) && access.answerGrant(subject.offer.parentId, fingerprint) === target.grantRef &&
     isDeepStrictEqual(access.currentTarget(subject.key), target) &&
     isDeepStrictEqual(access.currentOffer({ assignmentId, producer: { ...producer }, turnId, nativeRequestId }), subject.offer);
+}
+
+function membershipDigest({ admissionsDisabled: _disabled, ...open }: CodingOpen) {
+  return codingDigest(open);
 }
 
 async function managedScopeIn(tx: Tx, { parent, assignment }: Snapshot) {
@@ -179,6 +185,7 @@ export async function actAnswer(runtime: Runtime, context: Context, checkpoint: 
   const valid = (now: number) => !signal.aborted && now >= start && now < challenge.expiresAt && current(access, plan, now);
   const challengeDigest = codingDigest(challenge);
   let claimed: string | undefined;
+  let membership: string | undefined;
   await runtime.commit(async tx => {
     const snapshot = await read(tx);
     if (!snapshot || snapshot.observed !== observed) return;
@@ -194,6 +201,7 @@ export async function actAnswer(runtime: Runtime, context: Context, checkpoint: 
     answer.delivery = { type: "unknown" };
     markChanged(snapshot.assignment);
     parseCoding("operation", operation);
+    membership = membershipDigest(await tx.doc(codingOpen));
     claimed = (await read(tx))?.observed;
   }, context, { persistence: { kind: "immediate" } });
   if (!claimed) return;
@@ -202,8 +210,10 @@ export async function actAnswer(runtime: Runtime, context: Context, checkpoint: 
   const observer = access.tasks.session.observeCommits({ advance({ changes }) {
     for (const change of changes) {
       if (change.type === "task" && change.value.id === runtime.taskId) permit = undefined;
-      if (change.type === "document" && (change.record.kind === codingOpen.definition.kind ||
-          (change.record.key && plan.watched.has(change.record.key)))) permit = undefined;
+      if (change.type !== "document") continue;
+      if (change.record.key && plan.watched.has(change.record.key)) permit = undefined;
+      if (change.record.kind === codingOpen.definition.kind && (change.kind !== "change" || !validCoding("open", change.value) ||
+          membershipDigest(change.value) !== membership)) permit = undefined;
     }
   }, end() { permit = undefined; } });
   try {
