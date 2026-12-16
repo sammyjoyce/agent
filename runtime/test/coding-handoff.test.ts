@@ -109,7 +109,7 @@ for (const early of [true, false]) {
   });
 }
 
-test("a mixed repair waits for one native answer and child delivery after the conditional merge", { timeout: 15_000 }, async t => {
+async function runMixedRepair(t: TestContext, reply: ReturnType<typeof fauxAssistantMessage>) {
   const state = await setup(t, "repair");
   const { change, condition, parentId, forge, target } = state;
   assert.ok(forge);
@@ -136,22 +136,44 @@ test("a mixed repair waits for one native answer and child delivery after the co
   const conversation = await tasks.conversation(recipient.conversation_id);
   await tasks.selection(parentId, fixtureModel);
   await tasks.dispatch(parentId, { ...node, cwd: "/workspace/example" }, async () => ({ type: "spawned", binding }));
-  faux.setResponses([fauxAssistantMessage("The reply is drafted, not sent.")]);
+  faux.setResponses([reply]);
   tasks.useActorExecution({ available: () => true, extensions: () => [], bind: () => () => {},
     call: async () => { throw new Error("The handoff must not run a host command"); } });
   try {
     const start = await tasks.ensureActor({ task_id: parentId });
     assert.equal(start.state, "started");
     await start.exit;
-    assert.equal(await handoffStatus(tasks, condition), "answered");
-    await change(verified);
-    await change(armed);
-    assert.deepEqual((await tasks.get(parentId)).pending, []);
     assert.equal(faux.state.callCount, 1);
     const native = await session.commit(tx => tx.submissionByRequest(conversation.id, input.id), context);
     assert.ok(native?.type === "input" && native.status === "done");
     assert.equal(native.requestId, input.id);
   } finally { await tasks.detachActors(); }
+  return { state, key, forge, resolve, verified };
+}
+
+for (const reply of ["blank", "length-stopped"] as const) {
+  test("a mixed repair cannot settle with a " + reply + " native answer", { timeout: 15_000 }, async t => {
+    const answer = reply === "blank" ? fauxAssistantMessage("   ") : fauxAssistantMessage("The reply is drafted", { stopReason: "length" });
+    const { state, resolve } = await runMixedRepair(t, answer);
+    await state.reopen();
+    const { app, parentId } = state;
+    const journal = new SourceJournal(app.session, app.tasks);
+    for (const { outcome } of await journal.events({ provider: "task_outcomes", thread_id: parentId, pending: true })) {
+      if (outcome) await app.session.commit(tx => journal.deliveredIn(tx, outcome), context);
+    }
+    await assert.rejects(resolve(), /Coding continuation has no native answer/);
+    assert.equal((await app.tasks.get(parentId)).state.state, "open");
+  });
+}
+
+test("a mixed repair waits for one native answer and child delivery after the conditional merge", { timeout: 15_000 }, async t => {
+  const { state, key, forge, resolve, verified } = await runMixedRepair(t, fauxAssistantMessage("The reply is drafted, not sent."));
+  const { change, condition, parentId } = state;
+  assert.equal(await handoffStatus(state.app.tasks, condition), "answered");
+  await change(verified);
+  await change(armed);
+  assert.deepEqual((await state.app.tasks.get(parentId)).pending, []);
+  assert.equal(state.app.faux.state.callCount, 1);
   await state.reopen();
   assert.equal(await handoffStatus(state.app.tasks, condition), "answered");
   const journal = new SourceJournal(state.app.session, state.app.tasks);

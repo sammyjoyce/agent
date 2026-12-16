@@ -35,7 +35,8 @@ export function localForge(directory: string, now: () => number, action: CodingP
     checksDigest: codingDigest(review.checks), approvalDigest: review.approvalDigest } : action === "push" ?
     { type: action, expectedHead: base } : { type: action, bodyDigest };
   const events: string[] = [], consumed: string[] = [];
-  const controls = { connected: true, hide: false, lost: false, mismatch: "", onApply: (): void | Promise<void> => {}, onPrepare: () => {} };
+  const controls = { connected: true, hide: false, lost: false, mismatch: "", challengeMs: 5_000,
+    onApply: (): void | Promise<void> => {}, onPrepare: () => {} };
   function receiver(subject: CodingPublication) {
     const subjectDigest = codingDigest(subject);
     const grant = { publisher: "independent-publisher", grantRef: "separate-authorization", budgetRef: "private-budget", subjectDigest,
@@ -49,7 +50,7 @@ export function localForge(directory: string, now: () => number, action: CodingP
       async prepare(key, approved) {
         events.push("prepare");
         if (codingDigest(grant) !== codingDigest(approved)) return;
-        challenge = { key, nonce: codingDigest(randomUUID()), subjectDigest, grantDigest: codingDigest(grant), expiresAt: now() + 5000 };
+        challenge = { key, nonce: codingDigest(randomUUID()), subjectDigest, grantDigest: codingDigest(grant), expiresAt: now() + controls.challengeMs };
         controls.onPrepare();
         return challenge;
       },

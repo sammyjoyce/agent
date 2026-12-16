@@ -128,7 +128,8 @@ for (const action of ["push", "openPull", "mergePull"] as const) {
   });
 }
 
-for (const fault of ["head", "base", "approval", "no steps", "writer grant", "verifier grant", "missing grant", "writer", "unverified", "PR only"] as const) {
+for (const fault of ["head", "base", "approval", "no steps", "writer grant", "verifier grant", "missing grant",
+  "grant over 60 seconds", "writer", "unverified", "PR only"] as const) {
   test("publisher refuses to stage changed or missing evidence: " + fault, async t => {
     const f = await fixture(t), { view, review } = f;
     switch (fault) {
@@ -146,6 +147,7 @@ for (const fault of ["head", "base", "approval", "no steps", "writer grant", "ve
       case "writer grant": view.grant.grantRef = "private-grant"; break;
       case "verifier grant": view.grant.grantRef = f.policy.grantRef; break;
       case "missing grant": view.grant.grantRef = ""; break;
+      case "grant over 60 seconds": view.grant.expiresAt = view.grant.observedAt + 60_001; break;
       case "writer": view.grant.publisher = "writer"; break;
       case "unverified": f.policy.valid = false; break;
       case "PR only": view.grant.subjectDigest = codingDigest({ ...f.subject, action: { type: "openPull", bodyDigest: codingDigest("draft") } }); break;
@@ -171,6 +173,27 @@ test("disable fences publication grants, including one racing a receiver handoff
   assert.equal(f.main(), f.base);
 });
 
+test("a 60-second publisher grant and a 15-second receiver challenge permit one merge", async t => {
+  const f = await fixture(t);
+  f.view.grant.expiresAt = f.view.grant.observedAt + 60_000;
+  f.controls.challengeMs = 15_000;
+  const key = await f.stage();
+  assert.equal((await f.read(key)).disposition, "observed");
+  assert.deepEqual(f.consumed, [key]);
+  assert.equal(f.main(), f.head);
+});
+
+test("a receiver challenge over 15 seconds cannot authorize a merge", async t => {
+  const f = await fixture(t);
+  f.controls.challengeMs = 15_001;
+  await f.stage();
+  await f.parked();
+  assert.deepEqual(f.events, ["prepare"]);
+  assert.deepEqual(f.consumed, []);
+  assert.equal(f.main(), f.base);
+  await assert.rejects(f.resolve(), CodingError);
+});
+
 test("a sibling's progress during handoff cannot strand a confirmed publication", async t => {
   const f = await fixture(t);
   f.controls.onApply = await f.sibling();
@@ -180,7 +203,7 @@ test("a sibling's progress during handoff cannot strand a confirmed publication"
   assert.deepEqual(f.consumed, [key]);
 });
 
-for (const fault of ["verifier revoked", "verifier grant replaced", "publisher grant replaced"] as const) {
+for (const fault of ["verifier revoked", "verifier grant replaced", "publisher grant replaced", "head changed only in publisher view"] as const) {
   test("the receiver cannot consume a stale publication: " + fault, async t => {
     const f = await fixture(t);
     f.controls.onApply = () => {
@@ -188,6 +211,7 @@ for (const fault of ["verifier revoked", "verifier grant replaced", "publisher g
         case "verifier revoked": f.policy.valid = false; break;
         case "verifier grant replaced": f.policy.grantRef = "replacement"; break;
         case "publisher grant replaced": f.view.grant.grantRef = "replacement"; break;
+        case "head changed only in publisher view": f.view.head = f.different; break;
         default: fault satisfies never; assert.fail();
       }
     };
@@ -195,6 +219,7 @@ for (const fault of ["verifier revoked", "verifier grant replaced", "publisher g
     assert.equal((await f.read(key)).disposition, "unknown");
     assert.deepEqual(f.consumed, []);
     assert.equal(f.main(), f.base);
+    assert.equal(f.pull(), f.head);
     await assert.rejects(f.resolve(), CodingError);
   });
 }
