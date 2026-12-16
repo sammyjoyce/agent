@@ -3,7 +3,7 @@ use std::{
     ffi::CString,
     fs::File,
     io::{self, Read, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU16,
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -206,11 +206,19 @@ impl Allocation {
                     allocation.locks.push(held);
                 }
                 HostResource::LoopbackTcp { port } => {
-                    let socket = TcpSocket::new_v4()?;
-                    socket
-                        .bind((Ipv4Addr::LOCALHOST, port.get()).into())
-                        .context("Loopback port is busy")?;
-                    allocation.ports.push(socket);
+                    let ipv4 = TcpSocket::new_v4()?;
+                    ipv4.bind((Ipv4Addr::LOCALHOST, port.get()).into())
+                        .context("IPv4 loopback port is busy")?;
+                    allocation.ports.push(ipv4);
+                    let ipv6 = match TcpSocket::new_v6() {
+                        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => continue,
+                        socket => socket?,
+                    };
+                    match ipv6.bind((Ipv6Addr::LOCALHOST, port.get()).into()) {
+                        Ok(()) => allocation.ports.push(ipv6),
+                        Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => continue,
+                        Err(error) => return Err(error).context("IPv6 loopback port is busy"),
+                    }
                 }
             }
         }
