@@ -102,7 +102,13 @@ impl DirectoryIdentity {
 
 pub struct SourceReservation<'a> {
     source: &'a DirectoryIdentity,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for SourceReservation<'_> {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl<'a> SourceReservation<'a> {
@@ -110,10 +116,7 @@ impl<'a> SourceReservation<'a> {
         let lock = source.reopen()?;
         lock.try_lock()
             .context("Private artifact source unavailable")?;
-        Ok(Self {
-            source,
-            _lock: lock,
-        })
+        Ok(Self { source, lock })
     }
 
     pub fn source(&self) -> &DirectoryIdentity {
@@ -492,13 +495,20 @@ fn open_at(parent: RawFd, path: &CStr, flags: i32, resolve: u64) -> Result<File>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coding_link::sandbox::Allocation;
+    use crate::{coding_link::sandbox::Allocation, serialized_spawn::SerializedSpawn};
     use std::{
         fs,
         os::unix::{
             fs::{PermissionsExt, symlink},
             net::UnixListener,
         },
+        process::{Command, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
     };
     use tempfile::{TempDir, tempdir};
 
@@ -820,5 +830,69 @@ mod tests {
         let after = Pass::run(guard.source(), &limits, false).unwrap();
         assert_eq!(before.0, after.0);
         assert_ne!(before.1, after.1);
+    }
+
+    #[test]
+    fn dropped_reservation_releases_lock_across_concurrent_child_spawns() {
+        let root = directory();
+        let source = pin(&root);
+        let held = SourceReservation::acquire(&source).unwrap();
+        assert!(SourceReservation::acquire(&source).is_err());
+        drop(held);
+
+        let exe = std::env::current_exe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner_stop = Arc::clone(&stop);
+        let spawner_count = Arc::clone(&spawns);
+        let spawner = thread::spawn(move || {
+            while !spawner_stop.load(Ordering::Relaxed) {
+                let status = Command::new(&exe)
+                    .args(["--exact", "__pickup_lock_race_noop__", "--quiet"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status_serialized()
+                    .unwrap();
+                assert!(status.success());
+                spawner_count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let wait_start = Instant::now();
+        while spawns.load(Ordering::Relaxed) == 0 && wait_start.elapsed() < Duration::from_secs(5) {
+            thread::yield_now();
+        }
+        assert!(spawns.load(Ordering::Relaxed) > 0, "spawner did not start");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut attempts = 0usize;
+        let mut failures = 0usize;
+        let mut first_error = None;
+        while (attempts < 2_000 || spawns.load(Ordering::Relaxed) < 64) && Instant::now() < deadline
+        {
+            let guard = match SourceReservation::acquire(&source) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    failures += 1;
+                    if first_error.is_none() {
+                        first_error = Some(format!("{error:#}"));
+                    }
+                    attempts += 1;
+                    thread::yield_now();
+                    continue;
+                }
+            };
+            drop(guard);
+            attempts += 1;
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().unwrap();
+        let total_spawns = spawns.load(Ordering::Relaxed);
+        assert_eq!(
+            failures, 0,
+            "{failures}/{attempts} acquisitions failed across {total_spawns} child spawns; first error: {first_error:?}"
+        );
     }
 }
