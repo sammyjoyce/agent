@@ -105,7 +105,7 @@ fn target(ready: &RuntimeEventKind, node: &AgentNode) -> ObservationTarget {
     ObservationTarget {
         route: CodingRoute {
             version: 1,
-            host_id: HOST.into(),
+            host_id: node.host_id.clone(),
             profile: CodingProfile::Portable,
             endpoint: node
                 .capabilities
@@ -259,6 +259,79 @@ async fn legacy_replacement_and_wrong_version_have_no_read_authority() {
         worker.close().await;
     }
     first.close().await;
+    close(runtime).await;
+}
+
+#[tokio::test]
+async fn rollout_refuses_a_third_node_inspection_and_a_ninth_overall_without_eviction() {
+    let (directory, runtime) = runtime().await;
+    let (template, mut policy) = node(directory.path(), false);
+    let access = policy.nodes.remove(HOST).unwrap();
+    let nodes = (0..5)
+        .map(|_| {
+            let mut worker = template.clone();
+            worker.host_id = Uuid::new_v4().to_string();
+            policy.nodes.insert(worker.host_id.clone(), access.clone());
+            worker
+        })
+        .collect::<Vec<_>>();
+    let broker = broker(directory.path(), None, Some(policy), &runtime);
+    let mut workers = Vec::new();
+    for node in &nodes {
+        workers.push(
+            Worker::register(broker.clone(), runtime.clone(), node.clone(), Some(PEER)).await,
+        );
+    }
+    let mut pending = Vec::new();
+    for (index, (worker, ready)) in workers.iter_mut().enumerate() {
+        let node = &nodes[index];
+        let describe = || {
+            let target = Box::new(target(ready, node));
+            effect(&node.host_id, HostCommand::Describe { target })
+        };
+        let slots = [2, 2, 2, 1, 1];
+        for _ in 0..slots[index] {
+            let broker = broker.clone();
+            let request = describe();
+            let reply = tokio::spawn(async move { broker.execute(request).await });
+            let RuntimeEventKind::HostCall { call_id, command } = event(&mut worker.reader).await
+            else {
+                panic!("expected an inspection");
+            };
+            let HostCommand::Describe { target } = *command else {
+                panic!("expected describe");
+            };
+            pending.push((index, call_id, target, reply));
+        }
+        if index == 0 || index == 4 {
+            tokio::select! {
+                result = broker.execute(describe()) => refused(result),
+                frame = event(&mut worker.reader) => panic!("dispatched excess inspection: {frame:?}"),
+            }
+        }
+    }
+    for (index, call_id, target, reply) in pending {
+        let result = HostResult::Described {
+            target: target.clone(),
+            rex_api_revision: 18,
+            available_inspections: 1,
+            observed_at_ms: 1,
+            containment_verified: false,
+            anomaly_version: None,
+        };
+        write_frame(
+            &mut workers[index].0.writer,
+            &RuntimeCommand::HostReply { call_id, result },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(reply.await.unwrap(), HostResult::Described { target: actual, .. } if actual == target)
+        );
+    }
+    for (worker, _) in workers {
+        worker.close().await;
+    }
     close(runtime).await;
 }
 

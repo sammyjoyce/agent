@@ -8,14 +8,8 @@ import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingOperatorAction } from "../src/generated/CodingOperatorAction.js";
 import type { CodingCommand } from "../src/generated/CodingCommand.js";
 import type { CodingAdmissionPlan } from "../src/generated/CodingAdmissionPlan.js";
-import { openCoding, request, spec } from "./fixtures/coding-runtime.js";
+import { intakeConfig, openCoding, request, spec } from "./fixtures/coding-runtime.js";
 import { coordinatorWorld } from "./fixtures/coordinator-world.js";
-
-function table(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(table).join(", ") + "]";
-  if (value !== null && typeof value === "object") return "{ " + Object.entries(value).map(([key, child]) => key + " = " + table(child)).join(", ") + " }";
-  return JSON.stringify(value);
-}
 
 test("chat with no policy refuses a managed or draining cwd before accepting input", { timeout: 30_000 }, async t => {
   const world = await coordinatorWorld(t, async ([home]) => {
@@ -57,7 +51,7 @@ test("service and bridge bind the native request to the same plan as the owner w
   const world = await coordinatorWorld(t, async ([home]) => {
     const state = join(home, "state");
     await writeFile(join(state, "coordinator-id"), coordinator);
-    await appendFile(join(home, "agent.toml"), "coding_intake = " + table({ coordinator, plans: [plan], localOperator: true }) + "\n");
+    await appendFile(join(home, "agent.toml"), intakeConfig({ coordinator, plans: [plan], localOperator: true }));
   });
   const run = async (command: CodingCommand, native = false) => {
     const frames = await world.exchange(native ? { type: "native", request: { type: "coding", command } } : { type: "coding", command });

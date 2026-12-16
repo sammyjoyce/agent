@@ -38,6 +38,8 @@ export interface CoordinatorHost {
 }
 
 export interface WorldOptions {
+  readonly prepareOwner?: (state: string) => Promise<void>;
+  readonly runtimeEntry?: string;
   /** Gives both coordinator hosts an `[apns]` section and sends their pushes to a local origin. */
   readonly apns?: boolean;
   /** Gives the worker host a read-only credential and makes it read the owner record this often. */
@@ -100,13 +102,12 @@ function groupAlive(group: number): boolean {
 /**
  * A runtime directory laid out as an installation's is: the Pi child's entry
  * with the built `failover` scripts and the database script beside it, where
- * Rust looks for them. The entry is the fixture that replaces only the model
- * provider.
+ * Rust looks for them. The default entry replaces only the model provider.
  */
-async function runtimeBesideBuiltScripts(t: TestContext): Promise<string> {
+async function runtimeBesideBuiltScripts(t: TestContext, entry = "./coordinator-runtime.js"): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "agent-failover-runtime-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  await symlink(fileURLToPath(new URL("./coordinator-runtime.js", import.meta.url)), join(directory, "coordinator-runtime.js"));
+  await symlink(fileURLToPath(new URL(entry, import.meta.url)), join(directory, "coordinator-runtime.js"));
   await symlink(fileURLToPath(new URL("../../src/failover", import.meta.url)), join(directory, "failover"));
   await symlink(fileURLToPath(new URL("../../src/backup-database.js", import.meta.url)), join(directory, "backup-database.js"));
   return join(directory, "coordinator-runtime.js");
@@ -115,13 +116,14 @@ async function runtimeBesideBuiltScripts(t: TestContext): Promise<string> {
 /**
  * Two hosts that may own one coordinator, one worker host, and the real
  * authority Worker on the local workerd this test file shares. Every process
- * is the production binary. The Pi child is the production bridge with only
- * the model provider replaced. It returns with the owner's state directory
+ * is the production binary. The Pi child runs the production bridge.
+ * It returns with the owner's state directory
  * made by a coordinator without failover, nothing enrolled, and nothing running.
  */
 export async function failoverWorld(t: TestContext, options: WorldOptions = {}) {
-  const authority = await failoverCoordinator(t), runtime = await runtimeBesideBuiltScripts(t);
+  const authority = await failoverCoordinator(t), runtime = await runtimeBesideBuiltScripts(t, options.runtimeEntry);
   const base = await coordinatorWorld(t, async (homes) => {
+    await options.prepareOwner?.(join(homes[0], "state"));
     await writeFile(join(homes[0], "state", "coordinator-id"), authority.id, { mode: 0o600 });
   }, runtime);
   const { directory, homes, until } = base;
