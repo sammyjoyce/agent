@@ -10,6 +10,7 @@ import { BackgroundScheduler } from "../src/background.js";
 import { changeScopes } from "../src/coding/admission.js";
 import { CodingIntake } from "../src/coding/intake.js";
 import { assignmentIn, codingDigest, CodingError } from "../src/coding/records.js";
+import { ReviewDisposition } from "../src/coding/review-disposition.js";
 import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import { CoordinatorEnvironment } from "../src/environment.js";
 import { LocalFiles } from "../src/failover/retained-files.js";
@@ -17,6 +18,7 @@ import { FeedbackDispatcher } from "../src/feedback-dispatch.js";
 import { FeedbackStore } from "../src/feedback.js";
 import type { SourceBatch } from "../src/generated/SourceBatch.js";
 import { SourceJournal } from "../src/sources.js";
+import { TaskBudgetDoc } from "../src/task_budget_ledger.js";
 import { TaskError, type HostCall } from "../src/tasks.js";
 import { binding, host as fixtureHost } from "./delegation.js";
 import type { CodingDecisionOffer } from "../src/generated/CodingDecisionOffer.js";
@@ -56,6 +58,154 @@ async function fixture(t: TestContext) {
   const open = () => CodingIntake.install(app.tasks, app.authority, startup);
   return { ...app, registry, directory, plan, startup, command, open, reopen };
 }
+
+async function heldFixture(t: TestContext) {
+  const app = await fixture(t), journal = new SourceJournal(app.session, app.tasks);
+  const source = { provider: "github", account: "fixture" }, thread = { ...source, thread_id: "12" };
+  const page = { source, coverage: { status: "complete" } } as const;
+  const event = { id: "event", source: thread, title: "Review", text: "Untrusted input" };
+  const first = await journal.admitPoll({ ...page, checkpoint: { value: "one" }, events: [
+    { ...event, version: "one", github: { kind: "other", subject_type: "Issue" } },
+  ] }, null, undefined);
+  const old = await app.tasks.create({ title: "Original task", outcome: "Original outcome", sources: [thread] });
+  await app.tasks.enqueue(old.id, "Do not run this", "old-input");
+  await app.tasks.update(old.id, current => {
+    current.worker = { state: "bound", allocation_id: "old", binding, host: fixtureHost };
+  });
+  await journal.admitPoll({ ...page, checkpoint: { value: "two" }, events: [
+    { ...event, version: "two", github: { kind: "pull_request", repository: "example/demo", repository_id: "base", number: 12 } },
+  ] }, first.state.checkpoint, undefined);
+  await assert.rejects(app.tasks.enqueue(old.id, "Approve", "reply", "user"), TaskError);
+  app.plan.origin = { type: "chat", project: "demo", heldTaskId: old.id };
+  const commandFor = (plan: CodingAdmissionPlan) => ({ ...app.command, requestId: plan.request.cause.requestId,
+    digest: codingDigest(["agent.coding.plan", 1, plan.origin, plan.request, plan.change]) });
+  return { ...app, old: await app.tasks.get(old.id), commandFor, approval: commandFor(app.plan) };
+}
+
+test("only a fresh Unix owner request for the pinned private PR plan can dispose of a held task", async t => {
+  const app = await heldFixture(t), service = await app.open();
+  for (const caller of [peer, { ...owner, lane: "old" }, { ...owner, epoch: "old" }]) {
+    await assert.rejects(service.run(caller, app.approval), CodingError);
+  }
+  for (const changed of [app.command, { ...app.approval, project: "elsewhere" }, { ...app.approval, effect: "review" } as const,
+    { ...app.approval, head: "2".repeat(40) }, { ...app.approval, epoch: "old" }]) {
+    await assert.rejects(service.run(owner, changed), CodingError);
+  }
+  const otherGrant = structuredClone(app.plan);
+  otherGrant.request.grantRef = "different-grant";
+  await assert.rejects(service.run(owner, app.commandFor(otherGrant)), CodingError);
+  const otherPull = structuredClone(app.plan);
+  otherPull.change.pullNumber = 13;
+  await assert.rejects(service.run(owner, app.commandFor(otherPull)), CodingError);
+  const paused = await app.tasks.create({ title: "Unclassified pause", outcome: "Do not renew" });
+  await app.session.commit(async tx => {
+    (await tx.doc(TaskBudgetDoc, paused.id, null)).paused = { at: app.clock.now(), reason: "old budget" };
+  }, context);
+  for (const change of [
+    (plan: CodingAdmissionPlan) => { plan.request.mode = "mixed"; },
+    (plan: CodingAdmissionPlan) => { plan.request.isolation = "public"; },
+    (plan: CodingAdmissionPlan) => { plan.change.checkout = fixtureHost.cwd; },
+    (plan: CodingAdmissionPlan) => { plan.change.state = "closed"; },
+    (plan: CodingAdmissionPlan) => {
+      delete plan.change.pullNumber;
+      for (const scope of plan.request.assignments.flatMap(spec => spec.scopes)) if (scope.type === "repository") scope.pulls = [];
+    },
+    (plan: CodingAdmissionPlan) => { plan.origin = { type: "chat", project: "demo", heldTaskId: "missing" }; },
+    (plan: CodingAdmissionPlan) => { plan.origin = { type: "chat", project: "demo", heldTaskId: paused.id }; },
+  ]) {
+    const plan = structuredClone(app.plan);
+    change(plan);
+    app.startup.policy.plans = [plan];
+    await assert.rejects((await app.open()).run(owner, app.commandFor(plan)), CodingError);
+  }
+  app.clock.advance(60_001);
+  await assert.rejects(service.run(owner, app.approval), CodingError);
+  assert.equal((await app.session.snapshot(ReviewDisposition, app.old.id, context))?.approval, undefined);
+  assert.deepEqual(await app.live(), []);
+  assert.deepEqual(await app.tasks.get(app.old.id), app.old);
+  assert.equal((await app.session.snapshot(TaskBudgetDoc, paused.id, context))?.paused?.reason, "old budget");
+});
+
+test("an earlier admission is not a disposition, and joining a different grant rolls back both receipts", async t => {
+  const app = await heldFixture(t), ordinary = structuredClone(app.plan);
+  ordinary.origin = { type: "chat", project: "demo" };
+  app.startup.policy.plans = [ordinary];
+  const first = await (await app.open()).run(peer, app.command);
+  assert.ok(first.type === "request" && first.match.type === "created");
+  const { parentId, assignmentId } = first.match;
+  await app.parked(assignmentId);
+  app.startup.policy.plans = [app.plan];
+  await assert.rejects((await app.open()).run(owner, app.approval), CodingError);
+  const successor = structuredClone(app.plan);
+  successor.request.cause.requestId = "independent";
+  successor.request.grantRef = "substitution";
+  app.startup.policy.plans = [ordinary, successor];
+  await assert.rejects((await app.open()).run(owner, app.commandFor(successor)), CodingError);
+  assert.equal((await app.session.snapshot(ReviewDisposition, app.old.id, context))?.approval, undefined);
+  assert.equal((await app.parent(parentId)).intake?.length, 1);
+  successor.request.grantRef = ordinary.request.grantRef;
+  ordinary.origin.project = "unrelated";
+  await assert.rejects((await app.open()).run(owner, app.commandFor(successor)), CodingError);
+  ordinary.origin.project = "demo";
+  ordinary.expiresAt = app.clock.now() + 1;
+  app.clock.advance(1);
+  await assert.rejects((await app.open()).run(owner, app.commandFor(successor)), CodingError);
+  ordinary.expiresAt = app.plan.expiresAt;
+  const accepted = await (await app.open()).run(owner, app.commandFor(successor));
+  assert.deepEqual(accepted, { type: "request", match: { type: "joined", parentId, assignmentId } });
+  assert.equal((await app.session.snapshot(ReviewDisposition, app.old.id, context))?.approval?.parentId, parentId);
+  assert.equal((await app.live()).length, 1);
+  assert.deepEqual(await app.tasks.get(app.old.id), app.old);
+});
+
+test("competing dispositions admit one isolated parent and retries never reopen the legacy writer", async t => {
+  const app = await heldFixture(t);
+  const competing = structuredClone(app.plan);
+  competing.request.cause.requestId = "competing";
+  app.startup.policy.plans.push(competing);
+  const service = await app.open();
+  const commands = [app.approval, app.commandFor(competing)];
+  await app.authority.setAdmissions(false);
+  assert.deepEqual(await service.run(owner, app.approval), { type: "request", match: { type: "held" } });
+  assert.equal((await app.session.snapshot(ReviewDisposition, app.old.id, context))?.approval, undefined);
+  await app.authority.setAdmissions(true);
+  const attempts = await Promise.allSettled(commands.map(command => service.run(owner, command)));
+  const accepted = attempts.find(result => result.status === "fulfilled");
+  const denied = attempts.find(result => result.status === "rejected");
+  assert.ok(accepted && denied?.reason instanceof CodingError);
+  const { value } = accepted;
+  assert.ok(value.type === "request" && value.match.type === "created");
+  const { parentId, assignmentId } = value.match;
+  await app.parked(assignmentId);
+  const parent = await app.parent(parentId);
+  assert.equal(parent.mode, "codingOnly");
+  assert.equal(parent.isolation, "private");
+  assert.equal(parent.intake?.length, 1);
+  const [winner, loser] = parent.cause.requestId === app.approval.requestId ? [app.plan, competing] : [competing, app.plan];
+  const receipt = { approvedBy: owner, approvedAt: app.clock.now(), plan: winner, parentId };
+  assert.deepEqual((await app.session.snapshot(ReviewDisposition, app.old.id, context))?.approval, receipt);
+  const next = await app.reopen();
+  app.startup.lane = "boot-b";
+  const reopened = await app.open(), caller = { ...owner, lane: app.startup.lane };
+  const retry = { ...app.commandFor(winner), lane: app.startup.lane };
+  assert.deepEqual(await reopened.run(caller, retry), value);
+  await assert.rejects(reopened.run(caller, { ...app.commandFor(loser), lane: app.startup.lane }), CodingError);
+  assert.deepEqual((await next.session.snapshot(ReviewDisposition, app.old.id, context))?.approval, receipt);
+  assert.deepEqual(await next.tasks.get(app.old.id), app.old);
+  assert.deepEqual((await next.tasks.get(parentId)).pending, []);
+  assert.equal((await next.live()).length, 1);
+  assert.equal(reopened.reservedInput(retry.requestId), true);
+  await assert.rejects(next.tasks.enqueue(app.old.id, "Yes", "reply-again", "user"), TaskError);
+  await assert.rejects(next.tasks.dispatch(app.old.id, fixtureHost, async () => assert.fail("legacy dispatch")), TaskError);
+  await assert.rejects(next.tasks.get(parentId, "native"), TaskError);
+  assert.equal(next.faux.state.callCount, 0);
+  const amended = structuredClone(winner);
+  amended.expiresAt++;
+  app.startup.policy.plans = [amended];
+  await assert.rejects((await app.open()).run(caller, retry), CodingError);
+  amended.origin = { type: "chat", project: "demo" };
+  await assert.rejects((await app.open()).run(caller, { ...app.commandFor(amended), lane: app.startup.lane }), CodingError);
+});
 
 test("scope commands require explicit local owner policy, the current lane and an authorized plan", async t => {
   const app = await fixture(t), ordinary = await app.open();
@@ -346,7 +496,8 @@ test("captured feedback and an authenticated poll race both devices without laun
   assert.deepEqual(held.state.checkpoint, result.state.checkpoint);
   const other = { ...source, account: "unrelated" };
   const ordinary = await reopened.admitPoll({ ...page, source: other,
-    events: [{ ...event, source: { ...event.source, account: other.account } }] }, null, disabled.source(other));
+    events: [{ ...event, github: { kind: "other", subject_type: "Issue" },
+      source: { ...event.source, account: other.account } }] }, null, disabled.source(other));
   assert.equal(ordinary.checkpoint_advanced, true);
   assert.equal(ordinary.new_events, 1);
   assert.deepEqual((await reopened.events({ pending: true })).map(row => row.event.source.account), [other.account]);

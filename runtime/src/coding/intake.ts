@@ -9,7 +9,7 @@ import type { CodingResult } from "../generated/CodingResult.js";
 import type { ScheduledOccurrence } from "../generated/ScheduledOccurrence.js";
 import type { SourceKey } from "../generated/SourceKey.js";
 import type { TaskStore } from "../tasks.js";
-import { admitChangeIn, afterChangeCommit, changeScopes, codingTaskId } from "./admission.js";
+import { afterChangeCommit, changeScopes, codingTaskId } from "./admission.js";
 import type { AnswerAccess, NativeReceiver } from "./answers.js";
 import type { CodingAuthority } from "./authority.js";
 import { controlCoding, readCodingWork, respondCodingDecision, type CodingAccess } from "./decisions.js";
@@ -19,6 +19,7 @@ import { offerCodingNotice, resumeCodingNotices } from "./notices.js";
 import { assignmentIn, codingAssignments, codingDigest, CodingError, codingOpen, parseCoding } from "./records.js";
 import type { JobDecision } from "./job-intake.js";
 import { legacyOwner, nativeResolver } from "./legacy.js";
+import { admitRequestIn } from "./review-disposition.js";
 import { UnavailableSourceVersion, type CodingSourceIntake } from "./source-intake.js";
 
 type Lane = Omit<CodingCaller, "identity">;
@@ -29,6 +30,7 @@ function sameLane(a: Lane, b: Lane): boolean {
 
 function permits(plan: CodingAdmissionPlan, caller: CodingCaller) {
   const { identity } = caller;
+  if (plan.origin.type === "chat" && plan.origin.heldTaskId !== undefined && identity.type !== "unixOwner") return false;
   return plan.responders.some(actor => actor.type === "unixOwner" ? identity.type === "unixOwner" :
     identity.type === "peer" && actor.peerId === identity.peerId);
 }
@@ -173,7 +175,8 @@ export class CodingIntake {
     };
   }
 
-  async run(caller: CodingCaller, command: CodingCommand): Promise<CodingResult> {
+  async run(authenticated: CodingCaller, command: CodingCommand): Promise<CodingResult> {
+    const caller = structuredClone(authenticated);
     const access = this.access(caller);
     const { coordinator, lane, epoch } = caller;
     switch (command.type) {
@@ -210,21 +213,21 @@ export class CodingIntake {
           if (!bundle || bundle.context.origin_host_id !== plan.origin.hostId || codingDigest(bundle) !== plan.origin.digest ||
               bundle.context.conversation_id !== plan.request.destination) throw new CodingError("Feedback is not bound to this plan");
         }
-        return { type: "request", match: await this.admit(plan, access) };
+        return { type: "request", match: await this.admit(plan, access, caller) };
       }
       default: command satisfies never; throw new CodingError("Unsupported coding command");
     }
   }
 
-  private async admit(plan: CodingAdmissionPlan, access: CodingAccess) {
+  private async admit(plan: CodingAdmissionPlan, access: CodingAccess, caller: CodingCaller) {
     await this.tasks.prepare();
     const saved = await this.tasks.session.commit(async tx => {
       if (!this.authority.admissionFresh(plan)) throw new CodingError("Stale coding observation");
-      const stage = await admitChangeIn(tx, this.tasks, this.authority, plan.request, plan.change);
+      const stage = await admitRequestIn(tx, this.tasks, plan, { authority: this.authority, caller, plans: this.plans });
       const match = stage.result.type === "replayed" ? stage.result.original : stage.result;
       if (!this.authority.admissionFresh(plan) || ("parentId" in match && !access.current(match.parentId))) throw new CodingError("Coding authority changed");
       return { stage, match };
-    }, BACKGROUND_CONTEXT);
+    }, BACKGROUND_CONTEXT, { persistence: { kind: "immediate" } });
     afterChangeCommit(this.tasks, saved.stage);
     return saved.match;
   }

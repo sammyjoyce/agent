@@ -13,6 +13,7 @@ use crate::{
 fn source(command: Vec<String>) -> HostCommand {
     HostCommand::Background {
         request: BackgroundRequest::PollSources {
+            pr_review_policy: None,
             sources: vec![SourceConfig::Slack {
                 enabled: true,
                 command,

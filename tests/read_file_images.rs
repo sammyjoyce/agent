@@ -197,6 +197,7 @@ impl Coordinator {
                 },
             }),
             settings: CoordinatorSettings {
+                pr_review_policy: Default::default(),
                 model: ModelSelection::default(),
                 instructions: String::new(),
                 context_repositories: vec![],
@@ -660,6 +661,7 @@ async fn a_registered_worker_serves_image_reads_from_its_own_host() {
                 RuntimeCommand::Environment { .. } => {
                     let environment = RuntimeEventKind::Environment {
                         settings: CoordinatorSettings {
+                            pr_review_policy: Default::default(),
                             model: ModelSelection::default(),
                             instructions: String::new(),
                             context_repositories: Vec::new(),

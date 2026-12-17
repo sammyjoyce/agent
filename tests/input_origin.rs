@@ -217,6 +217,7 @@ async fn cli_and_native_origins_reach_inference_per_input_without_text_or_host_i
                         },
                     }),
                     settings: CoordinatorSettings {
+                        pr_review_policy: Default::default(),
                         model: ModelSelection::default(),
                         instructions: String::new(),
                         context_repositories: vec![],

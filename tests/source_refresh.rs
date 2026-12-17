@@ -138,6 +138,7 @@ async fn real_source_pages_cross_the_transport_individually_and_retain_account_c
     let mut seen = std::collections::BTreeSet::new();
     loop {
         let response = background::execute(BackgroundRequest::PollSources {
+            pr_review_policy: None,
             sources: config.clone(),
             states: states.clone(),
             cursor,
@@ -250,6 +251,7 @@ async fn normalization_that_exceeds_the_page_budget_preserves_the_supplied_check
     assert!(normalized.checkpoint.is_none());
     assert!(serde_json::to_vec(&normalized).unwrap().len() <= MAX_FRAME_BYTES / 2);
     let response = background::execute(BackgroundRequest::PollSources {
+        pr_review_policy: None,
         sources: vec![SourceConfig::Slack {
             enabled: true,
             command,
@@ -605,6 +607,7 @@ async fn refresh_with_titles(
     let mut titles = Vec::new();
     loop {
         let response = background::execute(BackgroundRequest::PollSources {
+            pr_review_policy: None,
             sources: config.to_vec(),
             states: journal_states(runtime).await,
             cursor,

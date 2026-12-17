@@ -440,6 +440,7 @@ impl CalendarSource {
                         text.push_str("\n[Excerpt; read the original event for full details.]");
                     }
                     events.push(SourceEvent {
+                        github: None,
                         occurred_at: None,
                         id: id.clone(),
                         version,

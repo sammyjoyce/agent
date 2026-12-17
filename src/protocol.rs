@@ -7,6 +7,7 @@ use crate::models::{ModelProvider, ModelSelection, Reasoning};
 use crate::resources::{CleanupPlan, ResourceRecord, ResourceReport, WorktreeAllocation};
 use crate::sources::{
     SourceBatch, SourceCheckpoint, SourceConfig, SourceCoverage, SourceKey, SourceScanProgress,
+    github::PrReviewPolicy,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,9 @@ pub struct CoordinatorSettings {
     pub instructions: String,
     pub context_repositories: Vec<ContextRepository>,
     pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    #[ts(as = "Option<PrReviewPolicy>", optional)]
+    pub pr_review_policy: PrReviewPolicy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS, Default)]

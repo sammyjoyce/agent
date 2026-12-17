@@ -41,7 +41,7 @@ import { createResourceTools, ResourceStore } from "./resources.js";
 import { createSidechatTools, sidechatInstructions, SidechatStore } from "./sidechats.js";
 import { BrowserStore, createBrowserTools } from "./browser.js";
 import { createRexTools, rexServerFromEnv, taskRexActors, type RexTools } from "./rex.js";
-import { activity, history, toolDetails } from "./transcript.js";
+import { activity, history, isReviewReference, toolDetails } from "./transcript.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 import type { SidechatSummary } from "./generated/SidechatSummary.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
@@ -297,11 +297,14 @@ async function openApplication(): Promise<Application> {
       let cursor: SourcePollCursor | null = null;
       do {
         signal.throwIfAborted();
-        const result = await backgroundCall({ type: "background", request: { type: "poll_sources", sources: settings.sources, states: await sources.states(), cursor } }, signal);
+        const result = await backgroundCall({ type: "background", request: { type: "poll_sources",
+          pr_review_policy: settings.pr_review_policy ?? "off", sources: settings.sources, states: await sources.states(), cursor } }, signal);
         signal.throwIfAborted();
         if (result.type !== "background" || result.response.type !== "sources") throw new TaskError("Background source coverage could not be read");
         for (const read of result.response.reads) {
-          signal.throwIfAborted(); await sources.admitPoll(read.batch, read.expected_checkpoint, coding.source(read.batch.source));
+          signal.throwIfAborted();
+          await sources.admitPoll(read.batch, read.expected_checkpoint, coding.source(read.batch.source),
+            settings.pr_review_policy === "notify" ? read.reviews : undefined, read.review_warning);
         }
         signal.throwIfAborted(); await sources.retire(result.response.retired);
         cursor = result.response.cursor;
@@ -780,6 +783,10 @@ async function handle(request: RuntimeRequest): Promise<void> {
   if (initial.type === "run_task") workers.set(id, { command: initial, controller: new AbortController() });
   try {
     if (initial.type !== "chat" && "input_id" in initial && initial.input_id !== undefined) await requireOrdinaryInput(initial.input_id);
+    const reply = "reply_to" in initial ? initial.reply_to : undefined;
+    if (reply && await (await app()).harness.commit(tx => isReviewReference(tx, reply), BACKGROUND_CONTEXT)) {
+      throw new TaskError("This PR notice is read-only. Use an authenticated coding request for the exact PR and head. No work started.");
+    }
     if (effective.type === "conversation_input") {
       if (effective.conversation_id === ROOT_CONVERSATION_ID.toString()) {
         effective = { type: "main_input", ...(effective.origin === undefined ? {} : { origin: effective.origin }), input_id: effective.input_id, input: effective.input, mode: effective.mode,

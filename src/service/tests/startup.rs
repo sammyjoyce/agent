@@ -73,6 +73,7 @@ await import(pathToFileURL({}).href);
                 crate::rex::RexClient::for_process(None).unwrap(),
                 Some(CoordinatorBootstrap {
                     settings: CoordinatorSettings {
+                        pr_review_policy: Default::default(),
                         model: ModelSelection::default(),
                         instructions,
                         context_repositories: vec![],

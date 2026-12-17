@@ -3184,6 +3184,7 @@ mod tests {
         let mut pages = Vec::new();
         loop {
             let response = background::execute(BackgroundRequest::PollSources {
+                pr_review_policy: None,
                 sources: config.to_vec(),
                 states: journal.states.clone(),
                 cursor,

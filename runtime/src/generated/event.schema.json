@@ -829,6 +829,16 @@
                 }
               ]
             },
+            "pr_review_policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrReviewPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "sources": {
               "type": "array",
               "items": {
@@ -1976,6 +1986,10 @@
         },
         "model": {
           "$ref": "#/$defs/ModelSelection"
+        },
+        "pr_review_policy": {
+          "$ref": "#/$defs/PrReviewPolicy",
+          "default": "off"
         },
         "sources": {
           "type": "array",
@@ -5629,6 +5643,13 @@
       "required": [
         "task_id",
         "outcome"
+      ]
+    },
+    "PrReviewPolicy": {
+      "type": "string",
+      "enum": [
+        "off",
+        "notify"
       ]
     },
     "RateLimitBucket": {

@@ -1218,6 +1218,7 @@ async fn run(
         };
         let bootstrap = CoordinatorBootstrap {
             settings: CoordinatorSettings {
+                pr_review_policy: config.pr_review_policy,
                 model: config.model.clone(),
                 instructions: instructions::global(&global)?,
                 context_repositories: contexts.repositories().to_vec(),
@@ -8076,6 +8077,7 @@ esac
             };
             let event = RuntimeEventKind::Environment {
                 settings: CoordinatorSettings {
+                    pr_review_policy: Default::default(),
                     model: ModelSelection::default(),
                     instructions: String::new(),
                     context_repositories: vec![],
@@ -8158,6 +8160,7 @@ esac
             ));
             let event = RuntimeEventKind::Environment {
                 settings: CoordinatorSettings {
+                    pr_review_policy: Default::default(),
                     model: ModelSelection {
                         provider: ModelProvider::Anthropic,
                         model_id: "server-model".into(),
@@ -8413,6 +8416,7 @@ esac
             ));
             let event = RuntimeEventKind::Environment {
                 settings: CoordinatorSettings {
+                    pr_review_policy: Default::default(),
                     model: saved,
                     instructions: String::new(),
                     context_repositories: vec![],

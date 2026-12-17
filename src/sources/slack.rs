@@ -530,6 +530,7 @@ impl SlackSource {
                 }
                 let version = hex::encode(digest.finalize());
                 Some(SourceEvent {
+                    github: None,
                     occurred_at,
                     id,
                     version,

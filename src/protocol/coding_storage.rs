@@ -64,6 +64,9 @@ pub enum CodingIdentity {
 pub enum CodingOrigin {
     Chat {
         project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        held_task_id: Option<String>,
     },
     Job {
         job_id: String,
@@ -1469,8 +1472,22 @@ pub enum CodingCheckpoint {
 
 #[cfg(test)]
 mod tests {
-    use super::CodingSettlement;
+    use super::{CodingOrigin, CodingSettlement};
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn only_chat_plans_can_name_a_held_predecessor() {
+        for origin in [
+            json!({"type": "chat", "project": "fixture"}),
+            json!({"type": "chat", "project": "fixture", "heldTaskId": "previous"}),
+        ] {
+            let parsed = from_value::<CodingOrigin>(origin.clone()).unwrap();
+            assert_eq!(to_value(parsed).unwrap(), origin);
+        }
+        let job = json!({"type": "job", "jobId": "daily", "scheduleId": "once",
+            "digest": "fixture", "heldTaskId": "previous"});
+        assert!(from_value::<CodingOrigin>(job).is_err());
+    }
 
     #[test]
     fn coding_settlement_requires_both_quiescence_and_delivery_evidence() {

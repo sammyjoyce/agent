@@ -332,7 +332,7 @@ async function toolOutcomes(app: DiscoveryApp, task: TaskRecord): Promise<Public
 async function mainNotices(app: DiscoveryApp): Promise<Publication[]> {
   const root = await app.session.root(BACKGROUND_CONTEXT);
   return (await root.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT)).items.flatMap((entry) =>
-    UserNoticeEntry.is(entry) && entry.data !== undefined
+    UserNoticeEntry.is(entry) && entry.data !== undefined && entry.data.review === undefined
       ? [{ conversation_id: entry.data.source_conversation_id, entry_id: entry.data.source_entry_id, text: entry.data.text ?? "" }] : []);
 }
 async function issuingEntry(app: DiscoveryApp, conversationId: string, name: string): Promise<{ entry_id: string; call_ids: string[] }> {

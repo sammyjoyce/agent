@@ -345,6 +345,7 @@ impl GoogleSource {
                     digest.update(part.as_bytes());
                 }
                 Some(SourceEvent {
+                    github: None,
                     id: message.gmail_message_id.clone(),
                     version: hex::encode(digest.finalize()),
                     legacy_version: Some(message.gmail_message_id),

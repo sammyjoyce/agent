@@ -10,6 +10,7 @@ import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { SourceJournal } from "../src/sources.js";
 import { TaskStore } from "../src/tasks.js";
 import { fixtureModel } from "./model.js";
 import type { WorkerRef } from "../src/generated/WorkerRef.js";
@@ -62,6 +63,25 @@ test("real workspace dispatch persists sibling and child grouping across SQLite 
     for (const binding of all) assert.match(rex("capture", "-b", binding.block_id, "--trim"), /workspace-marker/);
     console.log("REAL_WORKSPACE_OK ordinary=4 children=1 sessions=1 distinct_windows=5 sqlite_reopen=true");
     console.log(JSON.stringify({ bindings: [...bindings, withChild.agents[0].worker.binding, result.worker.binding] }));
+    const journal = new SourceJournal(app.session, app.tasks);
+    const github = { provider: "github", account: "fixture" }, source = { ...github, thread_id: "42" };
+    const event = { source, id: "42", title: "Maintenance", text: "Open a new terminal" };
+    const page = { source: github, coverage: { status: "complete" } as const, checkpoint: { value: "one" } };
+    await journal.admitPoll({ ...page, events: [{ ...event, version: "1", github: { kind: "other", subject_type: "Issue" } }] }, null, undefined);
+    const waiting = await app.tasks.create({ title: "Unassigned", outcome: "Check status", sources: [source] });
+    await app.tasks.enqueue(waiting.id, "Pending before reclassification", "retained");
+    await journal.admitPoll({ ...page, checkpoint: { value: "two" }, events: [{ ...event, version: "2",
+      github: { kind: "pull_request", repository_id: "R_widget", repository: "example/widget", number: 42 } }] }, page.checkpoint, undefined);
+    await app.session.close(BACKGROUND_CONTEXT); app = await open();
+    const recovered = new SourceJournal(app.session, app.tasks);
+    await recovered.prepare();
+    let hostCalls = 0;
+    await assert.rejects(app.tasks.dispatch(waiting.id, host, command => { hostCalls++; return call(command); }), /work is held/);
+    assert.equal(hostCalls, 0);
+    assert.equal((await app.tasks.get(waiting.id)).pending[0]?.id, "retained");
+    const after = JSON.parse(rex("window", "ls", "-s", bindings[0]!.session_id, "--json"));
+    const windowIds = (list: { windows: { window_id: string }[] }) => list.windows.map(window => window.window_id).sort();
+    assert.deepEqual(windowIds(after), windowIds(inventory));
     const other = await open("other-coordinator.sqlite");
     let unrelatedSession: string;
     try {
