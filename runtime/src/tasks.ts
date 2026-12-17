@@ -65,19 +65,17 @@ import { AllocationDecisionEntry, allocationResult, formatTaskTransferNotice, re
 import { PartitionedRecords } from "./partitioned-records.js";
 import type { TaskInput } from "./generated/TaskInput.js";
 import type { GoalPolicy, GoalProof } from "./goals.js";
+import type { BudgetAdmission, BudgetStop, TaskBudgetController } from "./task_budget.js";
 
 export type HostCall = (command: HostCommand) => Promise<HostResult>;
 export type SearchQuery = (query: string, sourceRefs: string[], limit: number, mode?: SearchMode) => Promise<SearchResult>;
-export type TaskBudgetPolicy = {
-  maxTurnsPerRun(): number | undefined;
-  currentSlice(taskId: string): Promise<number>;
-  resetSlice(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void>;
-  admitAutonomousDispatch(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void>;
-  pausedReason(taskId: string, expectedSlice?: number): Promise<string | undefined>;
-  recordPause(taskId: string, reason: string, expectedSlice: number): Promise<number | undefined>;
-  claimNotice(taskId: string, slice: number): Promise<boolean>;
-  formatPause(reason: string): string;
-};
+export type BudgetHandoff = BudgetStop & { title: string; outcome: string; previous_state: TaskState; agent_id?: string };
+function budgetMessage(stop: Pick<BudgetStop, "reason" | "route">): string {
+  return stop.route === "owner"
+    ? `Task stopped at its safety limit (${stop.reason}). Only direct user input can authorize more work.`
+    : `Task reached its budget (${stop.reason}). The main coordinator will decide whether to continue or close it.`;
+}
+
 function entryHasToolCalls(entry: EntryRecord | undefined): boolean {
   return entry?.model?.some((message) =>
     message.role === "assistant" && Array.isArray(message.content) && message.content.some((part) => part.type === "toolCall"),
@@ -89,6 +87,15 @@ type TaskIndex = { tasks: TaskRecord[] };
 type TaskCreate = { id?: string; title: string; outcome: string; sources?: SourceRef[]; job_id?: string; model?: ModelSelection; scheduled_run?: JobRunReceipt; delivery_conversation_id?: string };
 type WorkerInput = Extract<RuntimeCommand, { type: "run_task" }>;
 type ActorRef = { task_id: string; agent_id?: string };
+type InputOptions = {
+  mode?: InputMode | undefined;
+  attachments?: AttachmentRef[] | undefined;
+  origin?: InputOrigin | undefined;
+  sender?: TaskMessageSender | undefined;
+  scheduled?: ScheduledOccurrence;
+  delivered?: TaskOutcome | undefined;
+  admission?: BudgetAdmission | undefined;
+};
 export type ActorMode = "job" | "interactive";
 export type ActorExecution = {
   available(): boolean;
@@ -265,7 +272,8 @@ function notStarted(message: string): TaskError {
 export type NoticePublication = "published" | "queued";
 export type OutcomeSink = {
   prepare?(): Promise<void>;
-  recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
+  recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string, budget?: BudgetHandoff): Promise<void>;
+  settleBudgetIn(tx: Tx, taskId: string): Promise<void>;
   recordChildResultIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   hasPendingResultIn(tx: Tx, taskId: string, conversationId: string): Promise<boolean>;
   hasPendingOutcomeIn(tx: Tx, task: Pick<TaskRecord, "id" | "agents">): Promise<boolean>;
@@ -381,7 +389,7 @@ export class TaskStore {
   private execution: ActorExecution | undefined;
   private claimReceiptWait = CLAIM_RECEIPT_WAIT_MS;
   private goals: GoalPolicy | undefined;
-  private budget: TaskBudgetPolicy | undefined;
+  private budget: TaskBudgetController | undefined;
   private confinement: ActorConfinement = () => undefined;
   private observerReleaseAfter = OBSERVER_RELEASE_AFTER_MS;
   constructor(readonly session: Harness, readonly inference = new ConversationModels(), gates: readonly CodingClaim[] = []) {
@@ -726,13 +734,7 @@ export class TaskStore {
   }
   trackOutcomes(outcomes: OutcomeSink): void { this.outcomes = outcomes; }
   useGoals(goals: GoalPolicy): void { this.goals = goals; }
-  useTaskBudget(budget: TaskBudgetPolicy): void { this.budget = budget; }
-  async admitAutonomousDispatch(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void> {
-    await this.budget?.admitAutonomousDispatch(task);
-  }
-  async resetBudgetSlice(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void> {
-    await this.budget?.resetSlice(task);
-  }
+  useTaskBudget(budget: TaskBudgetController): void { this.budget = budget; }
   private outcome(task: TaskRecord, conversationId: string, entryId: string | null, callId: string | null,
     failure?: string): TaskOutcome {
     return { task_id: task.id, conversation_id: conversationId, entry_id: entryId, tool_call_id: callId,
@@ -755,7 +757,7 @@ export class TaskStore {
     }
     throw new TaskError("Task outcome model provenance is unavailable");
   }
-  async record(id: string, input: { summary: string; state: TaskState; sources?: SourceRef[]; remove_sources?: SourceRef[]; reconciles_input?: string },
+  async record(id: string, input: { summary: string; state: TaskState; budget_slice?: number; sources?: SourceRef[]; remove_sources?: SourceRef[]; reconciles_input?: string },
     provenance: { conversation_id: string; call_id: string; settled: boolean; native_task_id?: NativeTaskId }, proof?: GoalProof): Promise<TaskRecord> {
     await this.prepare();
     if (input.sources?.some((source) => input.remove_sources?.some((removed) => related(source, removed)))) {
@@ -825,6 +827,9 @@ export class TaskStore {
       if (input.remove_sources !== undefined && input.remove_sources.length > 0) {
         await this.outcomes?.assertSourceRemovalIn(tx, id, input.remove_sources);
       }
+      await this.budget?.decideIn(tx, task, input.budget_slice, state.state === "resolved" ? "closed"
+        : state.state === "waiting" && state.target === "owner" ? "owner" : undefined);
+      if (input.budget_slice !== undefined) await this.outcomes?.settleBudgetIn(tx, id);
       const now = Date.now();
       task.summary = input.summary.slice(-TASK_SUMMARY_MAX_UTF16_UNITS); task.state = recordedState(task, state, now); task.updated_at = now;
       await this.relinkSourcesIn(tx, id, input.sources ?? [], input.remove_sources ?? []);
@@ -1590,25 +1595,23 @@ export class TaskStore {
     }, BACKGROUND_CONTEXT);
     return this.get(id);
   }
-  async enqueue(id: string, content: string, inputId: string = randomUUID(), delivered?: TaskOutcome, mode?: InputMode, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
-    return this.enqueueActor({ task_id: id }, content, inputId, delivered, mode, attachments, undefined, origin, sender);
+  async enqueue(id: string, content: string, inputId: string = randomUUID(), admission: BudgetAdmission = "autonomous", mode?: InputMode,
+    attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
+    return this.enqueueActor({ task_id: id }, content, inputId, { mode, attachments, origin, sender, admission });
   }
   async enqueueScheduled(id: string, content: string, occurrence: ScheduledOccurrence): Promise<TaskRecord> {
-    await this.budget?.resetSlice(await this.get(id, "native"));
-    return this.enqueueActor({ task_id: id }, content, occurrence.id, undefined, undefined, undefined, occurrence);
+    return this.enqueueActor({ task_id: id }, content, occurrence.id, { scheduled: occurrence, admission: "user" });
   }
   async input(input: WorkerInput, content: string, inputId: string, mode?: InputMode, attachments?: AttachmentRef[], origin?: InputOrigin): Promise<TaskRecord> {
     const active = this.running.get(this.actorKey(input.task_id, input.agent_id));
     if (active?.turn.phase === "stopping") await active.turn.finished.catch(() => {});
-    // A direct user message begins a fresh budget slice for this task.
-    await this.budget?.resetSlice(await this.get(input.task_id, "native"));
-    return this.enqueueActor(input, content, inputId, undefined, mode, attachments, undefined, origin);
+    return this.enqueueActor(input, content, inputId, { mode, attachments, origin, admission: "user" });
   }
-  async continueAgent(id: string, agentId: string, content: string, inputId: string, call?: HostCall, mode?: InputMode, admitted?: () => void, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
+  async continueAgent(id: string, agentId: string, content: string, inputId: string, call?: HostCall, mode?: InputMode, admitted?: () => void, attachments?: AttachmentRef[], origin?: InputOrigin, sender?: TaskMessageSender, admission?: BudgetAdmission): Promise<TaskRecord> {
     const active = this.running.get(this.actorKey(id, agentId));
     const owned = (active !== undefined && active.phase !== "closing") || call !== undefined || this.execution?.available() === true;
     if (!owned) throw new TaskError("This agent is no longer attached; its conversation is retained");
-    const task = await this.enqueueActor({ task_id: id, agent_id: agentId }, content, inputId, undefined, mode, attachments, undefined, origin, sender);
+    const task = await this.enqueueActor({ task_id: id, agent_id: agentId }, content, inputId, { mode, attachments, origin, sender, admission });
     admitted?.();
     if (call !== undefined) return this.dispatchAgent(id, agentId, call);
     const start = await this.ensureActor({ task_id: id, agent_id: agentId });
@@ -1616,7 +1619,7 @@ export class TaskStore {
     return task;
   }
   private async enqueueActor({ task_id: id, agent_id: agentId, cwd }: ActorRef & { cwd?: string }, content: string, inputId: string,
-    delivered?: TaskOutcome, mode?: InputMode, attachments?: AttachmentRef[], scheduled?: ScheduledOccurrence, origin?: InputOrigin, sender?: TaskMessageSender): Promise<TaskRecord> {
+    { delivered, mode, attachments, scheduled, origin, sender, admission }: InputOptions): Promise<TaskRecord> {
     validateInput(content, attachments);
     const owner = await this.get(id, "native");
     this.requireSchedulerAdmission(owner, scheduled);
@@ -1634,13 +1637,26 @@ export class TaskStore {
     if (active !== undefined) active.admissions += 1;
     try {
       await this.resources?.attach(id);
-      await this.admit(attachments, () => this.session.commit(async (tx) => {
-      await this.updateIn(tx, id, async (task) => {
-        if (delivered !== undefined) this.assertSource(delivered.conversation_id);
-        await this.pushIn(tx, task, this.actor(task, agentId), input, cwd);
+      await this.admit(attachments, async () => {
+        const refusal = await this.session.commit(async tx => {
+          let denied: BudgetStop | undefined;
+          await this.updateIn(tx, id, async task => {
+            if (delivered !== undefined) {
+              this.assertSource(delivered.conversation_id);
+              if (await this.budget?.routedIn(tx, id)) return;
+            }
+            const actor = this.actor(task, agentId);
+            if (await tx.submissionByRequest(nativeConversationId(actor.conversation_id), input.id) !== undefined) return;
+            denied = await this.queueIn(tx, task, agentId, input, admission, cwd);
+          });
+          if (delivered !== undefined) await this.outcomes?.deliveredIn(tx, delivered);
+          return denied;
+        }, BACKGROUND_CONTEXT);
+        if (refusal !== undefined) {
+          const instruction = refusal.route === "owner" ? " Notify the owner to reply directly in this task." : "";
+          throw new TaskError(budgetMessage(refusal) + instruction);
+        }
       });
-      if (delivered !== undefined) await this.outcomes?.deliveredIn(tx, delivered);
-      }, BACKGROUND_CONTEXT));
       if (mode !== undefined && active !== undefined) await this.admitActiveInputs(active);
     } finally {
       if (active !== undefined) { active.admissions -= 1; if (active.admissions === 0) active.drained?.(); }
@@ -1649,6 +1665,23 @@ export class TaskStore {
     if (active !== undefined) { active.revision += 1; active.wake?.(); }
     if (agentId !== undefined) this.wakeActor(id);
     return task;
+  }
+  private async queueIn(tx: Tx, task: TaskRecord, agentId: string | undefined, input: TaskInput,
+    admission: BudgetAdmission | undefined, cwd?: string): Promise<BudgetStop | undefined> {
+    const actor = this.actor(task, agentId);
+    if (queuedInput(actor, input) !== undefined) return;
+    if (admission !== undefined && this.budget !== undefined) {
+      const denied = await this.budget.admitIn(tx, task, admission);
+      if (denied !== undefined) {
+        const busy = [task, ...task.agents].some(item => item.pending.length > 0 ||
+          this.running.get(this.actorKey(task.id, item === task ? undefined : item.id))?.busy);
+        if (!busy) return await this.routeBudgetIn(tx, task, denied.slice, denied.reason, actor.conversation_id, null, agentId, true) ?? denied;
+        return denied;
+      }
+      if (admission === "user" || typeof admission === "object") await this.outcomes?.settleBudgetIn(tx, task.id);
+    }
+    await this.pushIn(tx, task, actor, input, cwd);
+    return undefined;
   }
   private wakeActor(taskId: string, agentId?: string): void { this.running.get(this.actorKey(taskId, agentId))?.wake?.(); }
   private async pushIn(tx: Tx, task: TaskRecord, actor: TaskRecord | TaskAgentRecord, input: TaskInput, requestedCwd?: string): Promise<void> {
@@ -1665,7 +1698,7 @@ export class TaskStore {
   }
   /** Commit the caller's change and the primary-actor input it returns in one transaction, then let an attached actor
    * see the input. The change may create the task. */
-  async admitWith<T>(id: string, change: (tx: Tx) => Promise<{ value: T; input?: TaskInput }>): Promise<T> {
+  async admitWith<T>(id: string, change: (tx: Tx) => Promise<{ value: T; input?: TaskInput }>, admission?: "user"): Promise<T> {
     await this.prepare();
     const active = this.running.get(this.actorKey(id));
     if (active !== undefined) active.admissions += 1;
@@ -1675,7 +1708,9 @@ export class TaskStore {
       admitted = await this.session.commit(async (tx) => {
         const result = await change(tx);
         const input = result.input;
-        if (input !== undefined) await this.updateIn(tx, id, (task) => this.pushIn(tx, task, task, input));
+        if (input !== undefined) await this.updateIn(tx, id, async task => {
+          await this.queueIn(tx, task, undefined, input, admission);
+        });
         return result;
       }, BACKGROUND_CONTEXT);
       if (admitted.input?.mode !== undefined && active !== undefined) await this.admitActiveInputs(active);
@@ -2368,19 +2403,23 @@ export class TaskStore {
     if (transportFailed && !provedCompletion) throw new TaskError("Worker creation could not be confirmed; reconcile it before retrying");
     return task;
   }
-  private async finishOutcome(id: string, conversationId: string, entryId: string, answer: string): Promise<TaskOutcome> {
-    let outcome: TaskOutcome | undefined;
-    await this.session.commit(async (tx) => {
-      await this.updateIn(tx, id, (task) => {
+  private async finishOutcome(id: string, conversation: Conversation, entry: EntryRecord, answer: string): Promise<void> {
+    const conversationId = conversation.id.toString(), entryId = entry.id.toString();
+    const stop = await this.session.commit(async (tx) => {
+      let handedOff: BudgetStop | undefined;
+      await this.updateIn(tx, id, async (task) => {
         this.assertSource(conversationId);
         // A silent final answer must not erase recorded progress or a handoff.
         if (answer.trim().length > 0) task.summary = answer.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
-        outcome = this.outcome(task, conversationId, entryId, null);
+        const deferred = await this.budget?.deferredIn(tx, id);
+        if (deferred !== undefined && task.pending.length === 0) {
+          handedOff = await this.routeBudgetIn(tx, task, deferred.slice, deferred.reason, conversationId, entryId);
+        }
+        if (handedOff === undefined) await this.outcomes?.recordIn(tx, this.outcome(task, conversationId, entryId, null), false);
       });
-      if (outcome !== undefined) await this.outcomes?.recordIn(tx, outcome, false);
+      return handedOff;
     }, BACKGROUND_CONTEXT);
-    if (outcome === undefined) throw new TaskError("Task outcome did not commit");
-    return outcome;
+    if (stop?.route === "owner") await this.publishBudgetStop(id, conversation, entry, stop);
   }
   private async finishAgentTurn(input: ActorRef, answer: string, entry: EntryRecord | undefined, attemptId: string, call?: HostCall): Promise<TaskOutcome> {
     if (input.agent_id === undefined) throw new TaskError("Only a task agent returns an agent result");
@@ -2418,7 +2457,9 @@ export class TaskStore {
       conversation_id: finished.conversation_id,
     });
     const delivery = entry?.id.toString() ?? "attempt:" + attemptId;
-    await this.enqueue(saved.id, result, "agent-result:" + input.agent_id + ":" + delivery + ":" + createHash("sha256").update(result).digest("hex"), outcome);
+    const request = "agent-result:" + input.agent_id + ":" + delivery + ":" + createHash("sha256").update(result).digest("hex");
+    const parentTask = await this.enqueueActor({ task_id: saved.id }, result, request, { delivered: outcome });
+    if (!parentTask.pending.some(item => item.id === request)) return outcome;
     if (this.isBackgroundTask(saved)) {
       const parent = this.running.get(saved.id);
       if (parent === undefined || !isAbortedJob(parent)) await this.ensureActor({ task_id: saved.id });
@@ -2685,25 +2726,30 @@ export class TaskStore {
       }
     }
   }
-  private async pauseTaskForBudget(
-    taskId: string,
-    agentId: string | undefined,
-    conversation: Conversation,
-    rawReason: string,
-    expectedSlice: number,
-    active: TaskActor,
-    entry?: EntryRecord,
-  ): Promise<void> {
-    const slice = this.budget === undefined ? expectedSlice : await this.budget.recordPause(taskId, rawReason, expectedSlice);
-    if (slice === undefined) {
-      await conversation.waitForIdle(BACKGROUND_CONTEXT);
-      return;
+  private async routeBudgetIn(tx: Tx, task: TaskRecord, slice: number, reason: string, conversationId: string,
+    entryId: string | null, agentId?: string, dispatch = false): Promise<BudgetStop | undefined> {
+    if (!dispatch && (task.state.state === "resolved" || ownerWaitSince(task) !== undefined)) return undefined;
+    const isolated = task.delivery_conversation_id !== undefined && (await this.sidechats?.getIn(tx, task.delivery_conversation_id))?.isolated === true;
+    const stop = await this.budget?.pauseIn(tx, task, slice, reason, isolated || this.isConfined(task));
+    if (stop === undefined) return undefined;
+    const previous_state = { ...task.state };
+    if (stop.route === "owner") {
+      task.state = recordedState(task, { state: "waiting", actor: "user", target: "owner", next_check: null }, Date.now());
+      task.summary = budgetMessage(stop);
+      await this.outcomes?.settleBudgetIn(tx, task.id);
+    } else {
+      task.state = { state: "waiting", actor: "coordinator", target: "external",
+        next_check: previous_state.state === "waiting" ? previous_state.next_check : null };
     }
-    const noticeText = this.budget?.formatPause(rawReason) ?? rawReason;
-    // Drain any queued Pi inputs before settling the budget pause so endToolRound
-    // or a retained inbox cannot immediately start another model call.
+    const outcome = this.outcome(task, conversationId, entryId, null);
+    await this.outcomes?.recordIn(tx, outcome, stop.route === "owner", undefined, { ...stop, title: task.title,
+      outcome: task.outcome, previous_state, ...(agentId === undefined ? {} : { agent_id: agentId }) });
+    return stop;
+  }
+  private async pauseTaskForBudget(taskId: string, agentId: string | undefined, conversation: Conversation,
+    rawReason: string, slice: number, active: TaskActor, entry?: EntryRecord): Promise<void> {
+    if (await this.budget?.currentSlice(taskId) !== slice) return;
     await conversation.abort(BACKGROUND_CONTEXT);
-    if (this.budget !== undefined && await this.budget.currentSlice(taskId) !== slice) return;
     let originEntry = entry;
     if (originEntry === undefined) {
       for await (const entries of this.historyPages(conversation, { order: "descending" }, 16)) {
@@ -2711,67 +2757,60 @@ export class TaskStore {
         if (originEntry !== undefined) break;
       }
     }
-    const withdrawnInteractive = await this.session.commit(async (tx) => {
-      const currentActor = this.actor(await this.taskIn(tx, taskId) ?? await this.get(taskId), agentId);
-      const interactiveIds = currentActor.pending.filter((item) => item.mode !== undefined).map((item) => item.id);
-      const removed = await this.withdrawIn(tx, taskId, agentId, () => true);
-      if (agentId !== undefined) await this.withdrawIn(tx, taskId, undefined, () => true);
-      await this.updateIn(tx, taskId, (current) => {
-        if (agentId !== undefined) {
-          const child = current.agents.find((item) => item.id === agentId);
-          if (child !== undefined && child.state.state === "open") {
-            child.state = { state: "failed", reason: noticeText };
-            child.summary = noticeText.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
-          }
-        }
-        if (current.state.state === "open" || (current.state.state === "waiting" && current.state.target !== "owner")) {
-          const now = Date.now();
-          current.state = recordedState(current, { state: "waiting", actor: "user", next_check: null, target: "owner" }, now);
-          current.summary = noticeText.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
-          current.updated_at = now;
+    const result = await this.session.commit(async (tx) => {
+      let stop: BudgetStop | undefined;
+      let interactiveIds: string[] = [];
+      if (!await this.budget?.currentIn(tx, taskId, slice)) return undefined;
+      await this.updateIn(tx, taskId, async task => {
+        const actor = this.actor(task, agentId);
+        interactiveIds = actor.pending.filter(item => item.mode !== undefined).map(item => item.id);
+        stop = await this.routeBudgetIn(tx, task, slice, rawReason, conversation.id.toString(), originEntry?.id.toString() ?? null, agentId);
+        if (agentId !== undefined && actor.state.state === "open") {
+          const child = task.agents.find(item => item.id === agentId);
+          if (child !== undefined) child.state = { state: "failed", reason: stop === undefined ? rawReason : budgetMessage(stop) };
         }
       });
-      const current = await this.taskIn(tx, taskId);
-      if (current !== undefined) {
-        await this.outcomes?.recordIn(tx, this.outcome(current, conversation.id.toString(), originEntry?.id.toString() ?? null, null), true);
-      }
-      return interactiveIds.filter((id) => removed.includes(id));
+      if (stop === undefined && agentId === undefined) return undefined;
+      const removed = await this.withdrawIn(tx, taskId, agentId, () => true);
+      if (stop !== undefined && agentId !== undefined) await this.withdrawIn(tx, taskId, undefined, () => true);
+      return { stop, withdrawn: interactiveIds.filter(id => removed.includes(id)) };
     }, BACKGROUND_CONTEXT);
-    for (const inputId of withdrawnInteractive) {
-      this.publish(active, (session) => session.rejected?.(inputId, noticeText));
-    }
-    const updated = await this.get(taskId);
-    const shouldNotify = this.budget === undefined || await this.budget.claimNotice(updated.id, slice);
-    if (originEntry !== undefined && shouldNotify) {
-      if (this.hasSidechatDelivery(updated)) {
-        const sidechatId = updated.delivery_conversation_id!;
-        await this.sidechats?.unarchiveIfNeeded(sidechatId).catch(() => {});
-        await publishConversationNotice(this.session, nativeConversationId(sidechatId), conversation, originEntry, updated.id, updated.sources, {
-          key: `task-budget:${updated.id}:${slice}`,
-          text: noticeText,
-          events: [],
-          taskTitle: updated.title,
-        }).catch(() => {});
-        await this.sidechats?.touchUpdatedAt(sidechatId).catch(() => {});
-        if (!await this.isIsolatedTask(updated)) {
-          await publishMainNotice(this.session, conversation, originEntry, updated.id, updated.sources, {
-            key: `task-budget-main:${updated.id}:${slice}`,
-            text: noticeText,
-            events: [],
-            taskTitle: updated.title,
-          }).catch(() => {});
-        }
-      } else {
-        await publishConversationNotice(this.session, ROOT_CONVERSATION_ID, conversation, originEntry, updated.id, updated.sources, {
-          key: `task-budget:${updated.id}:${slice}`,
-          text: noticeText,
-          events: [],
-          taskTitle: updated.title,
-        }).catch(() => {});
-      }
-    }
+    if (result === undefined) return;
+    const noticeText = result.stop === undefined ? rawReason : budgetMessage(result.stop);
+    for (const inputId of result.withdrawn) this.publish(active, session => session.rejected?.(inputId, noticeText));
+    if (originEntry !== undefined && result.stop?.route === "owner") await this.publishBudgetStop(taskId, conversation, originEntry, result.stop);
     active.answer = { conversation_id: conversation.id.toString(), text: noticeText, ...(originEntry === undefined ? {} : { entry_id: originEntry.id.toString() }) };
     this.publish(active, (session) => session.answer(conversation.id.toString(), noticeText, originEntry?.id.toString()));
+  }
+  private async publishBudgetStop(taskId: string, conversation: Conversation, originEntry: EntryRecord, stop: BudgetStop): Promise<void> {
+    const updated = await this.get(taskId);
+    const slice = stop.slice, noticeText = budgetMessage(stop);
+    if (this.hasSidechatDelivery(updated)) {
+      const sidechatId = updated.delivery_conversation_id!;
+      await this.sidechats?.unarchiveIfNeeded(sidechatId).catch(() => {});
+      await publishConversationNotice(this.session, nativeConversationId(sidechatId), conversation, originEntry, updated.id, updated.sources, {
+        key: `task-budget:${updated.id}:${slice}`,
+        text: noticeText,
+        events: [],
+        taskTitle: updated.title,
+      }).catch(() => {});
+      await this.sidechats?.touchUpdatedAt(sidechatId).catch(() => {});
+      if (!await this.isIsolatedTask(updated)) {
+        await publishMainNotice(this.session, conversation, originEntry, updated.id, updated.sources, {
+          key: `task-budget-main:${updated.id}:${slice}`,
+          text: noticeText,
+          events: [],
+          taskTitle: updated.title,
+        }).catch(() => {});
+      }
+    } else {
+      await publishConversationNotice(this.session, ROOT_CONVERSATION_ID, conversation, originEntry, updated.id, updated.sources, {
+        key: `task-budget:${updated.id}:${slice}`,
+        text: noticeText,
+        events: [],
+        taskTitle: updated.title,
+      }).catch(() => {});
+    }
   }
   private async runActor(active: TaskActor): Promise<ActorAnswer> {
     const input = active.ref, execution = active.execution;
@@ -2910,7 +2949,7 @@ export class TaskStore {
               if (previous !== undefined) {
                 answer = text(previous); answerEntry = previous;
                 if (input.agent_id === undefined) {
-                  await this.finishOutcome(task.id, conversation.id.toString(), previous.id.toString(), answer);
+                  await this.finishOutcome(task.id, conversation, previous, answer);
                 }
                 break;
               }
@@ -3047,7 +3086,7 @@ export class TaskStore {
           continue;
         }
         if (entry !== undefined && input.agent_id === undefined) {
-          await this.finishOutcome(task.id, conversation.id.toString(), entry.id.toString(), answer);
+          await this.finishOutcome(task.id, conversation, entry, answer);
         }
         task = await this.update(task.id, (current) => {
           this.assertSource(conversation.id.toString());

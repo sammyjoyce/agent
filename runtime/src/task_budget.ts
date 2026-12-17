@@ -1,9 +1,9 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily, defineExtension, defineTask, GenerationTask, hook, hookTask, ToolTask, UsageDoc,
-  type AfterToolsDecision, type Extension, type Harness } from "@earendil-works/pi-durable";
+  type AfterToolsDecision, type Extension, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type { TaskBudget } from "./generated/TaskBudget.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
-import { nativeConversationId, TaskError, type TaskBudgetPolicy } from "./tasks.js";
+import { nativeConversationId, TaskError } from "./tasks.js";
 
 const BudgetStopTask = defineTask<Record<string, never>, { phase: "stop" }, AfterToolsDecision>({
   name: "agent.task_budget.stop",
@@ -25,13 +25,30 @@ const BudgetStopTask = defineTask<Record<string, never>, { phase: "stop" }, Afte
   },
 });
 
+const MAX_RENEWALS = 3;
+
+type Limit = { reason: string; cost?: true };
+export type BudgetAdmission = "user" | "autonomous" | "relay" | { slice: number };
+export type BudgetStop = {
+  slice: number;
+  route: "coordinator" | "owner";
+  reason: string;
+  model_calls: number;
+  autonomous_dispatches: number;
+  spent_usd: number;
+  limits: TaskBudget;
+  renewals_left: number;
+};
+
 type TaskBudgetLedger = {
   slice: number;
   autonomous_dispatches: number;
   model_calls: number;
   cost_usd_baseline: number;
-  paused: { reason: string; at: number } | null;
+  renewals?: number;
+  paused: (Limit & { at: number; route?: BudgetStop["route"] | "question" | "closed" }) | null;
   notified_slice: number | null;
+  deferred_dispatch?: string;
 };
 
 const TaskBudgetDoc = defineDocFamily<TaskBudgetLedger, null>({
@@ -88,14 +105,6 @@ function formatUsd(amount: number): string {
   return `$${amount.toFixed(2)}`;
 }
 
-function formatBudgetPause(reason: string): string {
-  return `Task paused after reaching its autonomous budget (${reason}). Reply directly to this task to continue with a fresh budget slice.`;
-}
-
-function budgetRefusal(reason: string): string {
-  return `Task reached its autonomous budget (${reason}). Surface the current state to the user with notify and wait for explicit user input before continuing.`;
-}
-
 function usageCostUsd(usage: { models?: Record<string, { cost?: { total?: number } }>; tools?: Record<string, { cost?: { total?: number } }> } | undefined): number {
   if (usage === undefined) return 0;
   let total = 0;
@@ -112,7 +121,7 @@ function messageCostUsd(message: { usage?: { cost?: { total?: number } } }): num
 }
 
 /** Durable per-task execution caps. Direct user input starts a fresh slice. */
-export class TaskBudgetController implements TaskBudgetPolicy {
+export class TaskBudgetController {
   private budget: TaskBudget | undefined;
   constructor(private readonly session: Harness, private readonly owners: TaskBudgetOwnerLookup, initial?: TaskBudget | null) {
     this.budget = validBudget(initial);
@@ -126,93 +135,124 @@ export class TaskBudgetController implements TaskBudgetPolicy {
     return this.budget?.max_turns_per_run;
   }
 
-  formatPause(reason: string): string {
-    return formatBudgetPause(reason);
-  }
-
   async currentSlice(taskId: string): Promise<number> {
     const ledger = await this.session.snapshot(TaskBudgetDoc, taskId, BACKGROUND_CONTEXT);
     return ledger?.slice ?? 0;
   }
 
-  async currentCostUsd(task: Pick<TaskRecord, "conversation_id" | "agents">): Promise<number> {
-    const conversationIds = [task.conversation_id, ...(task.agents ?? []).map((agent) => agent.conversation_id)];
+  async routedIn(tx: Tx, taskId: string): Promise<boolean> {
+    return (await tx.doc(TaskBudgetDoc, taskId, null)).paused?.route !== undefined;
+  }
+
+  async currentIn(tx: Tx, taskId: string, slice: number): Promise<boolean> {
+    return (await tx.doc(TaskBudgetDoc, taskId, null)).slice === slice;
+  }
+
+  private async costIn(tx: Tx, task: TaskRecord): Promise<number> {
     let total = 0;
-    for (const id of conversationIds) {
-      const usage = await this.session.snapshot(UsageDoc, nativeConversationId(id), BACKGROUND_CONTEXT);
-      total += usageCostUsd(usage);
+    for (const actor of [task, ...task.agents]) {
+      total += usageCostUsd(await tx.doc(UsageDoc, nativeConversationId(actor.conversation_id)));
     }
     return total;
   }
 
-  async resetSlice(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void> {
-    const baseline = await this.currentCostUsd(task);
-    await this.session.commit(async (tx) => {
-      const ledger = await tx.doc(TaskBudgetDoc, task.id, null);
-      ledger.slice += 1;
-      ledger.autonomous_dispatches = 0;
-      ledger.model_calls = 0;
-      ledger.cost_usd_baseline = baseline;
-      ledger.paused = null;
-      ledger.notified_slice = null;
-    }, BACKGROUND_CONTEXT);
-  }
-
   async pausedReason(taskId: string, expectedSlice?: number): Promise<string | undefined> {
     const ledger = await this.session.snapshot(TaskBudgetDoc, taskId, BACKGROUND_CONTEXT);
-    if (ledger === undefined || ledger.paused === null) return undefined;
-    if (expectedSlice !== undefined && ledger.slice !== expectedSlice) return undefined;
-    return ledger.paused.reason;
+    if (expectedSlice !== undefined && ledger?.slice !== expectedSlice) return undefined;
+    return ledger?.paused?.reason;
   }
 
-  async recordPause(taskId: string, reason: string, expectedSlice: number): Promise<number | undefined> {
-    return this.session.commit(async (tx) => {
-      const ledger = await tx.doc(TaskBudgetDoc, taskId, null);
-      if (ledger.slice !== expectedSlice) return undefined;
-      ledger.paused ??= { reason, at: Date.now() };
-      return ledger.slice;
-    }, BACKGROUND_CONTEXT);
-  }
-
-  async claimNotice(taskId: string, slice: number): Promise<boolean> {
-    return this.session.commit(async (tx) => {
-      const ledger = await tx.doc(TaskBudgetDoc, taskId, null);
-      if (ledger.slice !== slice || ledger.notified_slice === slice) return false;
-      ledger.notified_slice = slice;
-      return true;
-    }, BACKGROUND_CONTEXT);
-  }
-
-  async admitAutonomousDispatch(task: Pick<TaskRecord, "id" | "conversation_id" | "agents">): Promise<void> {
+  private limit(ledger: TaskBudgetLedger, spent: number, dispatch: boolean): Limit | undefined {
     const budget = this.budget;
-    if (budget === undefined) return;
-    const costUsd = await this.currentCostUsd(task);
-    const refusal = await this.session.commit(async (tx) => {
-      const ledger = await tx.doc(TaskBudgetDoc, task.id, null);
-      if (ledger.paused !== null) return ledger.paused.reason;
-      const limit = this.limitBreached(budget, ledger, costUsd, true);
-      if (limit !== undefined) {
-        // Do not set ledger.paused when rejecting an excess dispatch so an
-        // already-admitted in-flight run is not aborted mid-flight.
-        return limit;
-      }
-      ledger.autonomous_dispatches += 1;
-      return undefined;
-    }, BACKGROUND_CONTEXT);
-    if (refusal !== undefined) throw new TaskError(budgetRefusal(refusal));
+    if (budget === undefined) return undefined;
+    if (budget.max_cost_usd !== undefined && spent >= budget.max_cost_usd) {
+      return { reason: `${formatUsd(spent)}/${formatUsd(budget.max_cost_usd)} estimated API cost`, cost: true };
+    }
+    if (ledger.paused !== null) return ledger.paused;
+    if (budget.max_model_calls !== undefined && ledger.model_calls >= budget.max_model_calls) {
+      return { reason: `${ledger.model_calls}/${budget.max_model_calls} model calls` };
+    }
+    if (dispatch && budget.max_autonomous_dispatches !== undefined && ledger.autonomous_dispatches >= budget.max_autonomous_dispatches) {
+      return { reason: `${ledger.autonomous_dispatches}/${budget.max_autonomous_dispatches} autonomous dispatches` };
+    }
+    return undefined;
   }
 
-  private limitBreached(budget: TaskBudget, ledger: TaskBudgetLedger, costUsd: number, checkingDispatch: boolean): string | undefined {
-    if (checkingDispatch && budget.max_autonomous_dispatches !== undefined && ledger.autonomous_dispatches >= budget.max_autonomous_dispatches) {
-      return `${ledger.autonomous_dispatches}/${budget.max_autonomous_dispatches} autonomous dispatches`;
+  private stop(ledger: TaskBudgetLedger, limit: Limit, spent: number): BudgetStop {
+    const left = MAX_RENEWALS - (ledger.renewals ?? 0);
+    return { slice: ledger.slice, route: limit.cost || left <= 0 || ledger.paused?.route === "owner" || ledger.paused?.route === "question" ? "owner" : "coordinator",
+      reason: limit.cost || left > 0 ? limit.reason : `${MAX_RENEWALS} automatic renewals exhausted; ${limit.reason}`,
+      model_calls: ledger.model_calls, autonomous_dispatches: ledger.autonomous_dispatches,
+      spent_usd: spent, limits: this.budget ?? {}, renewals_left: left };
+  }
+
+  async deferredIn(tx: Tx, taskId: string): Promise<{ slice: number; reason: string } | undefined> {
+    if (this.budget === undefined) return undefined;
+    const ledger = await tx.doc(TaskBudgetDoc, taskId, null);
+    if (ledger.deferred_dispatch === undefined || ledger.paused?.route !== undefined) return undefined;
+    return { slice: ledger.slice, reason: ledger.deferred_dispatch };
+  }
+
+  async pauseIn(tx: Tx, task: TaskRecord, expectedSlice: number, reason: string, isolated: boolean): Promise<BudgetStop | undefined> {
+    const ledger = await tx.doc(TaskBudgetDoc, task.id, null);
+    if (ledger.slice !== expectedSlice) return undefined;
+    const spent = Math.max(0, await this.costIn(tx, task) - ledger.cost_usd_baseline);
+    const limit = this.limit(ledger, spent, false) ?? { reason };
+    const stop = this.stop(ledger, limit, spent);
+    const privateQuestion = isolated && stop.route === "coordinator";
+    if (isolated) stop.route = "owner";
+    if (ledger.paused?.route !== undefined && !(limit.cost && ledger.paused.route !== "owner")) return undefined;
+    delete ledger.deferred_dispatch;
+    ledger.notified_slice = ledger.slice;
+    ledger.paused = { ...limit, at: Date.now(), route: privateQuestion ? "question" : stop.route };
+    return stop;
+  }
+
+  async decideIn(tx: Tx, task: TaskRecord, slice: number | undefined, action: "owner" | "closed" | undefined): Promise<void> {
+    if (slice === undefined && this.budget === undefined) return;
+    const ledger = await tx.doc(TaskBudgetDoc, task.id, null);
+    if (slice === undefined && ledger.paused?.route !== "coordinator") return;
+    if (slice !== ledger.slice || ledger.paused?.route !== "coordinator" || action === undefined) {
+      throw new TaskError("Use the current budget_slice to continue, resolve or request a necessary owner decision");
     }
-    if (budget.max_model_calls !== undefined && ledger.model_calls >= budget.max_model_calls) {
-      return `${ledger.model_calls}/${budget.max_model_calls} model calls`;
+    ledger.paused.route = action === "owner" ? "question" : "closed";
+  }
+
+  /** Runs in the outbox transaction. Only a new, accepted user input resets the spending baseline. */
+  async admitIn(tx: Tx, task: TaskRecord, input: BudgetAdmission): Promise<BudgetStop | undefined> {
+    if (this.budget === undefined && (input === "autonomous" || input === "relay")) return undefined;
+    const ledger = await tx.doc(TaskBudgetDoc, task.id, null);
+    const cost = await this.costIn(tx, task);
+    const spent = Math.max(0, cost - ledger.cost_usd_baseline);
+    if (input === "user") {
+      ledger.renewals = 0;
+      ledger.cost_usd_baseline = cost;
+    } else {
+      const limit = this.limit(ledger, spent, true);
+      const route = ledger.paused?.route;
+      if (typeof input === "object") {
+        if (input.slice !== ledger.slice || route !== "coordinator") {
+          throw new TaskError("This budget decision is stale or not renewable. Read the current task before acting.");
+        }
+      } else if (route !== "closed" && !(input === "relay" && route === "question")) {
+        if (limit !== undefined) {
+          if (route === undefined) ledger.deferred_dispatch = limit.reason;
+          return this.stop(ledger, limit, spent);
+        }
+        ledger.autonomous_dispatches += 1;
+        return undefined;
+      }
+      if (limit?.cost || (ledger.renewals ?? 0) >= MAX_RENEWALS) {
+        return this.stop(ledger, limit ?? { reason: "renewal limit" }, spent);
+      }
+      ledger.renewals = (ledger.renewals ?? 0) + 1;
     }
-    const spentUsd = Math.max(0, costUsd - ledger.cost_usd_baseline);
-    if (budget.max_cost_usd !== undefined && spentUsd >= budget.max_cost_usd) {
-      return `${formatUsd(spentUsd)}/${formatUsd(budget.max_cost_usd)} estimated API cost`;
-    }
+    delete ledger.deferred_dispatch;
+    ledger.slice += 1;
+    ledger.autonomous_dispatches = input === "user" ? 0 : 1;
+    ledger.model_calls = 0;
+    ledger.paused = null;
+    ledger.notified_slice = null;
     return undefined;
   }
 
@@ -228,14 +268,13 @@ export class TaskBudgetController implements TaskBudgetPolicy {
             const owner = await this.owners.findOwner(api.conversationId.toString());
             if (owner === undefined) return;
             // Pi runs afterResponse before recordUsage commits message.usage to UsageDoc.
-            const costUsd = (await this.currentCostUsd(owner.task)) + messageCostUsd(message);
             await this.session.commit(async (tx) => {
               const ledger = await tx.doc(TaskBudgetDoc, owner.task.id, null);
               ledger.model_calls += 1;
-              if (ledger.paused !== null) return;
-              const limit = this.limitBreached(budget, ledger, costUsd, false);
-              if (limit !== undefined) {
-                ledger.paused = { reason: limit, at: Date.now() };
+              const cost = await this.costIn(tx, owner.task) + messageCostUsd(message);
+              const limit = this.limit(ledger, Math.max(0, cost - ledger.cost_usd_baseline), false);
+              if (limit !== undefined && (ledger.paused === null || limit.cost)) {
+                ledger.paused = { ...ledger.paused, ...limit, at: Date.now() };
               }
             }, BACKGROUND_CONTEXT);
           },
@@ -255,7 +294,7 @@ export class TaskBudgetController implements TaskBudgetPolicy {
             if (owner === undefined) return undefined;
             const reason = await this.pausedReason(owner.task.id);
             if (reason === undefined) return undefined;
-            return { block: formatBudgetPause(reason) };
+            return { block: `Task budget reached (${reason}). Stop this run.` };
           },
         }),
       ],

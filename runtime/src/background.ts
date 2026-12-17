@@ -238,9 +238,7 @@ export class BackgroundScheduler {
             const state = await tx.doc(State);
             // Polling and model judgment have separate durable lanes. Admit
             // judgment after a poll without holding the next source read open.
-            if (input.work.type === "sources") await this.enqueueIn(tx, state, {
-              key: { type: "builtin", name: "source_triage" }, work: { type: "source_triage" },
-            });
+            if (input.work.type === "sources") await this.requestTriageIn(tx);
             return this.finishIn(tx, state, input.key, runtime.taskId);
           }, context);
         },
@@ -296,6 +294,11 @@ export class BackgroundScheduler {
         scheduled_at: occurrence.scheduled_at, revision: occurrence.job.revision };
     }
     return task;
+  }
+  async requestTriageIn(tx: Tx): Promise<void> {
+    await this.enqueueIn(tx, await tx.doc(State), {
+      key: { type: "builtin", name: "source_triage" }, work: { type: "source_triage" },
+    });
   }
   private async enqueueIn(tx: Tx, state: State, work: QueuedWork): Promise<void> {
     const lane = this.laneIn(state, laneId(work.key));

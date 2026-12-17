@@ -720,6 +720,21 @@ work, failures and completed outcomes enter the same triage path as incoming
 events. Child results delivered to their parent settle there without another
 main-chat alert. Linking an outcome never reopens its task.
 
+A worker that runs out of tool rounds, model calls or autonomous dispatches
+hands its progress and the current budget slice to the main coordinator. The
+handoff and a wake for outcome triage commit together. This internal work runs
+even with external sources disabled. The task waits on the coordinator, not
+under **Needs you**. The coordinator checks the evidence and passes the observed
+`budget_slice` to `delegate_task` to steer the same worker, or to `record_task`
+to close it or ask for a necessary owner decision. A stale decision cannot
+consume another slice.
+
+Each renewal counts as the first dispatch in a fresh slice. It preserves the
+task's cumulative priced usage, including child agents. The cost ceiling or a
+fourth request for renewal requires the owner. A new direct user input resets
+both limits. Scheduled occurrences keep their separate allowances. Tasks that
+cannot share evidence with the coordinator keep their existing isolation.
+
 Requested or standing authority carries through the task and its workers.
 Honor read-only, draft-only and decision boundaries. A yes to a concrete batch
 covers completing and verifying that batch; another tool call does not require

@@ -182,10 +182,9 @@ export class GoalStore implements GoalPolicy {
       (await tx.doc(GoalDoc, taskId, null)).goal = goal;
       receipt.request = { ...control, main: selected.kind === "main", task_id: taskId, goal_id: goal.id };
       return { value: { type: "set", created }, input: { id: inputId(goal, 0), content: objectiveText(goal), mode: "follow_up" } };
-    });
+    }, "user");
     if (admitted.type === "replayed") return this.replayed(selected, admitted.goal_id, call);
     if (admitted.created !== undefined) this.tasks.rememberConversation(admitted.created);
-    await this.tasks.resetBudgetSlice(await this.tasks.get(taskId));
     await this.ensureRunning(taskId, host, call);
     return this.status(selected);
   }
@@ -244,9 +243,8 @@ export class GoalStore implements GoalPolicy {
       goal.activation = { number: goal.activation.number + 1, request_id: request, continuations: 0, budget: this.budget, check: null };
       goal.state = { state: "active" }; goal.updated_at = Date.now();
       return { value: undefined, input: { id: inputId(goal, 0), content: resumeText(goal), mode: "follow_up" } };
-    });
+    }, "user");
     if (replay !== undefined) return this.replayed(selected, replay, call);
-    await this.tasks.resetBudgetSlice(await this.tasks.get(known.task_id));
     await this.ensureRunning(known.task_id, undefined, call);
     return this.status(selected);
   }

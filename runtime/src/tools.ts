@@ -77,10 +77,17 @@ export class Executions {
     const execution = this.get(id);
     return id === ROOT_CONVERSATION_ID.toString() || execution.role === "triage" || execution.role === "sidechat";
   }
+  isOwnerChat(id: string): boolean {
+    return id === ROOT_CONVERSATION_ID.toString() || this.get(id).role === "sidechat";
+  }
   assertOwnerChat(id: string): void {
-    const execution = this.get(id);
-    if (id !== ROOT_CONVERSATION_ID.toString() && execution.role !== "sidechat") {
+    if (!this.isOwnerChat(id)) {
       throw new TaskError("The owner's requests are managed from the main conversation or a side chat");
+    }
+  }
+  assertBudgetDecision(id: string, taskId: string | undefined): void {
+    if (taskId === undefined || (id !== ROOT_CONVERSATION_ID.toString() && this.get(id).role !== "triage")) {
+      throw new TaskError("Only the main coordinator can decide an existing task's budget");
     }
   }
   async sender(tasks: TaskStore, id: string): Promise<TaskMessageSender> {
@@ -114,6 +121,7 @@ const source = Type.Object({ provider: Type.String(), account: Type.String(), th
 const attachmentIds = Type.Optional(Type.Array(Type.String(), { maxItems: MAX_ATTACHMENTS }));
 const inputModes = { steer: "steer", follow_up: "follow_up" } satisfies Record<InputMode, InputMode>;
 const taskWaitTargets = { owner: "owner", external: "external" } satisfies Record<TaskWaitTarget, TaskWaitTarget>;
+const budgetSlice = Type.Optional(Type.Integer({ minimum: 0, description: "Only for a current task budget decision. Copy budget.slice exactly; this decision consumes it." }));
 const taskState = Type.Union([
   Type.Object({ state: Type.Literal("open") }),
   Type.Object({ state: Type.Literal("waiting"), actor: Type.String({ minLength: 1 }),
@@ -343,7 +351,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
       } }),
   ] });
   const record = defineTool({ name: "record_task", description: "Save verified progress and the next actor/check or concrete resolution evidence.",
-    parameters: Type.Object({ task_id: Type.Optional(Type.String()), summary: Type.String(), state: taskState,
+    parameters: Type.Object({ task_id: Type.Optional(Type.String()), budget_slice: budgetSlice, summary: Type.String(), state: taskState,
       sources: Type.Optional(Type.Array(source)),
       remove_sources: Type.Optional(Type.Array(source, { description: "Remove only exact source references verified stale. Other references and history stay intact. First relink or dismiss every event/version still linked to this task; never add and remove the same reference." })),
       reconciles_input: Type.Optional(Type.String({ minLength: 1,
@@ -351,6 +359,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
     async execute(args, api) {
       const callerId = api.conversationId.toString();
       const coordinator = executions.isCoordinator(callerId);
+      if (args.budget_slice !== undefined) executions.assertBudgetDecision(callerId, args.task_id);
       const task = args.task_id === undefined
         ? (await tasks.list()).find((task) => task.conversation_id === callerId)
         : await tasks.get(args.task_id);
@@ -408,7 +417,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
         return output(await tasks.transferTask(args.task_id, args.host, execution.call, args.cwd));
       } }),
     defineTool({ name: "delegate_task", description: "Continue existing work by task_id or conversation_id. Steers active work by default; use mode:follow_up for an independent later turn. A separate outcome needs new_task:true and new_task_reason when related work exists.",
-      parameters: Type.Object({ task_id: Type.Optional(Type.String()), conversation_id: Type.Optional(Type.String()), input: Type.String({ maxLength: 65536 }), attachments: attachmentIds,
+      parameters: Type.Object({ task_id: Type.Optional(Type.String()), conversation_id: Type.Optional(Type.String()), input: Type.String({ maxLength: 65536 }), attachments: attachmentIds, budget_slice: budgetSlice,
         mode: Type.Optional(Type.Enum(inputModes)),
         title: Type.Optional(Type.String()), outcome: Type.Optional(Type.String()), host: Type.Optional(Type.String()),
         cwd: Type.Optional(Type.String({ minLength: 1 })), new_task: Type.Optional(Type.Boolean()),
@@ -416,6 +425,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
       async execute(args, api, context) {
         const callerId = api.conversationId.toString();
         const execution = executions.get(callerId);
+        if (args.budget_slice !== undefined) executions.assertBudgetDecision(callerId, args.task_id);
         // Resolve sender ownership before committing any new task so invalid callers never strand orphan tasks.
         const sender = await executions.sender(tasks, callerId);
         let query: string | null = null;
@@ -488,12 +498,12 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
         }
         const host = known !== undefined ? await tasks.workerHost(task.id)
           : args.cwd === undefined ? configured : { ...configured, cwd: args.cwd };
-        if (execution.role === "triage" || execution.role === "worker") await tasks.admitAutonomousDispatch(task);
-        else await tasks.resetBudgetSlice(task);
         await record(action === "create" ? { kind: "create", task_id: task.id, conversation_id: task.conversation_id, reason }
           : { kind: action, task_id: task.id, conversation_id: task.conversation_id });
         const inputId = await api.memo("input_id", randomUUID(), context);
-        await tasks.enqueue(task.id, args.input, inputId, undefined, mode, await tasks.attachmentRefs(args.attachments), undefined, sender);
+        const admission = args.budget_slice !== undefined ? { slice: args.budget_slice }
+          : executions.isOwnerChat(callerId) ? "relay" : "autonomous";
+        await tasks.enqueue(task.id, args.input, inputId, admission, mode, await tasks.attachmentRefs(args.attachments), undefined, sender);
         return agentOutput("delegate_task", args, callerId, await tasks.dispatch(task.id, host, execution.call));
       } }),
     record,
@@ -540,10 +550,8 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
       const sender = await executions.sender(tasks, api.conversationId.toString());
       const task = await tasks.get(args.task_id, "native");
       if (sender.type === "task" && sender.task_id === task.id) throw new TaskError("Use this task's existing child-agent tools");
-      if (execution.role === "triage" || execution.role === "worker") await tasks.admitAutonomousDispatch(task);
-      else await tasks.resetBudgetSlice(task);
       const inputId = await api.memo("input_id", randomUUID(), context);
-      await tasks.enqueue(task.id, args.input, inputId, undefined, args.mode ?? "steer",
+      await tasks.enqueue(task.id, args.input, inputId, executions.isOwnerChat(sender.conversation_id) ? "relay" : "autonomous", args.mode ?? "steer",
         await tasks.attachmentRefs(args.attachments), undefined, sender);
       await tasks.dispatch(task.id, await tasks.workerHost(task.id), execution.call);
       return { ...output({ task_id: task.id, conversation_id: task.conversation_id, input_id: inputId }), details: {

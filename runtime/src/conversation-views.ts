@@ -128,16 +128,15 @@ export class ConversationViews {
         evidence: await app.tasks.readConversation(summary.conversation_id, 24_000), model: await app.inference.peek(conversation, await app.environment.model(null)) });
     }
     if (task === undefined) throw new TaskError("This saved conversation has no task");
-    if (sender?.type === "task") await app.tasks.admitAutonomousDispatch(task);
-    else await app.tasks.resetBudgetSlice(task);
+    const admission = sender === undefined ? "user" : "autonomous";
     if (summary.agent_id === null) {
-      await app.tasks.enqueue(task.id, command.input, command.input_id, undefined, command.mode, command.attachments, command.origin, sender);
+      await app.tasks.enqueue(task.id, command.input, command.input_id, admission, command.mode, command.attachments, command.origin, sender);
       emit({ type: "input_accepted", input_id: command.input_id });
       const dispatched = await app.tasks.dispatch(task.id, await this.host(app, task, imported, imported?.thread.cwd), call);
       if (!app.tasks.isBackgroundTask(dispatched) && dispatched.worker.state !== "bound") throw new TaskError("Session allocation is unconfirmed; its saved input is retained.");
     } else {
       const dispatched = await app.tasks.continueAgent(task.id, summary.agent_id, command.input, command.input_id, call, command.mode,
-        () => emit({ type: "input_accepted", input_id: command.input_id }), command.attachments, command.origin, sender);
+        () => emit({ type: "input_accepted", input_id: command.input_id }), command.attachments, command.origin, sender, admission);
       if (!app.tasks.isBackgroundTask(dispatched) && dispatched.agents.find((agent) => agent.id === summary.agent_id)?.worker.state !== "bound") {
         throw new TaskError("Agent allocation is unconfirmed; its saved input is retained.");
       }
