@@ -33,25 +33,15 @@ await session.commit(async tx => {
     cost: { input: 2, output: 0, cacheRead: 0, cacheWrite: 0, total: 2 } };
 }, BACKGROUND_CONTEXT);
 
-const target = route === "private" && side !== undefined ? await tasks.conversation(side.conversation_id) : root;
-const submit = target.submit.bind(target);
-target.submit = async (draft, context) => {
-  if (draft.type !== "write" || draft.entry.kind !== UserNoticeEntry.kind) return submit(draft, context);
-  if (boundary === "before-send") process.kill(process.pid, "SIGKILL");
-  const display = await submit(draft, context);
-  assert.equal((await display.status(context)).status, "done");
-  if (boundary === "after-display") process.kill(process.pid, "SIGKILL");
-  const status = display.status.bind(display);
-  display.status = async context => {
-    const result = await status(context);
-    process.kill(process.pid, "SIGKILL");
-    return result;
-  };
-  return display;
-};
-const conversation = session.conversation.bind(session);
-session.conversation = (id, context) => id === target.id ? Promise.resolve(target) : conversation(id, context);
-session.root = async () => root;
+session.observeCommits({ advance({ changes }) {
+  const reached = boundary === "before-send" && route !== "shared"
+    ? changes.some(change => change.type === "document" && change.record.kind === "agent.task.budget") &&
+      changes.some(change => change.type === "document" && change.record.kind === "agent.task.records")
+    : changes.some(change => change.type === "entry" &&
+      change.value.conversationId.toString() === (side?.conversation_id ?? root.id.toString()) &&
+      change.value.kind === (boundary === "after-display" ? UserNoticeEntry.kind : "agent.notice_context"));
+  if (reached) process.kill(process.pid, "SIGKILL");
+}, end() {} });
 faux.setResponses([fauxAssistantMessage(fauxToolCall("read_agents", {}), { stopReason: "toolUse" })]);
 await tasks.run({ type: "run_task", task_id: task.id, allocation_id: worker.allocation_id, binding, instructions: "", model: fixtureModel, cwd: host.cwd },
   actor => executions.bind(actor.id.toString(), { role: "worker", cwd: host.cwd, hosts: [host], model: fixtureModel,
