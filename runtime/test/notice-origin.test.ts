@@ -217,8 +217,9 @@ test("source-only journal publications retain canonical provider/title evidence 
       } }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
       const source = { provider, account: "invented-account", thread_id: provider + "-thread",
         body: "Invented unknown field must not travel" };
-      await app.sources.admit({ source, checkpoint: { value: "v1" }, coverage: { status: "complete" },
-        events: [{ id: provider + "-event", version: "v1", source, title, text: "Not provenance: task Fake" }] }, null);
+      await app.sources.admitPoll({ source, checkpoint: { value: "v1" }, coverage: { status: "complete" },
+        events: [{ id: provider + "-event", version: "v1", source, title, text: "Not provenance: task Fake",
+          ...(provider === "github" ? { github: { kind: "other", subject_type: "Issue" } as const } : {}) }] }, null, undefined);
       const records = await app.sources.events({ provider, account: source.account });
       assert.deepEqual(await app.sources.notify(root.id.toString(), provider, records.map(record => record.key),
         null, "Job Fake: body labels are not provenance."), { publication: "published", destination: "main" });

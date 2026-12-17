@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use crate::models::ModelSelection;
 use crate::protocol::WorkerLaunch;
-use crate::sources::SourceConfig;
+use crate::sources::{SourceConfig, github::PrReviewPolicy};
 
 /// `[task_budget]`: the coordinator can renew a worker slice up to three times.
 /// Only direct user input starts a fresh cost allowance for an interactive task.
@@ -102,6 +102,8 @@ pub struct ClientConfig {
     pub failover: Option<crate::failover::FailoverConfig>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    #[serde(default, skip_serializing_if = "PrReviewPolicy::is_off")]
+    pub pr_review_policy: PrReviewPolicy,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_seconds: u64,
     /// How long a task terminal stays attached to finished work before the coordinator releases it.
@@ -217,6 +219,7 @@ impl Default for ClientConfig {
             apns: None,
             failover: None,
             sources: Vec::new(),
+            pr_review_policy: PrReviewPolicy::Off,
             poll_interval_seconds: default_poll_interval(),
             observer_release_after_seconds: None,
             scrawl_feedback: false,
@@ -244,6 +247,7 @@ pub struct ManagedSettings {
     pub context_repositories: Option<Vec<PathBuf>>,
     pub job_directories: Option<Vec<PathBuf>>,
     pub sources: Option<Vec<SourceConfig>>,
+    pub pr_review_policy: Option<PrReviewPolicy>,
     /// Apply only ownership routing, preserving account selection and other intake.
     pub github_owner_filter: Option<crate::sources::github::GitHubOwnerFilter>,
     pub poll_interval_seconds: Option<u64>,
@@ -301,6 +305,9 @@ pub fn apply(path: &Path, settings_path: &Path) -> Result<ApplyResult> {
             found,
             "GitHub ownership preferences require an existing GitHub source and account selection"
         );
+    }
+    if let Some(policy) = managed.pr_review_policy {
+        config.pr_review_policy = policy;
     }
     if let Some(interval) = managed.poll_interval_seconds {
         config.poll_interval_seconds = interval;
@@ -1053,6 +1060,49 @@ server = "unix:///isolated/server.sock"
         .unwrap();
         assert!(super::apply(&path, &settings).is_err());
         assert_eq!(retained, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn managed_pr_reviews_default_off_and_never_grant_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let settings = directory.path().join("settings.toml");
+        std::fs::write(&path, "[[sources]]\nprovider='github'\nnamespaces=['github.fixture']\n[sources.owner_filter]\nmode='include'\nowners=['Example']\n").unwrap();
+        let before = load(Some(&path)).unwrap();
+        assert_eq!(before.pr_review_policy, super::PrReviewPolicy::Off);
+        std::fs::write(&settings, "poll_interval_seconds=121").unwrap();
+        assert!(super::apply(&path, &settings).unwrap().changed);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("pr_review_policy")
+        );
+        std::fs::write(&settings, "pr_review_policy='notify'").unwrap();
+        assert!(super::apply(&path, &settings).unwrap().changed);
+        assert!(!super::apply(&path, &settings).unwrap().changed);
+        std::fs::write(&settings, "poll_interval_seconds=120").unwrap();
+        assert!(super::apply(&path, &settings).unwrap().changed);
+        let after = load(Some(&path)).unwrap();
+        assert_eq!(after.pr_review_policy, super::PrReviewPolicy::Notify);
+        assert_eq!(
+            serde_json::to_value(before.sources).unwrap(),
+            serde_json::to_value(after.sources).unwrap()
+        );
+        let invalid = "pr_review_policy='auto_fix'";
+        std::fs::write(&settings, invalid).unwrap();
+        assert!(super::apply(&path, &settings).is_err());
+        assert!(toml::from_str::<super::ClientConfig>(invalid).is_err());
+        std::fs::write(&settings, "pr_review_policy='off'").unwrap();
+        assert!(super::apply(&path, &settings).unwrap().changed);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("pr_review_policy")
+        );
+        assert_eq!(
+            load(Some(&path)).unwrap().pr_review_policy,
+            super::PrReviewPolicy::Off
+        );
     }
 
     #[test]

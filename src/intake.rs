@@ -2,7 +2,10 @@
 use crate::{
     background::{SourcePollCursor, SourceRead},
     protocol::SourceState,
-    sources::{DISCOVERY_ACCOUNT, SourceBatch, SourceConfig, SourceCoverage, SourceKey},
+    sources::{
+        DISCOVERY_ACCOUNT, SourceBatch, SourceConfig, SourceCoverage, SourceKey,
+        github::{GitHubSubject, PrReviewPolicy},
+    },
 };
 use anyhow::{Context, Result, ensure};
 
@@ -10,6 +13,7 @@ pub async fn poll(
     config: &[SourceConfig],
     states: &[SourceState],
     cursor: Option<SourcePollCursor>,
+    pr_review_policy: Option<PrReviewPolicy>,
 ) -> Result<(Vec<SourceRead>, Vec<SourceKey>, Option<SourcePollCursor>)> {
     let catalog = crate::sources::configured(config).await;
     let mut reads = Vec::new();
@@ -39,6 +43,8 @@ pub async fn poll(
             reads.push(SourceRead {
                 batch,
                 expected_checkpoint,
+                reviews: None,
+                review_warning: None,
             });
         }
     }
@@ -60,26 +66,55 @@ pub async fn poll(
         .iter()
         .find(|state| state.source == key)
         .and_then(|state| state.checkpoint.clone());
-    let mut batch = source
-        .poll(expected_checkpoint.as_ref())
+    let (mut batch, mut review) = source
+        .poll_with_reviews(
+            expected_checkpoint.as_ref(),
+            pr_review_policy.unwrap_or_default(),
+        )
         .await
-        .unwrap_or_else(|_| SourceBatch {
-            progress: None,
-            source: key.clone(),
-            events: Vec::new(),
-            checkpoint: None,
-            coverage: SourceCoverage::Unavailable {
-                message: "Source read failed; coverage is unknown".into(),
-            },
+        .unwrap_or_else(|_| {
+            (
+                SourceBatch {
+                    progress: None,
+                    source: key.clone(),
+                    events: Vec::new(),
+                    checkpoint: None,
+                    coverage: SourceCoverage::Unavailable {
+                        message: "Source read failed; coverage is unknown".into(),
+                    },
+                },
+                Default::default(),
+            )
         });
+    // Older runtimes send no policy and put every event into general triage.
+    if key.provider == "github" && pr_review_policy.is_none() {
+        let count = batch.events.len();
+        batch
+            .events
+            .retain(|event| matches!(event.github, Some(GitHubSubject::Other { .. })));
+        if batch.events.len() != count {
+            batch.checkpoint = None;
+            batch.coverage = SourceCoverage::Partial {
+                message: "GitHub PRs require a compatible runtime; checkpoint retained".into(),
+            };
+        }
+    }
     // Each page is admitted before another is read. Keep room for protocol
     // framing even when provider normalization expands an unusually large page.
-    if serde_json::to_vec(&batch)?.len() > crate::runtime::MAX_FRAME_BYTES / 2 {
+    let limit = crate::runtime::MAX_FRAME_BYTES / 2;
+    let bytes = serde_json::to_vec(&batch)?.len();
+    if bytes > limit {
         batch.events.clear();
+        review = Default::default();
         batch.checkpoint = None;
         batch.coverage = SourceCoverage::Partial {
             message: "Source page exceeds the transport limit; checkpoint retained".into(),
         };
+    } else if let Some(reviews) = &review.reviews
+        && bytes + serde_json::to_vec(reviews)?.len() > limit
+    {
+        review.reviews = None;
+        review.warning = Some("GitHub review findings exceeded the transport limit".into());
     }
     let next = if batch.coverage == SourceCoverage::More && page < 3 {
         Some(SourcePollCursor {
@@ -95,6 +130,8 @@ pub async fn poll(
     reads.push(SourceRead {
         batch,
         expected_checkpoint,
+        reviews: review.reviews,
+        review_warning: review.warning,
     });
     Ok((reads, retired, next))
 }

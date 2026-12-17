@@ -3,9 +3,18 @@
 //! windows by two minutes. GitHub's notification feed is not a repository archive.
 //! The native CLI owns pagination; returned updates need not be in time order.
 
+mod retry;
+mod reviews;
+
+use std::{collections::BTreeSet, time::Duration};
+
 use anyhow::{Context, Result, ensure};
+use retry::RetryQueue;
+use reviews::ReviewPlan;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
 
 use crate::{
     protocol::SourceRef,
@@ -14,6 +23,82 @@ use crate::{
         now_seconds, read_command,
     },
 };
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    schemars::JsonSchema,
+    ts_rs::TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReviewPolicy {
+    #[default]
+    Off,
+    Notify,
+}
+
+impl PrReviewPolicy {
+    pub(crate) fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema, ts_rs::TS,
+)]
+pub enum GitHubNonPrSubject {
+    Issue,
+    Release,
+    Commit,
+    Discussion,
+    RepositoryInvitation,
+    RepositoryVulnerabilityAlert,
+    DependabotAlert,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitHubSubject {
+    PullRequest {
+        repository_id: String,
+        repository: String,
+        number: u32,
+    },
+    CheckSuite,
+    Other {
+        subject_type: GitHubNonPrSubject,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema, ts_rs::TS)]
+pub struct GitHubReview {
+    pub repository_id: String,
+    pub repository: String,
+    pub number: u32,
+    pub head: String,
+    pub ci: String,
+    pub findings: Vec<GitHubReviewFinding>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema, ts_rs::TS)]
+pub struct GitHubReviewFinding {
+    pub id: String,
+    pub version: String,
+    pub summary: String,
+}
+
+#[derive(Default)]
+pub struct ReviewRead {
+    pub(crate) reviews: Option<Vec<GitHubReview>>,
+    pub(crate) warning: Option<String>,
+}
 
 #[derive(Debug)]
 pub struct GitHubSource {
@@ -94,7 +179,21 @@ struct Window {
     not_before: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "RetryQueue::is_empty")]
+    retry: RetryQueue,
 }
+
+impl Window {
+    fn checkpoint(&self, batch: &mut SourceBatch) -> Result<()> {
+        if batch.coverage == SourceCoverage::Complete {
+            batch.checkpoint = Some(SourceCheckpoint {
+                value: serde_json::to_string(self)?,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Envelope {
     status: String,
@@ -105,6 +204,47 @@ struct Fields {
     status: String,
     stdout_text: String,
 }
+enum ScopedRead {
+    Graphql(String),
+    Notification(u64),
+}
+
+impl ScopedRead {
+    async fn read(self, namespace: &str) -> Result<Value> {
+        let (endpoint, flag, argument) = match self {
+            Self::Graphql(query) => ("graphql".to_owned(), "-f", query),
+            Self::Notification(id) => (
+                format!("notifications/threads/{id}"),
+                "--method",
+                "GET".to_owned(),
+            ),
+        };
+        let args = [
+            "switchboard".into(),
+            "github.cli.read".into(),
+            "--ns".into(),
+            namespace.into(),
+            "--json".into(),
+            "--".into(),
+            "api".into(),
+            endpoint,
+            flag.into(),
+            argument,
+        ];
+        let output = tokio::time::timeout(Duration::from_secs(8), read_command(&args)).await??;
+        ensure!(
+            output.exit_code == 0 && !output.truncated,
+            "GitHub subject read failed"
+        );
+        let mut envelope: Value = serde_json::from_str(&output.stdout)?;
+        ensure!(
+            envelope["status"] == "executed" && envelope["fields"]["status"] == "ok",
+            "Incomplete GitHub result"
+        );
+        Ok(envelope["fields"]["response"].take())
+    }
+}
+
 #[derive(Deserialize)]
 struct Notification {
     #[serde(default)]
@@ -113,12 +253,15 @@ struct Notification {
     updated_at: String,
     #[serde(default)]
     reason: String,
-    repository: Option<Repository>,
-    subject: Option<Subject>,
+    #[serde(default)]
+    repository: serde_json::Value,
+    #[serde(default)]
+    subject: serde_json::Value,
 }
 #[derive(Deserialize)]
 struct Repository {
     full_name: String,
+    node_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct Subject {
@@ -211,6 +354,7 @@ impl GitHubSource {
                 until: 0,
                 not_before: 0,
                 owner_policy: None,
+                retry: RetryQueue::default(),
             },
         };
         ensure!(
@@ -229,7 +373,9 @@ impl GitHubSource {
             window.since = now.saturating_sub(7 * 86_400);
             window.not_before = 0;
             window.owner_policy = policy;
+            window.retry = RetryQueue::default();
         }
+        window.retry.validate()?;
         // Every native scan starts from the last committed baseline. Legacy
         // before/page fields are ignored rather than carrying their stuck keyset.
         window.until = now.saturating_add(1);
@@ -240,11 +386,130 @@ impl GitHubSource {
         Ok(window)
     }
 
-    fn normalize(&self, output: ReadOutput, window: Window, now: u64) -> SourceBatch {
-        output.normalize(|output| self.normalize_output(output, window, now))
+    async fn replay_notifications(
+        &self,
+        retry: &RetryQueue,
+        batch: &mut SourceBatch,
+        plan: &mut ReviewPlan,
+    ) -> BTreeSet<u64> {
+        let mut missing = BTreeSet::new();
+        if batch.coverage != SourceCoverage::Complete {
+            return missing;
+        }
+        let mut reads = JoinSet::new();
+        for id in retry.due() {
+            if batch.events.iter().any(|event| event.id == id.to_string()) || !missing.insert(id) {
+                continue;
+            }
+            let namespace = self.namespace.clone();
+            reads.spawn(async move {
+                let value = ScopedRead::Notification(id).read(&namespace).await?;
+                let row: Notification = serde_json::from_value(value)?;
+                ensure!(
+                    row.id == id.to_string(),
+                    "GitHub notification identity mismatch"
+                );
+                anyhow::Ok((id, row))
+            });
+        }
+        while let Some(result) = reads.join_next().await {
+            if let Ok(Ok((id, row))) = result
+                && let Ok(event) = self.event(row, batch.events.len(), plan)
+            {
+                missing.remove(&id);
+                batch.events.extend(event);
+            }
+        }
+        missing
     }
 
-    fn normalize_output(&self, output: ReadOutput, mut window: Window, now: u64) -> SourceBatch {
+    fn event(
+        &self,
+        notification: Notification,
+        index: usize,
+        plan: &mut ReviewPlan,
+    ) -> Result<Option<SourceEvent>> {
+        let key = self.key();
+        let repository: Repository = serde_json::from_value(notification.repository)?;
+        let (owner, repo) = repository
+            .full_name
+            .split_once('/')
+            .context("Missing GitHub owner")?;
+        ensure!(
+            valid_owner(owner)
+                && !repo.is_empty()
+                && repo.len() <= 100
+                && !matches!(repo, "." | "..")
+                && repo
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+            "Invalid GitHub repository"
+        );
+        if self
+            .owner_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.accepts(owner))
+        {
+            return Ok(None);
+        }
+        let subject: Subject = serde_json::from_value(notification.subject)?;
+        ensure!(
+            !notification.id.is_empty()
+                && !subject.kind.trim().is_empty()
+                && !subject.title.trim().is_empty(),
+            "Incomplete GitHub notification"
+        );
+        parse_timestamp(&notification.updated_at)?;
+        let github = plan.classify(&repository, &subject, index);
+        let mut text = format!(
+            "Repository: {}\nType: {}\nReason: {}\nUpdated: {}\nSubject: {}",
+            repository.full_name,
+            subject.kind,
+            notification.reason,
+            notification.updated_at,
+            subject.title
+        );
+        if let Some(url) = subject.url {
+            text.push_str(&format!("\nSubject API: {url}"));
+        }
+        if let Some(url) = subject.latest_comment_url {
+            text.push_str(&format!("\nLatest comment API: {url}"));
+        }
+        let title = format!("{}: {}", repository.full_name, subject.title);
+        // Updated time is provenance, never a pagination key.
+        let mut digest = Sha256::new();
+        for part in [&title, &text] {
+            digest.update((part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        let version = format!(
+            "{}:{}",
+            notification.updated_at,
+            hex::encode(digest.finalize())
+        );
+        Ok(Some(SourceEvent {
+            github: Some(github),
+            occurred_at: None,
+            id: notification.id.clone(),
+            version,
+            legacy_version: None,
+            source: SourceRef {
+                provider: key.provider.clone(),
+                account: key.account.clone(),
+                thread_id: notification.id,
+            },
+            title,
+            text,
+        }))
+    }
+
+    fn normalize_output(
+        &self,
+        output: ReadOutput,
+        window: &mut Window,
+        now: u64,
+        plan: &mut ReviewPlan,
+    ) -> SourceBatch {
         let key = self.key();
         let Ok(envelope) = serde_json::from_str::<Envelope>(&output.stdout) else {
             return SourceBatch::unavailable(
@@ -262,93 +527,14 @@ impl GitHubSource {
             );
         };
         let mut invalid = false;
-        let events = scan
-            .notifications
-            .into_iter()
-            .filter_map(|notification| {
-                let Some(repository) = notification.repository else {
-                    invalid = true;
-                    return None;
-                };
-                // Unknown ownership cannot truthfully be assigned to the complement.
-                // Retain the checkpoint so a repaired feed can be retried.
-                let Some((owner, repo)) = repository.full_name.split_once('/') else {
-                    invalid = true;
-                    return None;
-                };
-                if !valid_owner(owner)
-                    || repo.is_empty()
-                    || repo.contains('/')
-                    || !repo
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                {
-                    invalid = true;
-                    return None;
-                }
-                if self
-                    .owner_filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.accepts(owner))
-                {
-                    return None;
-                }
-                let Some(subject) = notification.subject else {
-                    invalid = true;
-                    return None;
-                };
-                if parse_timestamp(&notification.updated_at).is_err() {
-                    invalid = true;
-                    return None;
-                }
-                if notification.id.is_empty()
-                    || repository.full_name.is_empty()
-                    || subject.title.is_empty()
-                {
-                    invalid = true;
-                    return None;
-                }
-                let mut text = format!(
-                    "Repository: {}\nType: {}\nReason: {}\nUpdated: {}\nSubject: {}",
-                    repository.full_name,
-                    subject.kind,
-                    notification.reason,
-                    notification.updated_at,
-                    subject.title
-                );
-                if let Some(url) = subject.url {
-                    text.push_str(&format!("\nSubject API: {url}"));
-                }
-                if let Some(url) = subject.latest_comment_url {
-                    text.push_str(&format!("\nLatest comment API: {url}"));
-                }
-                let title = format!("{}: {}", repository.full_name, subject.title);
-                // Updated time is provenance, never a pagination key.
-                let mut digest = Sha256::new();
-                for part in [&title, &text] {
-                    digest.update((part.len() as u64).to_be_bytes());
-                    digest.update(part.as_bytes());
-                }
-                let version = format!(
-                    "{}:{}",
-                    notification.updated_at,
-                    hex::encode(digest.finalize())
-                );
-                Some(SourceEvent {
-                    occurred_at: None,
-                    id: notification.id.clone(),
-                    version,
-                    legacy_version: None,
-                    source: SourceRef {
-                        provider: key.provider.clone(),
-                        account: key.account.clone(),
-                        thread_id: notification.id,
-                    },
-                    title,
-                    text,
-                })
-            })
-            .collect();
+        let mut events = Vec::new();
+        for notification in scan.notifications {
+            match self.event(notification, events.len(), plan) {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => (),
+                Err(_) => invalid = true,
+            }
+        }
         let mut batch = SourceBatch {
             progress: None,
             source: key,
@@ -371,9 +557,6 @@ impl GitHubSource {
         window.since = window.until.saturating_sub(120);
         window.until = 0;
         batch.coverage = SourceCoverage::Complete;
-        if let Ok(value) = serde_json::to_string(&window) {
-            batch.checkpoint = Some(SourceCheckpoint { value });
-        }
         batch
     }
 }
@@ -388,25 +571,42 @@ impl Source for GitHubSource {
     }
 
     async fn poll(&self, checkpoint: Option<&SourceCheckpoint>) -> Result<SourceBatch> {
+        let (batch, _) = self
+            .poll_with_reviews(checkpoint, PrReviewPolicy::Off)
+            .await?;
+        Ok(batch)
+    }
+
+    async fn poll_with_reviews(
+        &self,
+        checkpoint: Option<&SourceCheckpoint>,
+        policy: PrReviewPolicy,
+    ) -> Result<(SourceBatch, ReviewRead)> {
         let now = now_seconds()?;
-        let window = self.window(checkpoint, now)?;
+        let mut window = self.window(checkpoint, now)?;
         if now < window.not_before {
             let settled: Window = serde_json::from_str(
                 &checkpoint
                     .context("GitHub poll interval requires a checkpoint")?
                     .value,
             )?;
-            return Ok(SourceBatch {
-                progress: None,
-                source: self.key(),
-                events: Vec::new(),
-                checkpoint: checkpoint.cloned(),
-                coverage: if settled.until == 0 {
-                    SourceCoverage::Complete
-                } else {
-                    SourceCoverage::More
+            return Ok((
+                SourceBatch {
+                    progress: None,
+                    source: self.key(),
+                    events: Vec::new(),
+                    checkpoint: checkpoint.cloned(),
+                    coverage: if settled.until == 0 {
+                        SourceCoverage::Complete
+                    } else {
+                        SourceCoverage::More
+                    },
                 },
-            });
+                ReviewRead {
+                    reviews: None,
+                    warning: window.retry.warning(now),
+                },
+            ));
         }
         // Keep headers for pagination/polling limits, and project native JSON
         // before capture so repository metadata cannot crowd out notifications.
@@ -415,15 +615,29 @@ impl Source for GitHubSource {
             "api".into(), "notifications".into(), "--method".into(), "GET".into(), "--include".into(), "--paginate".into(),
             "-F".into(), "all=true".into(), "-F".into(), "per_page=50".into(),
             "-F".into(), format!("since={}", utc_timestamp(window.since)?),
-            "--jq".into(), "map({id,updated_at,reason,repository:{full_name:.repository.full_name},subject:{title:.subject.title,url:.subject.url,latest_comment_url:.subject.latest_comment_url,type:.subject.type}})".into(),
+            "--jq".into(), "map({id,updated_at,reason,repository:{full_name:.repository.full_name,node_id:.repository.node_id},subject:{title:.subject.title,url:.subject.url,latest_comment_url:.subject.latest_comment_url,type:.subject.type}})".into(),
         ];
-        Ok(match read_command(&argv).await {
-            Ok(output) => self.normalize(output, window, now_seconds()?),
-            Err(_) => SourceBatch::unavailable(
-                self.key(),
-                "GitHub helper could not run; check scoped read-only authorization",
-            ),
-        })
+        let Ok(output) = read_command(&argv).await else {
+            return Ok((
+                SourceBatch::unavailable(
+                    self.key(),
+                    "GitHub helper could not run; check scoped read-only authorization",
+                ),
+                ReviewRead::default(),
+            ));
+        };
+        let now = now_seconds()?;
+        let mut plan = ReviewPlan::new(policy);
+        let mut batch =
+            output.normalize(|output| self.normalize_output(output, &mut window, now, &mut plan));
+        let failed = self
+            .replay_notifications(&window.retry, &mut batch, &mut plan)
+            .await;
+        let reviews = plan
+            .collect(&mut batch, &mut window.retry, failed, now)
+            .await;
+        window.checkpoint(&mut batch)?;
+        Ok((batch, reviews))
     }
 }
 
@@ -575,7 +789,22 @@ mod tests {
         );
     }
 
-    const NOTIFICATION: &str = r#"[{"id":"123456","updated_at":"2023-11-14T21:00:00Z","reason":"review_requested","repository":{"full_name":"example/board"},"subject":{"title":"Verify board change","type":"PullRequest","url":"https://api.github.com/repos/example/board/pulls/7","latest_comment_url":null}}]"#;
+    const NOTIFICATION: &str = r#"[{"id":"123456","updated_at":"2023-11-14T21:00:00Z","reason":"review_requested","repository":{"full_name":"example/board","node_id":"R_board"},"subject":{"title":"Verify board change","type":"PullRequest","url":"https://api.github.com/repos/example/board/pulls/7","latest_comment_url":null}}]"#;
+    impl GitHubSource {
+        fn normalize(
+            &self,
+            output: ReadOutput,
+            mut window: Window,
+            now: u64,
+        ) -> crate::sources::SourceBatch {
+            let mut plan = super::ReviewPlan::new(super::PrReviewPolicy::Off);
+            let mut batch = output
+                .normalize(|output| self.normalize_output(output, &mut window, now, &mut plan));
+            window.checkpoint(&mut batch).unwrap();
+            batch
+        }
+    }
+
     fn source() -> GitHubSource {
         GitHubSource::new("github.example".into()).unwrap()
     }
@@ -702,7 +931,10 @@ mod tests {
         let event = &batch.events[0];
         assert_eq!(event.id, "123456");
         assert_eq!(event.source.thread_id, "123456");
-        assert!(event.version.starts_with("2023-11-14T21:00:00Z:"));
+        assert_eq!(
+            event.version,
+            "2023-11-14T21:00:00Z:64cb29835418641d6dd2887f293739383072cf8d347a7371fceb001bdc3cfaf7"
+        );
         assert_eq!(event.source.provider, "github");
         assert_eq!(event.source.account, "github.example");
         assert!(event.text.contains("review_requested") && event.text.contains("/pulls/7"));

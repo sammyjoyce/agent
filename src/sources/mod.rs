@@ -49,6 +49,9 @@ pub struct SourceEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "string")]
     pub legacy_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub github: Option<github::GitHubSubject>,
     pub source: SourceRef,
     pub title: String,
     pub text: String,
@@ -242,6 +245,14 @@ fn discovery_failure(error: &anyhow::Error, fallback: &str) -> String {
 pub trait Source: Debug + Send + Sync {
     fn key(&self) -> SourceKey;
     async fn poll(&self, checkpoint: Option<&SourceCheckpoint>) -> Result<SourceBatch>;
+
+    async fn poll_with_reviews(
+        &self,
+        checkpoint: Option<&SourceCheckpoint>,
+        _policy: github::PrReviewPolicy,
+    ) -> Result<(SourceBatch, github::ReviewRead)> {
+        Ok((self.poll(checkpoint).await?, github::ReviewRead::default()))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]

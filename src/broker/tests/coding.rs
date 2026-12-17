@@ -628,6 +628,7 @@ async fn runtime_and_broker_read_only_the_bound_rex_socket_and_invalidate_on_tra
     let (local, policy) = node(path, true);
     let bootstrap = CoordinatorBootstrap {
         settings: CoordinatorSettings {
+            pr_review_policy: Default::default(),
             model: ModelSelection::default(),
             instructions: String::new(),
             context_repositories: vec![],

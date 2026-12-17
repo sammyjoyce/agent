@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { calculateCost, createAssistantMessageEventStream, createFauxCore, createModels, createProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { AgentDoc, createRegistry, defineExtension, defineTool, Harness, UsageDoc } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTool, Harness, UsageDoc } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { ConversationCatalog } from "../src/catalog.js";
 import { ConversationViews } from "../src/conversation-views.js";
@@ -562,6 +562,90 @@ test("rejected direct input leaves a paused slice intact", async () => {
     assert.equal(await app.controller.currentSlice(task.id), 1);
     assert.match(await app.controller.pausedReason(task.id) ?? "", /1 tool round/u);
     assert.ok(await app.sources.hasWork());
+  } finally { await app.close(); }
+});
+
+const oldLedger = defineDocFamily<{
+  slice: number; autonomous_dispatches: number; model_calls: number; cost_usd_baseline: number;
+  paused: { reason: string; at: number; route?: "coordinator" } | null; notified_slice: number | null;
+  held_results: { id: string; content: string }[];
+}, null>({
+  kind: "agent.task.budget", scope: "session", version: 1, family: true, checkpointWhen: () => true,
+  initial: () => ({ slice: 0, autonomous_dispatches: 0, model_calls: 0, cost_usd_baseline: 0, paused: null, notified_slice: null, held_results: [] }),
+});
+
+test("a pause without a route cannot wake an actor, renew, or spend held results with limits on or off", async () => {
+  for (const config of [undefined, { max_model_calls: 3 }]) {
+    const app = await openHarness(config);
+    try {
+      const { tasks, session, controller, sources } = app;
+      const task = await tasks.create({ title: "Lease", outcome: "Check terms", model: SELECTION });
+      const retained = await tasks.update(task.id, saved => {
+        saved.worker = { state: "bound", allocation_id: "old", host: HOST,
+          binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+        saved.state = { state: "waiting", target: "owner", actor: "user", next_check: null };
+        saved.pending.push({ id: "before", content: "Retain the queued input" });
+      });
+      const held = { id: "evidence", content: "Retain the earlier result" };
+      const previous = { slice: 4, autonomous_dispatches: 1, model_calls: 3, cost_usd_baseline: 7.5,
+        paused: { reason: "3/3 model calls", at: 500 }, notified_slice: 4, held_results: [held] };
+      await session.commit(async tx => { Object.assign(await tx.doc(oldLedger, task.id, null), previous); }, BACKGROUND_CONTEXT);
+      const withoutController = new TaskStore(session, app.inference);
+      await assert.rejects(withoutController.ensureActor({ task_id: task.id }), TaskError);
+      await assert.rejects(withoutController.enqueue(task.id, "Bypass", "unchecked"), TaskError);
+      await tasks.resumeActors();
+      await assert.rejects(tasks.ensureActor({ task_id: task.id }), TaskError);
+      for (const admission of ["autonomous", "relay", { slice: 4 }, { slice: 3 }] as const) {
+        await assert.rejects(tasks.enqueue(task.id, "Start again", "retry", admission), TaskError);
+      }
+      await assert.rejects(session.commit(tx => controller.decideIn(tx, task, 4, "closed"), BACKGROUND_CONTEXT), TaskError);
+      assert.deepEqual(await tasks.get(task.id), retained);
+      assert.deepEqual(await session.snapshot(oldLedger, task.id, BACKGROUND_CONTEXT), previous);
+      assert.equal(await sources.hasWork(), false);
+      assert.equal(app.faux.state.callCount, 0);
+      const direct = await tasks.enqueue(task.id, "Read the new lease", "owner", "user");
+      assert.deepEqual(direct.pending.map(input => input.id), ["before", "evidence", "owner"]);
+      assert.equal(await controller.currentSlice(task.id), 5);
+      assert.equal(await controller.pausedReason(task.id), undefined);
+    } finally { await app.close(); }
+  }
+});
+
+test("a PR-linked coordinator handoff keeps its priced slice and held inputs, even after disabling budgets", async () => {
+  const app = await openHarness({ max_model_calls: 4 });
+  try {
+    const { tasks, session, controller, sources } = app;
+    const github = { provider: "github", account: "example" }, source = { ...github, thread_id: "19" };
+    const event = { source, id: "19", title: "Check terms", text: "Check changes" };
+    const page = { source: github, coverage: { status: "complete" } as const, checkpoint: { value: "first" } };
+    await sources.admitPoll({ ...page, events: [{ ...event, version: "1", github: { kind: "other", subject_type: "Issue" } }] }, null, undefined);
+    const task = await tasks.create({ title: "Issue", outcome: "Check terms", sources: [source], model: SELECTION });
+    const paused = { slice: 3, autonomous_dispatches: 1, model_calls: 4, cost_usd_baseline: 5.5, notified_slice: 3,
+      paused: { reason: "4/4 model calls", at: 1, route: "coordinator" }, held_results: [{ id: "child", content: "Earlier evidence" }] };
+    await session.commit(async tx => { Object.assign(await tx.doc(oldLedger, task.id, null), paused); }, BACKGROUND_CONTEXT);
+    await sources.admitPoll({ ...page, checkpoint: { value: "second" }, events: [{ ...event, version: "2",
+      github: { kind: "pull_request", repository_id: "R_widget", repository: "example/widget", number: 19 } }] }, page.checkpoint, undefined);
+    controller.configure(undefined);
+    await assert.rejects(app.send(task.id, "continue", 3), TaskError);
+    await assert.rejects(session.commit(tx => controller.decideIn(tx, task, 3, "closed"), BACKGROUND_CONTEXT), TaskError);
+    await assert.rejects(session.commit(tx => controller.admitIn(tx, task, "user"), BACKGROUND_CONTEXT), TaskError);
+    assert.deepEqual(await session.commit(tx => controller.takeResultsIn(tx, task.id), BACKGROUND_CONTEXT), []);
+    assert.deepEqual(await session.snapshot(oldLedger, task.id, BACKGROUND_CONTEXT), paused);
+    assert.deepEqual(await tasks.get(task.id), task);
+  } finally { await app.close(); }
+});
+
+test("a consumed budget decision cannot replay its queued request ID, even after disabling limits", async () => {
+  const app = await openHarness({ max_autonomous_dispatches: 1 });
+  try {
+    const task = await app.tasks.create({ title: "Lease", outcome: "Check terms", model: SELECTION });
+    await app.session.commit(async tx => {
+      (await tx.doc(oldLedger, task.id, null)).paused = { reason: "1/1 dispatches", at: 1, route: "coordinator" };
+    }, BACKGROUND_CONTEXT);
+    const input = await app.send(task.id, "continue", 0);
+    app.controller.configure(undefined);
+    await assert.rejects(app.send(task.id, "continue", 0), TaskError);
+    assert.deepEqual(await app.tasks.get(task.id), input);
   } finally { await app.close(); }
 });
 

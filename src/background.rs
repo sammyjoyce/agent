@@ -8,7 +8,10 @@ use crate::{
     host::effects::{Admission, Capacity, HostEffects},
     jobs::{self, JobSchedule, OccurrencePlan, ScheduledJob, TimezoneId, UtcMillis},
     protocol::SourceState,
-    sources::{SourceBatch, SourceCheckpoint, SourceConfig},
+    sources::{
+        SourceBatch, SourceCheckpoint, SourceConfig,
+        github::{GitHubReview, PrReviewPolicy},
+    },
 };
 
 /// The service owns this transport until shutdown. Timer callbacks must never
@@ -95,6 +98,9 @@ pub enum BackgroundRequest {
     },
     PollSources {
         sources: Vec<SourceConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pr_review_policy: Option<PrReviewPolicy>,
         states: Vec<SourceState>,
         cursor: Option<SourcePollCursor>,
     },
@@ -104,6 +110,12 @@ pub enum BackgroundRequest {
 pub struct SourceRead {
     pub batch: SourceBatch,
     pub expected_checkpoint: Option<SourceCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reviews: Option<Vec<GitHubReview>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub review_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -296,10 +308,12 @@ pub async fn execute(request: BackgroundRequest) -> Result<BackgroundResponse> {
         }
         BackgroundRequest::PollSources {
             sources,
+            pr_review_policy,
             states,
             cursor,
         } => {
-            let (reads, retired, cursor) = crate::intake::poll(&sources, &states, cursor).await?;
+            let (reads, retired, cursor) =
+                crate::intake::poll(&sources, &states, cursor, pr_review_policy).await?;
             Ok(BackgroundResponse::Sources {
                 reads,
                 retired,

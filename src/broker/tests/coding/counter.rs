@@ -79,6 +79,7 @@ impl Lab {
         node.capabilities.as_mut().unwrap().counter_version = Some(1);
         let bootstrap = local.then(|| CoordinatorBootstrap {
             settings: CoordinatorSettings {
+                pr_review_policy: Default::default(),
                 model: ModelSelection::default(),
                 instructions: String::new(),
                 context_repositories: vec![],

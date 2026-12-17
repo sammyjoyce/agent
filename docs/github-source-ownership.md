@@ -35,6 +35,39 @@ exists or the filter is invalid. It does not enable a disabled source. Configure
 and verify account access separately; do not substitute whole `sources` arrays
 merely to manage routing.
 
+## PR notifications
+
+Set the top-level `pr_review_policy` in the private configuration or managed
+preferences. It defaults to `"off"`. Neither value sends PR notifications to
+ordinary triage.
+
+- `"off"` retains the event without notifying Main.
+- `"notify"` checks the current head, unresolved review threads, and CI through
+  the selected read-only account. A new finding produces a display-only Main
+  notice. Its inbox write, finding versions, and event decision commit together.
+  A failed or incomplete read never grants authority. Check source coverage for
+  gaps. Unrelated notifications can advance even if a review is unavailable.
+
+Only a native poll can identify an ordinary GitHub subject. Ambiguous subjects,
+explicit GitHub batches, and old unclassified records stay out of triage.
+Check suites and recognizable PR notification copies stay out of ordinary triage.
+A link in personal mail does not by itself identify a notification. Recovery keeps
+the original evidence and starts a fresh conversation for unrelated pending events.
+Managed account holds take precedence.
+
+A quoted notice is not a task input. To request a fix, use a separate authenticated
+coding request against an approved plan for the exact PR, head, and effect. Without
+such a plan the notice stays read-only. Publication needs its own approval. A
+budget handoff cannot authorize PR work.
+
+To take over held work, the local owner can name the predecessor in the private
+chat plan's `heldTaskId`. A successful authenticated request records the approval
+and managed successor together. It does not replay old inputs or release the old
+writer. A plain reply, a quoted notice and a peer cannot authorize that handoff.
+
+To silence notices, set the policy to
+`"off"` and restart the coordinator at an idle boundary.
+
 ## Checkpoints and retained work
 
 Filtered-out notifications never enter the source journal. A successful scan
@@ -48,7 +81,7 @@ ignoring the old policy's throttle. Equivalent case/order/duplicate owner change
 do not reset it. Existing journal event identities deduplicate replayed versions.
 Older notifications outside that horizon are not backfilled.
 
-Applying a policy does **not** revoke or migrate previously admitted events,
+Changing the owner filter does **not** revoke or migrate previously admitted events,
 pending triage, historical notices, tasks, or running work. Review any old
 misrouted backlog separately before activation; never silently cancel it as part
 of source filtering.
@@ -57,7 +90,7 @@ of source filtering.
 
 This exercises production Rust discovery and notification collection against an
 invented provider boundary, then durable SQLite admission, fresh-session reread,
-and real triage dispatch. The model response is a local fixture; no model request,
+and verification that no PR enters triage. No model request,
 publication to a live coordinator, or inbox mutation occurs.
 
 ```sh

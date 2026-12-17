@@ -587,6 +587,7 @@ impl FeedItem {
     /// is a new version as long as the text names the status.
     pub(crate) fn into_event(self, key: &SourceKey) -> SourceEvent {
         SourceEvent {
+            github: None,
             version: digest(&[&self.id, &self.title, &self.text]),
             legacy_version: None,
             source: SourceRef {

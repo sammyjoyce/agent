@@ -392,8 +392,9 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
         if (!Check(readTaskParameters, prepared)) throw new TaskError("Invalid task read arguments");
         return prepared;
       },
-      async execute(args) {
+      async execute(args, api, context) {
         if ((args.task_id === undefined) === (args.conversation_id === undefined)) throw new TaskError("Choose a task_id or conversation_id");
+        await api.commit(tx => tasks.assertDelegationIn(tx, args.conversation_id ?? api.conversationId.toString(), [], args.task_id), context);
         // An already checkpointed call resumes without prepareArguments.
         const includeHistory = args.include_history !== false;
         if (args.conversation_id !== undefined) {
@@ -426,6 +427,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions): {
         const callerId = api.conversationId.toString();
         const execution = executions.get(callerId);
         if (args.budget_slice !== undefined) executions.assertBudgetDecision(callerId, args.task_id);
+        await api.commit(tx => tasks.assertDelegationIn(tx, callerId, args.sources ?? [], args.task_id), context);
         // Resolve sender ownership before committing any new task so invalid callers never strand orphan tasks.
         const sender = await executions.sender(tasks, callerId);
         let query: string | null = null;

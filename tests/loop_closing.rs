@@ -935,6 +935,7 @@ impl Coordinator {
                 },
             }),
             settings: CoordinatorSettings {
+                pr_review_policy: Default::default(),
                 model: ModelSelection::default(),
                 instructions: String::new(),
                 context_repositories: vec![],
@@ -1450,11 +1451,12 @@ const DECOY_ROLE: &str = "decoy";
 const TRIAGE_ROLE: &str = "triage";
 const MAIN_ROLE: &str = "main";
 const ANY_NUMBER: RangeInclusive<usize> = 0..=usize::MAX;
-const KNOWN_DOCUMENTS: [&str; 41] = [
+const KNOWN_DOCUMENTS: [&str; 45] = [
     "agent.background",
     "agent.compaction.parts",
     "agent.delegation.receipts",
     "agent.environment",
+    "agent.github.review_coverage",
     "agent.goal",
     "agent.models",
     "agent.notice_context.held",
@@ -1480,6 +1482,9 @@ const KNOWN_DOCUMENTS: [&str; 41] = [
     "agent.task.owners",
     "agent.task.pages",
     "agent.task.records",
+    "agent.task.review_disposition",
+    "agent.task.review_origin",
+    "agent.task.review_request",
     "agent.task.sources",
     "agent.tasks",
     "agent.transcript.visibility",

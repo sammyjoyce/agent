@@ -228,6 +228,7 @@ async fn worker_feedback(rex_session: Option<&str>) -> FeedbackContext {
             match command {
                 RuntimeCommand::Environment { .. } => {
                     let settings = CoordinatorSettings {
+                        pr_review_policy: Default::default(),
                         model: ModelSelection::default(),
                         instructions: String::new(),
                         context_repositories: Vec::new(),

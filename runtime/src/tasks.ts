@@ -42,7 +42,7 @@ import { noticeContextModel, placeNoticeContext } from "./notice_context.js";
 import { NoticeLineage, readNoticeOrigin } from "./notice_origin.js";
 import type { InputOrigin } from "./generated/InputOrigin.js";
 import type { TaskMessageSender } from "./generated/TaskMessageSender.js";
-import { peerContext, sameSender } from "./task-messages.js";
+import { peerContext, sameSender, taskMessageSender } from "./task-messages.js";
 import type { NoticeOrigin } from "./generated/NoticeOrigin.js";
 import type { ScheduledOccurrence } from "./generated/ScheduledOccurrence.js";
 import type { TaskAgentRecord } from "./generated/TaskAgentRecord.js";
@@ -66,6 +66,7 @@ import { PartitionedRecords } from "./partitioned-records.js";
 import type { TaskInput } from "./generated/TaskInput.js";
 import type { GoalPolicy, GoalProof } from "./goals.js";
 import type { BudgetAdmission, BudgetStop, TaskBudgetController } from "./task_budget.js";
+import { TaskBudgetDoc, unclassifiedPause } from "./task_budget_ledger.js";
 
 export type HostCall = (command: HostCommand) => Promise<HostResult>;
 export type SearchQuery = (query: string, sourceRefs: string[], limit: number, mode?: SearchMode) => Promise<SearchResult>;
@@ -207,6 +208,16 @@ const Tasks = defineDoc<TaskIndex>({
 const SourceLinksEntry = defineEntry<{ task_id: string; added: SourceRef[]; removed: SourceRef[] }>("agent.source_links");
 const SourceOwners = defineDocFamily<{ ids: string[] }, null>({ kind: "agent.task.sources", scope: "session", family: true, version: 1,
   initial: () => ({ ids: [] }), checkpointWhen: () => false });
+// Preserve provenance independently of mutable routing links. Unknown subjects may resolve later.
+const ReviewOrigin = defineDocFamily<{
+  sources: SourceRef[] | null;
+  heldBy?: { source: SourceRef } | { conversation_id: string };
+}, null>({ kind: "agent.task.review_origin", scope: "session", family: true, version: 1,
+  initial: () => ({ sources: null }), checkpointWhen: () => true });
+function tracksReviewSource(source: SourceRef): boolean {
+  return source.provider === "github" || source.provider === "task_outcomes";
+}
+const REVIEW_HOLD = "This work is held. A pull request notice or an unclassified pause does not authorize execution.";
 const ConversationOwner = defineDocFamily<{ task_id: string | null; agent_id: string | null }, null>({ kind: "agent.task.owners", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: null, agent_id: null }), checkpointWhen: () => true });
 const ConfinedConversation = defineDocFamily<{ confined: boolean }, null>({ kind: "agent.task.confined", scope: "session", family: true, version: 1,
@@ -272,6 +283,7 @@ function notStarted(message: string): TaskError {
 export type NoticePublication = "published" | "queued";
 export type OutcomeSink = {
   prepare?(): Promise<void>;
+  isReviewSourceIn?(tx: Tx, source: SourceRef, taskId?: string): Promise<boolean>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string, budget?: BudgetHandoff): Promise<void>;
   settleBudgetIn(tx: Tx, taskId: string): Promise<void>;
   recordChildResultIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
@@ -334,7 +346,7 @@ function related(left: SourceRef, right: SourceRef): boolean {
   return left.provider === right.provider && left.account === right.account && left.thread_id === right.thread_id;
 }
 function text(entry: EntryRecord, toolLimit?: number): string {
-  if (entry.kind === "agent.notice_context") return "";
+  if (entry.kind === "agent.notice_context" || (UserNoticeEntry.is(entry) && entry.data?.review !== undefined)) return "";
   if (UserNoticeEntry.is(entry) && typeof entry.data?.text === "string") return entry.data.text;
   if (TaskTransferEntry.is(entry)) return formatTaskTransferNotice(entry.data);
   if (SidechatSeedEntry.is(entry)) return entry.data.text;
@@ -431,6 +443,115 @@ export class TaskStore {
     if (legacy === undefined) return undefined;
     const { value: copied } = await this.recordsStore.insertIn(tx, id, legacy); await this.indexTaskIn(tx, copied); return copied;
   }
+  private async reviewSourceIn(tx: Tx, source: SourceRef, visited?: Set<string>, taskId?: string): Promise<boolean> {
+    if (source.provider === "task_outcomes" && source.account === "local") {
+      const owner = await this.taskIn(tx, source.thread_id);
+      return !owner || await this.reviewOriginHeldIn(tx, owner, visited);
+    }
+    return await this.outcomes?.isReviewSourceIn?.(tx, source, taskId) ?? source.provider === "github";
+  }
+  private async requireOrdinarySourcesIn(tx: Tx, sources: readonly SourceRef[]): Promise<void> {
+    for (const source of sources) {
+      if (await this.reviewSourceIn(tx, source) || (source.provider === "task_outcomes" && source.account === "local" &&
+          unclassifiedPause(await tx.doc(TaskBudgetDoc, source.thread_id, null)))) throw new TaskError(REVIEW_HOLD);
+    }
+  }
+  // Pi can still own the input after the task outbox has drained. Check both
+  // queues before marking a legacy task's provenance as recovered.
+  private async legacySendersIn(tx: Tx, actor: TaskRecord | TaskAgentRecord) {
+    const id = nativeConversationId(actor.conversation_id);
+    const senders: TaskMessageSender[] = [];
+    for (const item of (await tx.doc(InboxDoc, id)).items) {
+      if (item.mode === "write" || item.entry?.kind !== "agent.input") continue;
+      const sender = taskMessageSender(item.entry.data);
+      if (sender) senders.push(sender);
+    }
+    for (const input of (await tx.doc(LiveDoc, id)).run?.inputs ?? []) {
+      const placed = await tx.submission(input);
+      if (placed?.type !== "input" || placed.status !== "placed") continue;
+      const entry = await tx.entry(placed.entry);
+      const sender = entry?.kind === "agent.input" && taskMessageSender(entry.data);
+      if (sender) senders.push(sender);
+    }
+    return senders;
+  }
+  private async reviewOriginHeldIn(tx: Tx, task: TaskRecord, visited = new Set<string>()): Promise<boolean> {
+    const origin = await tx.doc(ReviewOrigin, task.id, null);
+    if (origin.heldBy !== undefined) return true;
+    if (visited.has(task.id)) return false;
+    visited.add(task.id);
+    const legacy = origin.sources === null;
+    origin.sources ??= [];
+    const known = new Set(origin.sources.map(sourceReference));
+    for (const source of task.sources) {
+      if (!tracksReviewSource(source)) {
+        if (legacy && await this.reviewSourceIn(tx, source, visited, task.id)) {
+          origin.heldBy = { source: { ...source } };
+          return true;
+        }
+        continue;
+      }
+      const key = sourceReference(source);
+      if (!known.has(key)) { known.add(key); origin.sources.push({ ...source }); }
+    }
+    let blockedPeer = false;
+    for (const actor of [task, ...task.agents ?? []]) {
+      const senders = actor.pending.flatMap(input => input.sender ? [input.sender] : []);
+      if (legacy) senders.push(...await this.legacySendersIn(tx, actor));
+      for (const sender of senders) {
+        if (sender.type === "coordinator") {
+          if (!legacy || sender.conversation_id === ROOT_CONVERSATION_ID.toString() || await this.sidechats?.getIn(tx, sender.conversation_id)) continue;
+        } else {
+          const peer = await this.taskIn(tx, sender.task_id);
+          if (peer) {
+            if (!await this.reviewOriginHeldIn(tx, peer, visited)) continue;
+            const source = { provider: "task_outcomes", account: "local", thread_id: peer.id };
+            const key = sourceReference(source);
+            if (!known.has(key)) { known.add(key); origin.sources.push(source); }
+            blockedPeer = true;
+            continue;
+          }
+        }
+        origin.heldBy = { conversation_id: sender.conversation_id };
+        return true;
+      }
+    }
+    for (const source of origin.sources) {
+      if (await this.reviewSourceIn(tx, source, visited, task.id)) return true;
+    }
+    return blockedPeer;
+  }
+  async isHeldReviewIn(tx: Tx, taskId: string): Promise<boolean> {
+    const task = await this.taskIn(tx, taskId);
+    return task !== undefined && this.reviewOriginHeldIn(tx, task);
+  }
+  async reviewHeldIn(tx: Tx, taskId: string, directReply = false): Promise<boolean> {
+    return await this.isHeldReviewIn(tx, taskId) || (!directReply && unclassifiedPause(await tx.doc(TaskBudgetDoc, taskId, null)));
+  }
+  private async requireAdmissionIn(tx: Tx, taskId: string, directReply = false): Promise<void> {
+    if (await this.reviewHeldIn(tx, taskId, directReply)) throw new TaskError(REVIEW_HOLD);
+  }
+  private async reviewHeld(taskId: string, directReply = false, saved?: TaskRecord): Promise<boolean> {
+    const origin = await this.session.snapshot(ReviewOrigin, taskId, BACKGROUND_CONTEXT);
+    if (origin?.heldBy) return true;
+    if (origin?.sources?.length === 0) {
+      if (!directReply && unclassifiedPause(await this.session.snapshot(TaskBudgetDoc, taskId, BACKGROUND_CONTEXT))) return true;
+      const task = saved ?? await this.recordsStore.get(this.session, taskId);
+      if (task && !task.sources.some(tracksReviewSource) && ![task, ...task.agents ?? []].some(actor =>
+          actor.pending.some(input => input.sender?.type === "task"))) return false;
+    }
+    return this.session.commit(tx => this.reviewHeldIn(tx, taskId, directReply), BACKGROUND_CONTEXT);
+  }
+  private async requireAdmission(taskId: string, directReply = false): Promise<void> {
+    if (await this.reviewHeld(taskId, directReply)) throw new TaskError(REVIEW_HOLD);
+  }
+  /** Reuse does not attach the tool's source list, but still has to check its provenance. */
+  async assertDelegationIn(tx: Tx, caller: string, sources: readonly SourceRef[], target?: string): Promise<void> {
+    const owner = await tx.doc(ConversationOwner, caller, null);
+    if (owner.task_id !== null) await this.requireAdmissionIn(tx, owner.task_id);
+    if (target !== undefined) await this.requireAdmissionIn(tx, target);
+    await this.requireOrdinarySourcesIn(tx, sources);
+  }
   useLegacyPolicy(authority: CodingAuthority, resolve: LegacyResolver): void { this.legacy.install(authority, resolve); }
   async commitScopeDrain<T>(scopes: Iterable<CodingScope>, drain: (tx: Tx) => Promise<T>) {
     const release = this.legacy.fenceUntilPublished(scopes);
@@ -438,6 +559,8 @@ export class TaskStore {
     finally { release(); }
   }
   private async admitOrdinaryIn(tx: Tx, conversationId: ConversationId, requestId: string | undefined, ...cwds: (string | undefined)[]) {
+    const owner = await tx.doc(ConversationOwner, conversationId.toString(), null);
+    if (owner.task_id !== null) await this.requireAdmissionIn(tx, owner.task_id);
     if (!cwds.some(cwd => cwd !== undefined && this.legacy.covered(cwd))) return;
     const prior = requestId === undefined ? undefined : await tx.submissionByRequest(conversationId, requestId);
     if (prior?.type !== "input") throw new TaskError("This target requires coding admission");
@@ -525,6 +648,7 @@ export class TaskStore {
    * finds the same actor or nothing left to start.
    */
   async ensureActor(ref: ActorRef): Promise<ActorStart> {
+    await this.requireAdmission(ref.task_id);
     const key = this.actorKey(ref.task_id, ref.agent_id);
     for (;;) {
       const current = this.running.get(key);
@@ -794,6 +918,8 @@ export class TaskStore {
       this.assertSource(provenance.conversation_id);
       if (task === undefined) throw new TaskError("Unknown task");
       requireNative(task);
+      await this.assertDelegationIn(tx, provenance.conversation_id, input.sources ?? [], id);
+      if (input.budget_slice !== undefined && !this.budget) throw new TaskError("No current budget decision");
       this.refuseConfinedWrite(task);
       if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
         throw new TaskError("This request was dismissed. Only new input can reopen it. Do not repeat the question.");
@@ -974,6 +1100,7 @@ export class TaskStore {
     return this.ownerWaitTurn([...ids], async () => {
       let target: TaskRecord | undefined;
       for (const id of ids) {
+        await this.requireAdmission(id);
         const task = await this.get(id);
         if (task.state.state === "resolved" && task.state.dismissal !== undefined) {
           throw new TaskError("This request was dismissed. No notification was sent. Do not repeat the question.");
@@ -990,6 +1117,7 @@ export class TaskStore {
     const snapshot = await this.session.snapshot(OwnerWait, taskId, BACKGROUND_CONTEXT);
     const pending = snapshot?.pending_escalation;
     if (pending === undefined) return;
+    if (await this.session.commit(tx => this.reviewHeldIn(tx, taskId), BACKGROUND_CONTEXT)) return;
     const task = await this.get(taskId);
     if (!this.hasSidechatDelivery(task)) return;
     const conversation = await this.conversation(pending.conversation_id);
@@ -1098,13 +1226,17 @@ export class TaskStore {
     await this.prepare();
     const saved = await this.recordsStore.get(this.session, id);
     if (saved === undefined) throw new TaskError("Unknown task");
-    if (only === "native") requireNative(saved);
+    if (only === "native") {
+      requireNative(saved);
+      await this.requireAdmission(id, true);
+    }
     return this.savedTask(saved);
   }
   async nativePermitIn(tx: Tx, target: NativeTarget, action: "reserve" | "check"): Promise<string> {
     const task = await this.taskIn(tx, target.task_id);
     if (!task) throw new TaskError("Unknown task");
     requireNative(task);
+    await this.requireAdmissionIn(tx, task.id);
     if (task.coding && target.type === "worktree") throw new TaskError("A coding parent cannot acquire a native worktree");
     return this.legacy.authorizeIn(tx, target, action, task.coding !== undefined);
   }
@@ -1295,6 +1427,7 @@ export class TaskStore {
     const store = this.histories ?? new HistoryStore(this.session); const originals = [];
     for (const id of ids) {
       const entry = await store.entry(conversationId, id);
+      if (UserNoticeEntry.is(entry) && entry.data?.review !== undefined) continue;
       const data = ImportedItemEntry.is(entry) ? await store.original(entry) : entry.model?.filter((message) => message.role !== "system") ?? [];
       const bytes = Buffer.from(JSON.stringify(data));
       if (offset > bytes.length || (offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80)) throw new TaskError("Choose an original evidence byte boundary");
@@ -1322,16 +1455,33 @@ export class TaskStore {
     return matched.size;
   }
   async search(query: string, sources: readonly SourceRef[] = [], limit = 8): Promise<TaskRecord[]> {
-    return this.rank(query, sources, limit, true);
+    return this.rank(query, sources, limit, true, await this.searchableTasks());
+  }
+  private async searchableTasks(): Promise<TaskRecord[]> {
+    const tasks = await this.list(), eligible: TaskRecord[] = [];
+    // Recover provenance in bounded groups, not a separate durable commit for every search candidate.
+    const batchSize = 32;
+    for (let offset = 0; offset < tasks.length; offset += batchSize) {
+      const batch = tasks.slice(offset, offset + batchSize);
+      const allowed = await this.session.commit(async tx => {
+        const ordinary: TaskRecord[] = [];
+        for (const task of batch) if (!await this.isHeldReviewIn(tx, task.id)) ordinary.push(task);
+        return ordinary;
+      }, BACKGROUND_CONTEXT);
+      for (const task of allowed) {
+        if (!unclassifiedPause(await this.session.snapshot(TaskBudgetDoc, task.id, BACKGROUND_CONTEXT))) eligible.push(task);
+      }
+    }
+    return eligible;
   }
   private searchTokens(query: string): string[] {
     const stop = ["the", "and", "for", "you", "our", "this", "that", "with", "please", "can", "have", "from"];
     return (key(query).match(/[\p{L}\p{N}]+/gu) ?? []).filter((token) => token.length > 1 && !stop.includes(token));
   }
-  private async rank(query: string, sources: readonly SourceRef[], limit: number, originals: boolean): Promise<TaskRecord[]> {
+  private async rank(query: string, sources: readonly SourceRef[], limit: number, originals: boolean, tasks: readonly TaskRecord[]): Promise<TaskRecord[]> {
     const tokens = this.searchTokens(query);
     const scored: { task: TaskRecord; score: number }[] = [];
-    for (const task of await this.list()) {
+    for (const task of tasks) {
       if (this.isConfined(task) || await this.isIsolatedTask(task)) continue;
       const sourceMatch = sources.some((source) =>
         (source.provider === "task_outcomes" && source.account === "local" && source.thread_id === task.id) ||
@@ -1353,7 +1503,7 @@ export class TaskStore {
     options?: { includeSidechats?: boolean; excludeConversationId?: string }): Promise<{ matches: SavedMatch[]; gaps: string[] }> {
     const indexed = search === undefined ? { candidates: [], gaps: this.histories === undefined ? [] : ["Semantic history search is unavailable"] }
       : await search(query, sources.map(sourceReference), limit, mode);
-    const tasks = await this.list(); const matches = new Map<string, SavedMatch>(); const exact = new Set<string>();
+    const tasks = await this.searchableTasks(); const matches = new Map<string, SavedMatch>(); const exact = new Set<string>();
     const refs = new Set([...sources.map(sourceReference), query.trim()]);
     const includeSidechats = options?.includeSidechats !== false;
     const excludeConversationId = options?.excludeConversationId;
@@ -1367,6 +1517,7 @@ export class TaskStore {
     for (const [rank, candidate] of indexed.candidates.entries()) {
       if (candidate.conversation_id === excludeConversationId) continue;
       const task = tasks.find((task) => task.conversation_id === candidate.conversation_id || task.agents.some((agent) => agent.conversation_id === candidate.conversation_id));
+      if (task === undefined && (await this.session.snapshot(ConversationOwner, candidate.conversation_id, BACKGROUND_CONTEXT))?.task_id) continue;
       if (task !== undefined && (this.isConfined(task) || await this.isIsolatedTask(task))) continue;
       const sidechat = await this.sidechats?.get(candidate.conversation_id);
       if (sidechat !== undefined && (sidechat.isolated || !includeSidechats)) continue;
@@ -1418,7 +1569,7 @@ export class TaskStore {
         }
       }
     }
-    for (const [rank, task] of (await this.rank(query, sources, limit, search === undefined)).entries()) add({
+    for (const [rank, task] of (await this.rank(query, sources, limit, search === undefined, tasks)).entries()) add({
       conversation_id: task.conversation_id, title: task.title, excerpt: task.summary || task.outcome, entry_ids: [], score: 1, task_id: task.id, imported: null,
     }, rank);
     for (const task of tasks) if (!this.isConfined(task) && !await this.isIsolatedTask(task) && sources.some((source) =>
@@ -1433,22 +1584,27 @@ export class TaskStore {
     const imported = await this.histories?.byConversation(conversationId);
     if (imported === undefined || this.histories === undefined) throw new TaskError("Only an imported historical conversation can be adopted");
     if (input.outcome.trim().length === 0) throw new TaskError("A task outcome is required");
+    const sources = [importedSourceRef(imported), ...input.sources ?? []];
+    await this.session.commit(tx => this.requireOrdinarySourcesIn(tx, sources), BACKGROUND_CONTEXT);
     const id = await this.histories.adopt(importedThread(imported), input.id, input.evidence, async (tx, native, record) => {
+      await this.requireOrdinarySourcesIn(tx, sources);
       if (await this.taskIn(tx, input.id) !== undefined) throw new TaskError("This task ID already belongs to another conversation");
       const { value: task } = await this.recordsStore.insertIn(tx, input.id, { id: input.id, model: input.model, conversation_id: native.toString(), title: input.title?.trim() || record.thread.title.trim() || "Imported conversation",
         outcome: input.outcome.trim(), summary: "", state: { state: "open" }, worker: { state: "unassigned" },
-        sources: [importedSourceRef(record), ...input.sources ?? []], pending: [], agents: [], updated_at: Date.now(),
+        sources, pending: [], agents: [], updated_at: Date.now(),
         ...(input.delivery_conversation_id === undefined ? {} : { delivery_conversation_id: input.delivery_conversation_id }) });
       await this.indexTaskIn(tx, task);
+      (await tx.doc(ReviewOrigin, task.id, null)).sources = sources.filter(tracksReviewSource).map(source => ({ ...source }));
     });
-    return this.get(id);
+    return this.get(id, "native");
   }
   async *records(conversationId: string): AsyncIterable<SearchRecord> {
     const task = (await this.findOwner(conversationId))?.task;
     const imported = await this.histories?.byConversation(conversationId);
     const sidechat = await this.sidechats?.get(conversationId);
     if (sidechat?.isolated) return;
-    if (task !== undefined && (this.isConfined(task) || await this.isIsolatedTask(task))) return;
+    if (task !== undefined && (this.isConfined(task) || await this.isIsolatedTask(task) ||
+        await this.reviewHeld(task.id, false, task))) return;
     if (conversationId !== ROOT_CONVERSATION_ID.toString() && task === undefined && imported === undefined && sidechat === undefined) return;
     const conversation = await this.conversation(conversationId);
     const refs = (task?.sources ?? []).map(sourceReference);
@@ -1456,6 +1612,7 @@ export class TaskStore {
     const revisions = new Map<string, RevisionView>();
     for await (const entries of this.historyPages(conversation, { order: "ascending" })) {
       for (const entry of entries) {
+        if (UserNoticeEntry.is(entry) && entry.data?.review !== undefined) continue;
         if (ImportedItemEntry.is(entry) && (entry.data.item.role === "thinking" || !shownInConversation(entry.data.item))) continue;
         const status = await this.revision(entry, revisions, true);
         if (status === "superseded" || status === "outside_snapshot") continue;
@@ -1496,9 +1653,11 @@ export class TaskStore {
     if (input.title.trim().length === 0 || input.outcome.trim().length === 0) throw new TaskError("Task title and outcome are required");
     refuseScheduledJobSources(input.sources ?? []);
     const sources = [...input.sources ?? [], ...input.job_id === undefined ? [] : [{ provider: "scheduled_jobs", account: "local", thread_id: input.job_id }]];
+    if (this.outcomes !== undefined) await this.requireOrdinarySourcesIn(tx, sources);
     const previous = await this.taskIn(tx, id);
     if (previous !== undefined) {
       if (coding !== undefined || previous.coding !== undefined) throw new TaskError("Task ID is already reserved");
+      await this.requireAdmissionIn(tx, id);
       return { id: previous.id };
     }
     const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -1509,6 +1668,7 @@ export class TaskStore {
       ...(input.scheduled_run === undefined ? {} : { scheduled_run: input.scheduled_run }),
       ...(input.delivery_conversation_id === undefined ? {} : { delivery_conversation_id: input.delivery_conversation_id }) };
     const { value: saved } = await this.recordsStore.insertIn(tx, id, task); await this.indexTaskIn(tx, saved);
+    (await tx.doc(ReviewOrigin, id, null)).sources = sources.filter(tracksReviewSource).map(source => ({ ...source }));
     if (this.isConfined(task)) (await tx.doc(ConfinedConversation, task.conversation_id, null)).confined = true;
     return { id, native: conversation.id };
   }
@@ -1521,7 +1681,10 @@ export class TaskStore {
   }
   async create(input: TaskCreate): Promise<TaskRecord> {
     await this.prepare();
-    const result = await this.session.commit((tx) => this.createIn(tx, input), BACKGROUND_CONTEXT);
+    const result = await this.session.commit(async tx => {
+      if (!this.outcomes) await this.requireOrdinarySourcesIn(tx, input.sources ?? []);
+      return this.createIn(tx, input);
+    }, BACKGROUND_CONTEXT);
     if (result.native !== undefined) this.rememberConversation(result.native);
     // Existing records contain nested Chord drafts during the commit. Return
     // the committed view so callers never retain a settled overlay.
@@ -1535,7 +1698,10 @@ export class TaskStore {
     Object.assign(task, this.savedTask(task));
     const before = task.state, coding = task.coding !== undefined;
     const sources = task.sources.map(source => ({ ...source }));
+    await this.reviewOriginHeldIn(tx, task);
     await change(task);
+    const previous = new Set(sources.map(sourceReference));
+    await this.requireOrdinarySourcesIn(tx, task.sources.filter(source => !previous.has(sourceReference(source))));
     if (before.state !== "resolved" && task.state.state === "resolved" && coding) throw new TaskError("Coding obligations must settle before resolution");
     if (before.state !== "resolved" && task.state.state === "resolved" && this.goals !== undefined) {
       const verdict = await this.goals.resolutionIn(tx, task, {});
@@ -1549,6 +1715,9 @@ export class TaskStore {
     const task = await this.taskIn(tx, id);
     if (task === undefined) throw new TaskError("Unknown task");
     requireNative(task);
+    const held = await this.reviewOriginHeldIn(tx, task);
+    if (add.length && held && this.outcomes !== undefined) throw new TaskError(REVIEW_HOLD);
+    if (this.outcomes !== undefined) await this.requireOrdinarySourcesIn(tx, add);
     const existing = new Set(task.sources.map(sourceReference)), removals = new Set(remove.map(sourceReference));
     const added = add.filter((source) => {
       const reference = sourceReference(source);
@@ -1627,6 +1796,7 @@ export class TaskStore {
     validateInput(content, attachments);
     const owner = await this.get(id, "native");
     this.requireSchedulerAdmission(owner, scheduled);
+    if (scheduled !== undefined) await this.requireAdmission(id);
     const store = this.attachments;
     if (attachments !== undefined && attachments.length > 0) {
       if (store === undefined) throw new TaskError("Attachment storage is unavailable");
@@ -1646,6 +1816,10 @@ export class TaskStore {
           let denied: BudgetStop | undefined;
           await this.updateIn(tx, id, async task => {
             if (delivered !== undefined) this.assertSource(delivered.conversation_id);
+            if (typeof admission === "object") {
+              if (!this.budget) throw new TaskError("No current budget decision");
+              await this.budget.assertRenewalIn(tx, id, admission.slice);
+            }
             const actor = this.actor(task, agentId);
             if (await tx.submissionByRequest(nativeConversationId(actor.conversation_id), input.id) !== undefined) return;
             if (delivered !== undefined && await this.budget?.holdResultIn(tx, id, input)) return;
@@ -1671,6 +1845,8 @@ export class TaskStore {
   private async queueIn(tx: Tx, task: TaskRecord, agentId: string | undefined, input: TaskInput,
     admission: BudgetAdmission | undefined, cwd?: string): Promise<BudgetStop | undefined> {
     const actor = this.actor(task, agentId);
+    await this.requireAdmissionIn(tx, task.id, admission === "user" && !input.scheduled && !input.sender && this.budget !== undefined);
+    if (input.sender?.type === "task") await this.requireAdmissionIn(tx, input.sender.task_id);
     if (queuedInput(actor, input) !== undefined) return;
     if (admission !== undefined && this.budget !== undefined) {
       const denied = await this.budget.admitIn(tx, task, admission);
@@ -1703,12 +1879,14 @@ export class TaskStore {
    * see the input. The change may create the task. */
   async admitWith<T>(id: string, change: (tx: Tx) => Promise<{ value: T; input?: TaskInput }>, admission?: "user"): Promise<T> {
     await this.prepare();
+    await this.requireAdmission(id);
     const active = this.running.get(this.actorKey(id));
     if (active !== undefined) active.admissions += 1;
     let admitted: { value: T; input?: TaskInput };
     try {
       await this.resources?.attach(id);
       admitted = await this.session.commit(async (tx) => {
+        await this.requireAdmissionIn(tx, id);
         const result = await change(tx);
         const input = result.input;
         if (input !== undefined) await this.updateIn(tx, id, async task => {
@@ -1748,6 +1926,7 @@ export class TaskStore {
   }
   async createAgent(taskId: string, input: { id: string; title: string; outcome: string; input: string; inputId: string; model?: ModelSelection; attachments?: AttachmentRef[] }): Promise<TaskAgentRecord> {
     this.requireSchedulerAdmission(await this.get(taskId, "native"));
+    await this.requireAdmission(taskId);
     if (input.title.trim().length === 0 || input.title.length > 80 || input.outcome.trim().length === 0 ||
         input.outcome.length > 4000) {
       throw new TaskError("An agent needs a title, bounded outcome, and instruction");
@@ -1770,6 +1949,7 @@ export class TaskStore {
       const task = await this.taskIn(tx, taskId);
       if (task === undefined) throw new TaskError("Unknown task");
       requireNative(task);
+      await this.requireAdmissionIn(tx, taskId);
       task.agents ??= [];
       if (task.agents.some((agent) => agent.id === input.id)) return;
       if (task.agents.filter((agent) => agent.state.state === "open").length >= 8) throw new TaskError("This task already has eight unfinished agents");
@@ -1927,6 +2107,7 @@ export class TaskStore {
       const agent = task?.agents.find((item) => item.id === agentId);
       if (task === undefined || agent === undefined) throw new TaskError("Unknown task agent");
       requireNative(task);
+      await this.requireAdmissionIn(tx, taskId);
       await this.reportAgentIn(tx, task, agent, summary, failure,
         origin === undefined ? undefined : { entry_id: origin.id.toString(), call_id: provenance?.call_id ?? null });
     }, BACKGROUND_CONTEXT);
@@ -2041,6 +2222,7 @@ export class TaskStore {
   /** Transfer an offline host's task to another connected host while preserving conversation and resource lineage. */
   async transferTask(id: string, targetHostSelector: string, call?: HostCall, cwd?: string): Promise<TaskRecord> {
     const initial = await this.get(id, "native");
+    await this.requireAdmission(id);
     if (this.isConfined(initial) || this.isBackgroundTask(initial)) {
       throw new TaskError("Scheduled job tasks execute on the coordinator host and cannot be transferred");
     }
@@ -2128,7 +2310,7 @@ export class TaskStore {
   private async workerPermit(ref: ActorRef, host: WorkerHost, action: "reserve" | "check") {
     const target = { type: "worker", task_id: ref.task_id, ...(ref.agent_id === undefined ? {} : { agent_id: ref.agent_id }),
       host_id: host.host_id, cwd: host.cwd } as const;
-    const permit = this.legacy.active ? await this.session.commit(tx => this.nativePermitIn(tx, target, action), BACKGROUND_CONTEXT) : "general";
+    const permit = await this.session.commit(tx => this.nativePermitIn(tx, target, action), BACKGROUND_CONTEXT);
     return { target, permit };
   }
   private async workerCall(ref: ActorRef, host: WorkerHost, action: "reserve" | "check", call: HostCall): Promise<HostCall> {
@@ -2148,6 +2330,7 @@ export class TaskStore {
   }
   async dispatch(id: string, host: WorkerHost, call: HostCall, origin?: WorkerRef): Promise<TaskRecord> {
     await this.get(id, "native");
+    await this.requireAdmission(id);
     await this.resources?.attach(id);
     return this.ownThenPresent({ task_id: id }, () => this.presentPane(id, { ...host }, call, origin));
   }
@@ -2569,6 +2752,7 @@ export class TaskStore {
       const saved = await this.taskIn(tx, input.task_id);
       if (saved === undefined) throw new TaskError("Unknown task");
       requireNative(saved);
+      await this.requireAdmissionIn(tx, input.task_id);
       // The saved record is a draft that settles with this commit, so the decision is made on a copy that outlives it.
       const decided = this.savedTask(JSON.parse(JSON.stringify(saved)) as TaskRecord);
       const worker = this.actor(decided, input.agent_id).worker;
@@ -2672,6 +2856,7 @@ export class TaskStore {
     const key = this.actorKey(ref.task_id, ref.agent_id);
     if (observer === undefined && (this.running.get(key)?.phase ?? "closing") !== "closing") throw new TaskError("This task already has an attached worker");
     const initial = await this.get(input.task_id, "native");
+    await this.requireAdmission(input.task_id);
     this.requireSchedulerAdmission(initial);
     const recorded = this.actor(initial, input.agent_id).worker;
     if (recorded.state !== "unassigned") await this.workerPermit(ref, recorded.host, "check");

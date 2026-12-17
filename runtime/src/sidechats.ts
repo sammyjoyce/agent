@@ -22,7 +22,7 @@ import {
 } from "./generated/sidechat-limits.js";
 import { PartitionedRecords } from "./partitioned-records.js";
 import { nativeConversationId, publishConversationNotice, TaskError, type TaskStore } from "./tasks.js";
-import { SidechatSeedEntry } from "./transcript.js";
+import { isReviewReference, SidechatSeedEntry } from "./transcript.js";
 import type { Executions } from "./tools.js";
 import { output } from "./host-output.js";
 
@@ -249,6 +249,7 @@ export class SidechatStore {
     const isolated = input.isolated === true;
 
     const createdId = await this.session.commit(async (tx) => {
+      if (seed && await isReviewReference(tx, seed)) throw new TaskError("A read-only PR notice cannot seed a side chat");
       const slug = await this.allocateSlugIn(tx, input.slug, title);
       // Standing side chats are always fresh ownerless conversations, never Pi forks.
       const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });

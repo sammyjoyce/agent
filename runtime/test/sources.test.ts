@@ -715,7 +715,7 @@ test("partial source judgment resumes its exact admitted Pi input after a proces
 // provider boundary, then the real durable journal and triage dispatcher.
 // Build first: cargo build --example source_poll_fixture
 // Run with AGENT_SOURCE_POLL_FIXTURE=$PWD/target/debug/examples/source_poll_fixture.
-test("GitHub owner partitions cross the production adapter and durable dispatch without overlap", {
+test("GitHub owner partitions retain PR evidence without dispatching it", {
   skip: process.env.AGENT_SOURCE_POLL_FIXTURE ? false : "Requires explicitly built Rust source_poll_fixture adapter harness",
 }, async () => {
   const binary = process.env.AGENT_SOURCE_POLL_FIXTURE;
@@ -741,7 +741,7 @@ esac
 `, { mode: 0o700 });
   function poll(mode: "include" | "exclude", owners = ["Example-Collective"], checkpoint: SourceBatch["checkpoint"] = null) {
     const result = spawnSync(binary!, [], { encoding: "utf8", env: { ...process.env, PATH: directory + ":" + process.env.PATH },
-      input: JSON.stringify({ type: "poll_sources", states: checkpoint ? [{ source: { provider: "github", account: "github.fixture" },
+      input: JSON.stringify({ type: "poll_sources", pr_review_policy: "off", states: checkpoint ? [{ source: { provider: "github", account: "github.fixture" },
           checkpoint, coverage: { status: "complete" }, checked_at: 0, last_completed_at: null, progress: null }] : [], cursor: null,
         sources: [{ provider: "github", enabled: true, namespaces: ["github.fixture"], owner_filter: { mode, owners } }] }) });
     assert.equal(result.status, 0, result.stderr);
@@ -758,7 +758,11 @@ esac
       await app.sources.admit(part, null); await app.session.close(BACKGROUND_CONTEXT);
       app = await open(root); // Fresh SQLite session, not a screenshot or an in-memory assertion.
       try {
-        const records = await claimedRecords(app, await accountForBatch(app));
+        await app.triage();
+        assert.equal(app.faux.state.callCount, 0);
+        assert.equal(await app.sources.hasWork(), false);
+        assert.deepEqual(await app.tasks.list(), []);
+        const records = await app.sources.events({}, "coding");
         assert.deepEqual(records.map(record => record.event.id).sort(), part.events.map(event => event.id).sort());
         assert.ok(records.every(record => record.event.source.account === "github.fixture"));
         assert.equal((await app.sources.states()).find(state => state.source.provider === "github")?.checkpoint?.value, part.checkpoint.value);
@@ -787,6 +791,6 @@ esac
     const calls = await readFile(log, "utf8");
     assert.ok(calls.includes("github.cli.read --ns github.fixture --json -- api notifications --method GET --include --paginate"));
     assert.ok(!/PATCH|POST|DELETE|mark|github.unselected --json/.test(calls));
-    console.log("production adapter -> fresh SQLite journal -> triage: include=3 complement=3 overlap=0; malformed retained; GET only");
+    console.log("production adapter -> fresh SQLite journal -> no triage: include=3 complement=3 overlap=0; malformed retained; GET only");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

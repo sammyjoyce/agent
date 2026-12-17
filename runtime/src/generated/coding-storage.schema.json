@@ -1986,6 +1986,12 @@
         {
           "type": "object",
           "properties": {
+            "heldTaskId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "project": {
               "type": "string"
             },

@@ -143,6 +143,7 @@ impl HomeAssistantSource {
                         .unwrap_or(" (initial observation)")
                 );
                 events.push(SourceEvent {
+                    github: None,
                     id: format!("state:{}:{short_fp}", item.entity_id),
                     version: event_version(&fingerprint, &title, &text),
                     legacy_version: None,

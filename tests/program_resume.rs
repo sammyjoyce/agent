@@ -359,6 +359,7 @@ fn spawn_mock_coordinator(directory: &Path) -> tokio::task::JoinHandle<()> {
                                     [
                                         RuntimeEventKind::Environment {
                                             settings: CoordinatorSettings {
+                                                pr_review_policy: Default::default(),
                                                 model: ModelSelection::default(),
                                                 instructions: String::new(),
                                                 context_repositories: vec![],

@@ -3,6 +3,8 @@ import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { changeScopes } from "../src/coding/admission.js";
 import { codingDigest } from "../src/coding/records.js";
 import { beginFenceDrain, completeCodingDrain } from "../src/coding/scopes.js";
 import type { CodingOperatorAction } from "../src/generated/CodingOperatorAction.js";
@@ -10,6 +12,7 @@ import type { CodingCommand } from "../src/generated/CodingCommand.js";
 import type { CodingAdmissionPlan } from "../src/generated/CodingAdmissionPlan.js";
 import { intakeConfig, openCoding, request, spec } from "./fixtures/coding-runtime.js";
 import { coordinatorWorld } from "./fixtures/coordinator-world.js";
+import { LegacyTasks } from "./fixtures/state-storage.js";
 
 test("chat with no policy refuses a managed or draining cwd before accepting input", { timeout: 30_000 }, async t => {
   const world = await coordinatorWorld(t, async ([home]) => {
@@ -39,15 +42,51 @@ test("chat with no policy refuses a managed or draining cwd before accepting inp
   assert.ok((await world.cli(0, ["chat", "ordinary"])).some(event => event.type === "answer" && event.text === "Unrelated work."));
 });
 
-test("service and bridge bind the native request to the same plan as the owner without starting a worker", { timeout: 30_000 }, async t => {
+function chatPlan(origin: Extract<CodingAdmissionPlan["origin"], { type: "chat" }>) {
   const coordinator = randomUUID(), requestId = randomUUID(), head = "7".repeat(40);
   const input = request(requestId, "base");
-  input.cause.origin = "chat";
-  input.cause.coordinator = coordinator;
-  const plan: CodingAdmissionPlan = { request: input, origin: { type: "chat", project: "demo" },
+  input.cause = { ...input.cause, coordinator, origin: "chat" };
+  const plan: CodingAdmissionPlan = { origin, request: input,
     change: { forge: "example.invalid", baseRepositoryId: "base", headRepositoryId: "base", baseRef: "main", branch: "feature",
       checkout: "demo:private", pullNumber: 12, head, partition: "team", intent: "repair", evidenceId: "case", evidenceVersion: "v1", state: "open" },
     responders: [{ type: "unixOwner" }], observedAt: Date.now(), expiresAt: Date.now() + 60_000 };
+  return { coordinator, requestId, head, input, plan };
+}
+
+test("a private Unix request admits the pinned successor without running the predecessor's queued input", { timeout: 30_000 }, async t => {
+  const heldTaskId = randomUUID();
+  const { coordinator, requestId, head, input, plan } = chatPlan({ type: "chat", project: "demo", heldTaskId });
+  const world = await coordinatorWorld(t, async ([home]) => {
+    const state = join(home, "state"), app = await openCoding(state);
+    try {
+      await app.session.commit(async tx => {
+        const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        (await tx.doc(LegacyTasks)).tasks.push({ id: heldTaskId, conversation_id: String(conversation.id), title: "Prior work", outcome: "Wait",
+          model: null, summary: "", state: { state: "open" }, agents: [], worker: { state: "unassigned" }, updated_at: 1,
+          sources: [{ provider: "github", account: "example", thread_id: "old" }], pending: [{ id: "old", content: "Do not run" }] });
+      }, context);
+      const drain = await beginFenceDrain(app.tasks, app.authority, changeScopes(input, plan.change));
+      await completeCodingDrain(app.tasks, app.authority, drain, { token: drain.token, observedAt: Date.now(), inventoryRef: "private", quiescent: true });
+    } finally { await app.close(); }
+    await writeFile(join(state, "coordinator-id"), coordinator);
+    await appendFile(join(home, "agent.toml"), intakeConfig({ coordinator, plans: [plan] }));
+  });
+  const [view] = await world.exchange({ type: "coding", command: { type: "inspect" } });
+  assert.ok(view?.type === "coding_result" && view.result.type === "inspect");
+  const { lane, epoch } = view.result;
+  const command = { type: "request", coordinator, lane, epoch, project: "demo", head, effect: "repair", requestId,
+    digest: codingDigest(["agent.coding.plan", 1, plan.origin, input, plan.change]) } as const;
+  const [accepted] = await world.exchange({ type: "coding", command });
+  assert.ok(accepted?.type === "coding_result" && accepted.result.type === "request" && accepted.result.match.type === "created");
+  assert.doesNotMatch(JSON.stringify(accepted), /private-grant|demo:private|Do not run/);
+  const tasks = await world.tasks();
+  assert.deepEqual(tasks.find(task => task.id === heldTaskId)?.pending.map(item => item.id), ["old"]);
+  assert.deepEqual(tasks.map(task => task.worker.state), ["unassigned", "unassigned"]);
+  assert.deepEqual(JSON.parse(await readFile(world.queue, "utf8")), {});
+});
+
+test("service and bridge bind the native request to the same plan as the owner without starting a worker", { timeout: 30_000 }, async t => {
+  const { coordinator, requestId, head, input, plan } = chatPlan({ type: "chat", project: "demo" });
   const world = await coordinatorWorld(t, async ([home]) => {
     const state = join(home, "state");
     await writeFile(join(state, "coordinator-id"), coordinator);

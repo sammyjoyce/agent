@@ -219,6 +219,7 @@ async fn stopping_one_background_actor_drains_its_real_process_and_preserves_the
             },
         }),
         settings: CoordinatorSettings {
+            pr_review_policy: Default::default(),
             model: ModelSelection::default(),
             instructions: String::new(),
             context_repositories: vec![],

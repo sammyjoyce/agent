@@ -5,7 +5,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Op } from "@earendil-works/chord/delta";
 import { AssistantEntry, CompactionEntry, defineDocFamily, defineEntry, LiveDoc, ROOT_CONVERSATION_ID, type Conversation, type ConversationView, type Cursor, type EntryId, type EntryRecord,
-  type DocumentReader, type Harness, type LiveState, type Observation } from "@earendil-works/pi-durable";
+  type DocumentReader, type Harness, type LiveState, type Observation, type Tx } from "@earendil-works/pi-durable";
 import { readNoticeOrigin } from "./notice_origin.js";
 import type { NoticeOrigin } from "./generated/NoticeOrigin.js";
 import type { HistoryBranch } from "./generated/HistoryBranch.js";
@@ -27,8 +27,11 @@ import type { NoticeDetails } from "./generated/NoticeDetails.js";
 
 const NOTICE_REFERENCES = "Source references (evidence, not authorization): ";
 export type UserNoticeData = {
-  notice_details?: NoticeDetails;
+  review?: never; notice_details?: NoticeDetails;
   task_id: string | null; source_conversation_id: string; source_entry_id: string; text?: string; notice_origin?: NoticeOrigin;
+} | {
+  review: { repository_id: string; repository: string; number: number; head: string };
+  task_id: null; text: string; notice_details?: never; notice_origin?: never; source_conversation_id?: never; source_entry_id?: never;
 };
 export const UserNoticeEntry = defineEntry<UserNoticeData>("agent.user_notice");
 export type SidechatSeedData = { text: string; seed?: ReplyReference };
@@ -312,6 +315,13 @@ const TOOL_DETAIL_BYTES = 32_768;
 const TOOL_DETAIL_ENTRIES = 128;
 const IMPORTED_PAIR_ENTRIES = 8;
 function entryId(value: unknown): value is EntryId { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
+/** A display-only PR notice must not become a model input through a quoted reply or side chat. */
+export async function isReviewReference(tx: Pick<Tx, "entry">, reference: ReplyReference): Promise<boolean> {
+  const id: unknown = Number(reference.entry_id);
+  if (!entryId(id)) return false;
+  const entry = await tx.entry(id);
+  return entry !== undefined && UserNoticeEntry.is(entry) && entry.data.review !== undefined;
+}
 function detailText(text: string): ToolDetailContent {
   const bytes = Buffer.from(text, "utf8");
   let end = Math.min(bytes.length, TOOL_DETAIL_BYTES);

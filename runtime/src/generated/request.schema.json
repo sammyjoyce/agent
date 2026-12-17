@@ -1483,6 +1483,10 @@
         "model": {
           "$ref": "#/$defs/ModelSelection"
         },
+        "pr_review_policy": {
+          "$ref": "#/$defs/PrReviewPolicy",
+          "default": "off"
+        },
         "sources": {
           "type": "array",
           "items": {
@@ -1957,6 +1961,18 @@
         "client_errors"
       ]
     },
+    "GitHubNonPrSubject": {
+      "type": "string",
+      "enum": [
+        "Issue",
+        "Release",
+        "Commit",
+        "Discussion",
+        "RepositoryInvitation",
+        "RepositoryVulnerabilityAlert",
+        "DependabotAlert"
+      ]
+    },
     "GitHubOwnerFilter": {
       "description": "Partition notifications using repository.full_name, never subject/title text.",
       "oneOf": [
@@ -1998,6 +2014,131 @@
           "required": [
             "mode",
             "owners"
+          ]
+        }
+      ]
+    },
+    "GitHubReview": {
+      "type": "object",
+      "properties": {
+        "ci": {
+          "type": "string"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GitHubReviewFinding"
+          }
+        },
+        "head": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "repository": {
+          "type": "string"
+        },
+        "repository_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository_id",
+        "repository",
+        "number",
+        "head",
+        "ci",
+        "findings"
+      ]
+    },
+    "GitHubReviewFinding": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "summary"
+      ]
+    },
+    "GitHubSubject": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pull_request"
+            },
+            "number": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "repository": {
+              "type": "string"
+            },
+            "repository_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "repository_id",
+            "repository",
+            "number"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "check_suite"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "other"
+            },
+            "subject_type": {
+              "$ref": "#/$defs/GitHubNonPrSubject"
+            }
+          },
+          "required": [
+            "kind",
+            "subject_type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
           ]
         }
       ]
@@ -4362,6 +4503,13 @@
       },
       "required": [
         "task_id"
+      ]
+    },
+    "PrReviewPolicy": {
+      "type": "string",
+      "enum": [
+        "off",
+        "notify"
       ]
     },
     "ProcessEvidence": {
@@ -7077,6 +7225,16 @@
     "SourceEvent": {
       "type": "object",
       "properties": {
+        "github": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitHubSubject"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -7164,6 +7322,21 @@
               "type": "null"
             }
           ]
+        },
+        "review_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviews": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/GitHubReview"
+          }
         }
       },
       "required": [

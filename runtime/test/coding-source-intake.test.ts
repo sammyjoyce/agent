@@ -272,22 +272,23 @@ test("merged review is accounted for without a worker or model call", async t =>
   assert.equal(app.faux.state.callCount, 0);
 });
 
-test("disabled and ordinary sources retain native routing, but coding outcomes do not enqueue another triage", async t => {
+test("only verified non-PR subjects retain native routing, never explicit GitHub batches or coding outcomes", async t => {
   const app = await fixture(t);
-  const disabled = await app.journal.admitPoll(page(), null, undefined);
+  const issue = { ...event(), github: { kind: "other", subject_type: "Issue" } } satisfies SourceEvent;
+  const disabled = await app.journal.admitPoll(page([issue]), null, undefined);
   assert.equal(await app.journal.hasWork(), true);
   assert.deepEqual(await app.live(), []);
   app.intake.resolve = async item => item.id === "general" ? undefined : resolve(item);
-  const admitted = await app.poll(page([event(), event("general")], "two"), disabled.state.checkpoint);
+  const admitted = await app.poll(page([issue, { ...event("general"), github: issue.github }], "two"), disabled.state.checkpoint);
   app.intake.resolve = async () => { throw new Error("Untrusted admission must not invoke the resolver"); };
-  const caller = await app.journal.admit(page([event("caller")], "three"), admitted.state.checkpoint);
+  const caller = await app.journal.admit(page([{ ...event("caller"), github: issue.github }], "three"), admitted.state.checkpoint);
   assert.equal(caller.checkpoint_advanced, true);
   const [task] = await app.tasks.list(); assert.ok(task);
   await app.session.commit(tx => app.journal.recordIn(tx, { task_id: task.id, conversation_id: task.conversation_id,
     entry_id: null, tool_call_id: null, summary: "Private coding result", sources: [], state: { state: "progress" } }, false), context);
   assert.deepEqual(await app.journal.events({ provider: "task_outcomes" }), []);
   const visible = await app.journal.events({ pending: true });
-  assert.deepEqual(visible.map(entry => entry.event.id), ["caller", "general"]);
+  assert.deepEqual(visible.map(entry => entry.event.id), ["general"]);
   await app.journal.decide(visible.map(entry => entry.key), { type: "dismissed", reason: "No action needed" });
   assert.equal(await app.journal.hasWork(), false);
   assert.equal((await app.live()).length, 1);
