@@ -45,6 +45,7 @@ async function pauseWorker(t: TestContext, limit: "turns" | "calls") {
   registry.install(extension);
   const task = await tasks.create({ title: "Check renewal", outcome: "Verify the renewal date", model: fixtureModel });
   await tasks.enqueue(task.id, "Check the signed lease.");
+  await tasks.enqueue(task.id, "Check additional terms.", "queued-2", "autonomous", "follow_up");
   const { worker } = await tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
   assert.equal(worker.state, "bound");
   const command = { type: "run_task", task_id: task.id, allocation_id: worker.allocation_id,

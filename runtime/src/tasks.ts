@@ -615,21 +615,25 @@ export class TaskStore {
   async withdrawIn(tx: Tx, id: string, agentId: string | undefined, matches: (input: TaskInput) => boolean): Promise<string[]> {
     const task = await this.taskIn(tx, id);
     if (task === undefined) throw new TaskError("Unknown task");
-    const actor = this.actor(task, agentId), conversationId = nativeConversationId(actor.conversation_id);
-    const withdrawn: string[] = [];
+    const withdrawn = await this.withdrawableIn(tx, this.actor(task, agentId), matches);
+    if (withdrawn.length > 0) await this.updateIn(tx, id, current => this.withdrawInputsIn(tx, this.actor(current, agentId), withdrawn));
+    return withdrawn;
+  }
+  private async withdrawableIn(tx: Tx, actor: TaskRecord | TaskAgentRecord, matches: (input: TaskInput) => boolean): Promise<string[]> {
+    const conversationId = nativeConversationId(actor.conversation_id), withdrawn: string[] = [];
     for (const input of actor.pending) {
       if (matches(input) && await tx.submissionByRequest(conversationId, input.id) === undefined) withdrawn.push(input.id);
     }
+    return withdrawn;
+  }
+  private async withdrawInputsIn(tx: Tx, actor: TaskRecord | TaskAgentRecord, withdrawn: string[]): Promise<void> {
+    const conversationId = nativeConversationId(actor.conversation_id);
     // App admission can precede native placement during preflight. Keep the
     // same native unplaced-abort receipt as an ordinarily queued Pi input.
     for (const requestId of withdrawn) {
       await tx.createSubmission({ type: "input", conversationId, requestId, status: "unanswered", reason: "aborted" });
     }
-    if (withdrawn.length > 0) await this.updateIn(tx, id, (current) => {
-      const saved = this.actor(current, agentId);
-      saved.pending = saved.pending.filter((input) => !withdrawn.includes(input.id));
-    });
-    return withdrawn;
+    actor.pending = actor.pending.filter(input => !withdrawn.includes(input.id));
   }
   /** Fence app bindings before Harness.close checkpoints native work for its next owner. */
   async detachActors(): Promise<void> {
@@ -2759,21 +2763,25 @@ export class TaskStore {
     }
     const result = await this.session.commit(async (tx) => {
       let stop: BudgetStop | undefined;
-      let interactiveIds: string[] = [];
+      let withdrawn: string[] = [];
       if (!await this.budget?.currentIn(tx, taskId, slice)) return undefined;
       await this.updateIn(tx, taskId, async task => {
         const actor = this.actor(task, agentId);
-        interactiveIds = actor.pending.filter(item => item.mode !== undefined).map(item => item.id);
+        // Pi forbids table reads once the triage wake or a withdrawal receipt has been written.
+        const removed = await this.withdrawableIn(tx, actor, () => true);
+        const parent = agentId === undefined ? [] : await this.withdrawableIn(tx, task, () => true);
         stop = await this.routeBudgetIn(tx, task, slice, rawReason, conversation.id.toString(), originEntry?.id.toString() ?? null, agentId);
+        if (stop === undefined && agentId === undefined) return;
+        withdrawn = actor.pending.filter(item => item.mode !== undefined && removed.includes(item.id)).map(item => item.id);
+        await this.withdrawInputsIn(tx, actor, removed);
+        if (stop !== undefined && agentId !== undefined) await this.withdrawInputsIn(tx, task, parent);
         if (agentId !== undefined && actor.state.state === "open") {
           const child = task.agents.find(item => item.id === agentId);
           if (child !== undefined) child.state = { state: "failed", reason: stop === undefined ? rawReason : budgetMessage(stop) };
         }
       });
       if (stop === undefined && agentId === undefined) return undefined;
-      const removed = await this.withdrawIn(tx, taskId, agentId, () => true);
-      if (stop !== undefined && agentId !== undefined) await this.withdrawIn(tx, taskId, undefined, () => true);
-      return { stop, withdrawn: interactiveIds.filter(id => removed.includes(id)) };
+      return { stop, withdrawn };
     }, BACKGROUND_CONTEXT);
     if (result === undefined) return;
     const noticeText = result.stop === undefined ? rawReason : budgetMessage(result.stop);
