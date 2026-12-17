@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { UsageDoc, type Conversation } from "@earendil-works/pi-durable";
+import { UsageDoc } from "@earendil-works/pi-durable";
 import { SidechatStore } from "../../src/sidechats.js";
 import { SourceJournal } from "../../src/sources.js";
 import { TaskBudgetController } from "../../src/task_budget.js";
@@ -50,7 +50,7 @@ target.submit = async (draft, context) => {
   return display;
 };
 const conversation = session.conversation.bind(session);
-session.conversation = (id, context): Promise<Conversation | undefined> => id === target.id ? Promise.resolve(target) : conversation(id, context);
+session.conversation = (id, context) => id === target.id ? Promise.resolve(target) : conversation(id, context);
 session.root = async () => root;
 faux.setResponses([fauxAssistantMessage(fauxToolCall("read_agents", {}), { stopReason: "toolUse" })]);
 await tasks.run({ type: "run_task", task_id: task.id, allocation_id: worker.allocation_id, binding, instructions: "", model: fixtureModel, cwd: host.cwd },

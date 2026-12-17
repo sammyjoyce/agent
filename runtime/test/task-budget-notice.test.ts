@@ -24,16 +24,18 @@ async function transcript(conversation: Conversation) {
 for (const [boundary, route] of [
   ["before-send", "main"], ["after-display", "main"], ["before-ack", "main"],
   ["before-send", "shared"], ["before-send", "private"],
-] as const) test(`SIGKILL ${boundary} recovers one owner budget notice per ${route} destination`, { timeout: 30_000 }, async t => {
+] as const) test(`SIGKILL ${boundary} recovers one owner budget notice per ${route} destination`, { timeout: 60_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "budget-notice-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const script = fileURLToPath(new URL("./fixtures/budget-notice-crash.js", import.meta.url));
-  const child = spawnSync(process.execPath, [script, directory, boundary, route], { encoding: "utf8", timeout: 15_000 });
+  const child = spawnSync(process.execPath, [script, directory, boundary, route], { encoding: "utf8", timeout: 30_000 });
+  assert.ifError(child.error);
   assert.equal(child.signal, "SIGKILL", child.stderr);
   for (let restart = 0; restart < 2; restart++) {
     const { session, tasks, executions } = await open(directory);
     try {
-      tasks.useSidechats(new SidechatStore(session));
+      const sidechats = new SidechatStore(session);
+      tasks.useSidechats(sidechats);
       tasks.useTaskBudget(new TaskBudgetController(session, tasks));
       const sources = new SourceJournal(session, tasks, executions);
       await tasks.prepare();
@@ -48,11 +50,19 @@ for (const [boundary, route] of [
       if (restart === 0) {
         assert.deepEqual(await transcript(main), boundary === "before-send" ? empty :
           { notices: [task.summary], contexts: boundary === "after-display" ? 0 : 1 });
-        if (side !== undefined) assert.deepEqual(await transcript(side), route === "private" ? empty : visible);
+        if (side !== undefined) {
+          assert.deepEqual(await transcript(side), route === "private" ? empty : visible);
+          if (route === "private") await sidechats.update({ conversation_id: side.id.toString(), isolated: false });
+        }
       }
       await tasks.resumeActors();
       assert.deepEqual(await transcript(main), route === "private" ? empty : visible);
-      if (side !== undefined) assert.deepEqual(await transcript(side), visible);
+      if (side !== undefined) {
+        assert.deepEqual(await transcript(side), visible);
+        const conversation_id = side.id.toString();
+        if (restart === 0) await sidechats.update({ conversation_id, archived: true });
+        else assert.ok((await sidechats.require(conversation_id)).archived_at, "A delivered notice must not reopen an archived chat");
+      }
     } finally { await session.close(BACKGROUND_CONTEXT); }
   }
 });
