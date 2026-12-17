@@ -197,7 +197,6 @@ export class TaskBudgetController {
     if (isolated) stop.route = "owner";
     if (ledger.paused !== null && ledger.paused.route !== "pending" && !(limit.cost && ledger.paused.route !== "owner")) return undefined;
     delete ledger.deferred_dispatch;
-    ledger.notified_slice = ledger.slice;
     ledger.paused = { ...limit, at: Date.now(), route: privateQuestion ? "question" : stop.route };
     return stop;
   }
@@ -247,7 +246,6 @@ export class TaskBudgetController {
     ledger.autonomous_dispatches = input === "user" ? 0 : 1;
     ledger.model_calls = 0;
     ledger.paused = null;
-    ledger.notified_slice = null;
     return undefined;
   }
 

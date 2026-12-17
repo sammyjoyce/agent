@@ -222,6 +222,21 @@ const ConversationOwner = defineDocFamily<{ task_id: string | null; agent_id: st
   initial: () => ({ task_id: null, agent_id: null }), checkpointWhen: () => true });
 const ConfinedConversation = defineDocFamily<{ confined: boolean }, null>({ kind: "agent.task.confined", scope: "session", family: true, version: 1,
   initial: () => ({ confined: false }), checkpointWhen: () => true });
+type PendingBudgetNotice = {
+  task_id: string;
+  slice: number;
+  since: number;
+  source_conversation_id: ConversationId;
+  source_entry_id: EntryId;
+  delivery: ConversationId;
+  target: ConversationId;
+  key: string;
+  text: string;
+};
+const BudgetNotices = defineDoc<{ items: PendingBudgetNotice[] }>({
+  kind: "agent.task.budget_notices", scope: "session", version: 1,
+  initial: () => ({ items: [] }), checkpointWhen: () => true,
+});
 type PendingSidechatNotice = { call_id: string; source_conversation_id: string; source_entry_id: EntryId; text: string };
 type PendingOwnerWaitEscalation = { episode: number; conversation_id: string; origin_entry_id: EntryId; call_id: string; notice_text: string };
 type OwnerWaitState = {
@@ -673,6 +688,7 @@ export class TaskStore {
   }
   /** Start an actor for every task that holds admitted work. With `hosts`, only for work recorded on those hosts. */
   async resumeActors(hosts?: ReadonlySet<string>): Promise<void> {
+    if (hosts === undefined) await this.drainBudgetNotices();
     if (this.execution === undefined || !this.execution.available()) return;
     const live = new Set<string>();
     for (const submission of (await this.session.inspect(BACKGROUND_CONTEXT)).submissions) {
@@ -1480,6 +1496,7 @@ export class TaskStore {
   }
   private async rank(query: string, sources: readonly SourceRef[], limit: number, originals: boolean, tasks: readonly TaskRecord[]): Promise<TaskRecord[]> {
     const tokens = this.searchTokens(query);
+    const historyTokens = originals ? [...new Set(tokens)] : [];
     const scored: { task: TaskRecord; score: number }[] = [];
     for (const task of tasks) {
       if (this.isConfined(task) || await this.isIsolatedTask(task)) continue;
@@ -1490,9 +1507,9 @@ export class TaskStore {
       const summary = key([task.summary, ...task.agents.map((agent) => agent.summary)].join(" "));
       let score = sourceMatch ? 1000 : 0;
       for (const token of tokens) score += title.includes(token) ? 4 : summary.includes(token) ? 2 : 0;
-      if (originals && !sourceMatch && tokens.length > 0) {
-        score += await this.historyScore(task.conversation_id, tokens);
-        for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, tokens);
+      if (!sourceMatch && historyTokens.length > 0) {
+        score += await this.historyScore(task.conversation_id, historyTokens);
+        for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, historyTokens);
       }
       if (sourceMatch || (tokens.length === 0 && sources.length === 0) || (tokens.length > 0 && score > 0)) scored.push({ task, score });
     }
@@ -1853,7 +1870,7 @@ export class TaskStore {
       if (denied !== undefined) {
         const busy = [task, ...task.agents].some(item => item.pending.length > 0 ||
           this.running.get(this.actorKey(task.id, item === task ? undefined : item.id))?.busy);
-        if (!busy) return await this.routeBudgetIn(tx, task, denied.slice, denied.reason, actor.conversation_id, null, agentId, true) ?? denied;
+        if (!busy) return await this.routeBudgetIn(tx, task, denied.slice, denied.reason, nativeConversationId(actor.conversation_id), null, agentId, true) ?? denied;
         return denied;
       }
       if (admission === "user" || typeof admission === "object") await this.outcomes?.settleBudgetIn(tx, task.id);
@@ -2599,13 +2616,13 @@ export class TaskStore {
         if (answer.trim().length > 0) task.summary = answer.slice(-TASK_SUMMARY_MAX_UTF16_UNITS);
         const deferred = await this.budget?.deferredIn(tx, id);
         if (deferred !== undefined && task.pending.length === 0) {
-          handedOff = await this.routeBudgetIn(tx, task, deferred.slice, deferred.reason, conversationId, entryId);
+          handedOff = await this.routeBudgetIn(tx, task, deferred.slice, deferred.reason, conversation.id, entry.id);
         }
         if (handedOff === undefined) await this.outcomes?.recordIn(tx, this.outcome(task, conversationId, entryId, null), false);
       });
       return handedOff;
     }, BACKGROUND_CONTEXT);
-    if (stop?.route === "owner") await this.publishBudgetStop(id, conversation, entry, stop);
+    if (stop?.route === "owner") await this.drainBudgetNotices(id);
   }
   private async finishAgentTurn(input: ActorRef, answer: string, entry: EntryRecord | undefined, attemptId: string, call?: HostCall): Promise<TaskOutcome> {
     if (input.agent_id === undefined) throw new TaskError("Only a task agent returns an agent result");
@@ -2914,22 +2931,34 @@ export class TaskStore {
       }
     }
   }
-  private async routeBudgetIn(tx: Tx, task: TaskRecord, slice: number, reason: string, conversationId: string,
-    entryId: string | null, agentId?: string, dispatch = false): Promise<BudgetStop | undefined> {
+  private async routeBudgetIn(tx: Tx, task: TaskRecord, slice: number, reason: string, conversationId: ConversationId,
+    entryId: EntryId | null, agentId?: string, dispatch = false): Promise<BudgetStop | undefined> {
     if (!dispatch && (task.state.state === "resolved" || ownerWaitSince(task) !== undefined)) return undefined;
-    const isolated = task.delivery_conversation_id !== undefined && (await this.sidechats?.getIn(tx, task.delivery_conversation_id))?.isolated === true;
+    const delivery = task.delivery_conversation_id === undefined ? ROOT_CONVERSATION_ID : nativeConversationId(task.delivery_conversation_id);
+    const sidechat = delivery === ROOT_CONVERSATION_ID ? undefined : await this.sidechats?.getIn(tx, delivery.toString());
+    const isolated = sidechat?.isolated === true;
     const stop = await this.budget?.pauseIn(tx, task, slice, reason, isolated || this.isConfined(task));
     if (stop === undefined) return undefined;
     const previous_state = { ...task.state };
     if (stop.route === "owner") {
-      task.state = recordedState(task, { state: "waiting", actor: "user", target: "owner", next_check: null }, Date.now());
+      const since = Date.now();
+      task.state = recordedState(task, { state: "waiting", actor: "user", target: "owner", next_check: null }, since);
       task.summary = budgetMessage(stop);
+      if (entryId !== null) {
+        const pending = await tx.doc(BudgetNotices);
+        const notice = { task_id: task.id, slice, since, source_conversation_id: conversationId, source_entry_id: entryId,
+          delivery, text: task.summary };
+        pending.items.push({ ...notice, target: delivery, key: `task-budget:${task.id}:${slice}` });
+        if (sidechat !== undefined && !isolated) {
+          pending.items.push({ ...notice, target: ROOT_CONVERSATION_ID, key: `task-budget-main:${task.id}:${slice}` });
+        }
+      }
       await this.outcomes?.settleBudgetIn(tx, task.id);
     } else {
       task.state = { state: "waiting", actor: "coordinator", target: "external",
         next_check: previous_state.state === "waiting" ? previous_state.next_check : null };
     }
-    const outcome = this.outcome(task, conversationId, entryId, null);
+    const outcome = this.outcome(task, conversationId.toString(), entryId?.toString() ?? null, null);
     await this.outcomes?.recordIn(tx, outcome, stop.route === "owner", undefined, { ...stop, title: task.title,
       outcome: task.outcome, previous_state, ...(agentId === undefined ? {} : { agent_id: agentId }) });
     return stop;
@@ -2954,7 +2983,7 @@ export class TaskStore {
         // Pi forbids table reads once the triage wake or a withdrawal receipt has been written.
         const removed = await this.withdrawableIn(tx, actor, () => true);
         const parent = agentId === undefined ? [] : await this.withdrawableIn(tx, task, () => true);
-        stop = await this.routeBudgetIn(tx, task, slice, rawReason, conversation.id.toString(), originEntry?.id.toString() ?? null, agentId);
+        stop = await this.routeBudgetIn(tx, task, slice, rawReason, conversation.id, originEntry?.id ?? null, agentId);
         if (stop === undefined && agentId === undefined) return;
         withdrawn = actor.pending.filter(item => item.mode !== undefined && removed.includes(item.id)).map(item => item.id);
         await this.withdrawInputsIn(tx, actor, removed);
@@ -2970,39 +2999,57 @@ export class TaskStore {
     if (result === undefined) return;
     const noticeText = result.stop === undefined ? rawReason : budgetMessage(result.stop);
     for (const inputId of result.withdrawn) this.publish(active, session => session.rejected?.(inputId, noticeText));
-    if (originEntry !== undefined && result.stop?.route === "owner") await this.publishBudgetStop(taskId, conversation, originEntry, result.stop);
+    if (originEntry !== undefined && result.stop?.route === "owner") await this.drainBudgetNotices(taskId);
     active.answer = { conversation_id: conversation.id.toString(), text: noticeText, ...(originEntry === undefined ? {} : { entry_id: originEntry.id.toString() }) };
     this.publish(active, (session) => session.answer(conversation.id.toString(), noticeText, originEntry?.id.toString()));
   }
-  private async publishBudgetStop(taskId: string, conversation: Conversation, originEntry: EntryRecord, stop: BudgetStop): Promise<void> {
-    const updated = await this.get(taskId);
-    const slice = stop.slice, noticeText = budgetMessage(stop);
-    if (this.hasSidechatDelivery(updated)) {
-      const sidechatId = updated.delivery_conversation_id!;
-      await this.sidechats?.unarchiveIfNeeded(sidechatId).catch(() => {});
-      await publishConversationNotice(this.session, nativeConversationId(sidechatId), conversation, originEntry, updated.id, updated.sources, {
-        key: `task-budget:${updated.id}:${slice}`,
-        text: noticeText,
-        events: [],
-        taskTitle: updated.title,
-      }).catch(() => {});
-      await this.sidechats?.touchUpdatedAt(sidechatId).catch(() => {});
-      if (!await this.isIsolatedTask(updated)) {
-        await publishMainNotice(this.session, conversation, originEntry, updated.id, updated.sources, {
-          key: `task-budget-main:${updated.id}:${slice}`,
-          text: noticeText,
-          events: [],
-          taskTitle: updated.title,
-        }).catch(() => {});
+  private async drainBudgetNotices(taskId?: string): Promise<void> {
+    const pending = await this.session.snapshot(BudgetNotices, BACKGROUND_CONTEXT);
+    if (pending === undefined) return;
+    const items = pending.items.filter(item => taskId === undefined || item.task_id === taskId);
+    await Promise.allSettled(items.map(item => this.ownerWaitTurn([item.task_id], () => this.publishBudgetNotice(item))));
+  }
+  private async publishBudgetNotice(notice: PendingBudgetNotice): Promise<void> {
+    const matches = (item: PendingBudgetNotice) => item.key === notice.key && item.target === notice.target &&
+      item.source_entry_id === notice.source_entry_id && item.source_conversation_id === notice.source_conversation_id;
+    const current = await this.session.commit(async tx => {
+      const pending = await tx.doc(BudgetNotices);
+      const index = pending.items.findIndex(matches);
+      if (index < 0) return undefined;
+      const task = await this.taskIn(tx, notice.task_id);
+      if (task === undefined || ownerWaitSince(task) !== notice.since ||
+          (task.delivery_conversation_id ?? ROOT_CONVERSATION_ID.toString()) !== notice.delivery.toString() ||
+          await this.budget?.currentIn(tx, notice.task_id, notice.slice) === false) {
+        pending.items.splice(index, 1);
+        return undefined;
       }
-    } else {
-      await publishConversationNotice(this.session, ROOT_CONVERSATION_ID, conversation, originEntry, updated.id, updated.sources, {
-        key: `task-budget:${updated.id}:${slice}`,
-        text: noticeText,
-        events: [],
-        taskTitle: updated.title,
-      }).catch(() => {});
-    }
+      if (await this.reviewHeldIn(tx, notice.task_id)) return undefined;
+      if (notice.target !== notice.delivery) {
+        const sidechat = await this.sidechats?.getIn(tx, notice.delivery.toString());
+        if (sidechat === undefined) return undefined;
+        if (sidechat.isolated) {
+          pending.items.splice(index, 1);
+          return undefined;
+        }
+      }
+      const entry = await tx.entry(notice.source_entry_id);
+      if (entry?.conversationId !== notice.source_conversation_id) return undefined;
+      return { entry, title: task.title, sources: task.sources.map(source => ({ ...source })) };
+    }, BACKGROUND_CONTEXT);
+    if (current === undefined) return;
+    const conversation = await this.session.conversation(notice.source_conversation_id, BACKGROUND_CONTEXT);
+    if (conversation === undefined) return;
+    const sidechatId = notice.target === ROOT_CONVERSATION_ID ? undefined : notice.target.toString();
+    if (sidechatId !== undefined) await this.sidechats?.unarchiveIfNeeded(sidechatId).catch(() => {});
+    const publication = await publishConversationNotice(this.session, notice.target, conversation, current.entry, notice.task_id,
+      current.sources, { key: notice.key, text: notice.text, events: [], taskTitle: current.title });
+    if (sidechatId !== undefined) await this.sidechats?.touchUpdatedAt(sidechatId).catch(() => {});
+    if (publication !== "published") return;
+    await this.session.commit(async tx => {
+      const pending = await tx.doc(BudgetNotices);
+      const index = pending.items.findIndex(matches);
+      if (index >= 0) pending.items.splice(index, 1);
+    }, BACKGROUND_CONTEXT);
   }
   private async runActor(active: TaskActor): Promise<ActorAnswer> {
     const input = active.ref, execution = active.execution;
