@@ -3023,6 +3023,7 @@ export class TaskStore {
         pending.items.splice(index, 1);
         return undefined;
       }
+      if (await this.reviewHeldIn(tx, notice.task_id)) return undefined;
       if (notice.target !== notice.delivery) {
         const sidechat = await this.sidechats?.getIn(tx, notice.delivery.toString());
         if (sidechat === undefined) return undefined;
