@@ -1480,6 +1480,7 @@ export class TaskStore {
   }
   private async rank(query: string, sources: readonly SourceRef[], limit: number, originals: boolean, tasks: readonly TaskRecord[]): Promise<TaskRecord[]> {
     const tokens = this.searchTokens(query);
+    const historyTokens = originals ? [...new Set(tokens)] : [];
     const scored: { task: TaskRecord; score: number }[] = [];
     for (const task of tasks) {
       if (this.isConfined(task) || await this.isIsolatedTask(task)) continue;
@@ -1490,9 +1491,9 @@ export class TaskStore {
       const summary = key([task.summary, ...task.agents.map((agent) => agent.summary)].join(" "));
       let score = sourceMatch ? 1000 : 0;
       for (const token of tokens) score += title.includes(token) ? 4 : summary.includes(token) ? 2 : 0;
-      if (originals && !sourceMatch && tokens.length > 0) {
-        score += await this.historyScore(task.conversation_id, tokens);
-        for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, tokens);
+      if (!sourceMatch && historyTokens.length > 0) {
+        score += await this.historyScore(task.conversation_id, historyTokens);
+        for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, historyTokens);
       }
       if (sourceMatch || (tokens.length === 0 && sources.length === 0) || (tokens.length > 0 && score > 0)) scored.push({ task, score });
     }
