@@ -309,9 +309,9 @@ async function openApplication(): Promise<Application> {
     },
     async triageSources(signal) {
       signal.throwIfAborted();
-      if (!backgroundSources) return;
       const settings = (await environment.environment()).settings;
-      if (backgroundOwner !== undefined) await triageSources(await app(), backgroundOwner, { type: "triage_sources", instructions: "", model: settings.model, cwd: "/", hosts: [] }, signal);
+      if (backgroundOwner !== undefined) await triageSources(await app(), backgroundOwner,
+        { type: "triage_sources", instructions: "", model: settings.model, cwd: "/", hosts: [] }, signal, backgroundSources ? "all" : "budgets");
     },
     async collectResources(signal) {
       signal.throwIfAborted();
@@ -328,6 +328,7 @@ async function openApplication(): Promise<Application> {
     jobActor: (job) => openJobActor(job, tasks),
     async runJob(occurrence, signal, actor) { await runScheduled(occurrence, signal, { session: harness, tasks, sources, sidechats }, actor); },
   });
+  sources.wakeBudgetReview = tx => background.requestTriageIn(tx);
   const jobTools = createJobTools(background, executions); registry.install(jobTools);
   const goals = new GoalStore(harness, tasks, environment);
   const goalTools = createGoalTools(goals, executions); registry.install(goalTools);
@@ -439,10 +440,11 @@ function searchFor(application: Awaited<ReturnType<typeof openApplication>>, id:
 }
 type TriageApplication = { sources: SourceJournal; environment: CoordinatorEnvironment; executions: Executions;
   toolsets: Toolsets; retrieval: Retrieval; imports: HistoryImports };
-async function triageSources(application: TriageApplication, id: number, command: Extract<RuntimeCommand, { type: "triage_sources" }>, signal?: AbortSignal): Promise<void> {
+async function triageSources(application: TriageApplication, id: number, command: Extract<RuntimeCommand, { type: "triage_sources" }>,
+  signal?: AbortSignal, scope: "all" | "budgets" = "all"): Promise<void> {
   const { sources, environment, executions, toolsets } = application;
   signal?.throwIfAborted();
-  if (!await sources.hasWork()) return;
+  if (!await sources.hasWork(scope)) return;
   const hosts = await environment.hosts(command.cwd, null, command.hosts);
   const default_host = await environment.defaultHost(hosts);
   const search = (query: string, refs: string[], limit: number, mode: SearchMode = "semantic") => application.retrieval.search(query, refs, limit,
@@ -451,7 +453,7 @@ async function triageSources(application: TriageApplication, id: number, command
     model, cwd: command.cwd, hosts, default_host, connectedHosts: () => environment.hosts(command.cwd, null, command.hosts),
     role: "triage", search, call: (operation) => hostRequests.call(id, environment.route(operation, default_host), signal),
     notify: (task_id, text) => emit(id, { type: "notice", task_id, text }),
-  }), toolsets.triage, signal);
+  }), toolsets.triage, signal, scope);
 }
 async function interrupt(id: number): Promise<void> {
   interrupted.add(id);

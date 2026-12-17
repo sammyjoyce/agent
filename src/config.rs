@@ -13,9 +13,8 @@ use crate::models::ModelSelection;
 use crate::protocol::WorkerLaunch;
 use crate::sources::SourceConfig;
 
-/// `[task_budget]`: bounds autonomous task work so a single PR or review loop
-/// pauses for owner review instead of burning unbounded quota. A direct user
-/// message to the task begins a fresh budget slice.
+/// `[task_budget]`: the coordinator can renew a worker slice up to three times.
+/// Only direct user input starts a fresh cost allowance for an interactive task.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct TaskBudget {
@@ -23,13 +22,11 @@ pub struct TaskBudget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_turns_per_run: Option<u32>,
-    /// Maximum autonomous coordinator or peer-task dispatches admitted to a task
-    /// since its last direct user message.
+    /// Maximum coordinator or peer dispatches per task slice, including renewal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_autonomous_dispatches: Option<u32>,
-    /// Maximum cumulative model calls across a task and its child agents since
-    /// its last direct user message.
+    /// Maximum model calls across a task and its child agents per slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_model_calls: Option<u32>,

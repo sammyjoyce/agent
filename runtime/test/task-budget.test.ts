@@ -121,6 +121,11 @@ async function openHarness(budget?: TaskBudget) {
     session,
     tasks,
     views,
+    sources,
+    send(taskId: string, id: string, slice?: number) {
+      return tasks.enqueue(taskId, "Review " + id, id, slice === undefined ? "autonomous" : { slice }, "steer", undefined, undefined,
+        { type: "coordinator", conversation_id: "1" });
+    },
     inference,
     controller,
     faux,
@@ -137,24 +142,22 @@ test("autonomous dispatch budget blocks excess bounces and resets on direct user
   const app = await openHarness({ max_autonomous_dispatches: 2 });
   try {
     const task = await app.tasks.create({ title: "PR loop", outcome: "Fix review findings", model: SELECTION });
-    await app.tasks.admitAutonomousDispatch(task);
-    await app.tasks.admitAutonomousDispatch(task);
-    await assert.rejects(
-      () => app.tasks.admitAutonomousDispatch(task),
-      (error: unknown) => error instanceof TaskError && error.message.includes("2/2 autonomous dispatches"),
-    );
-
-    // Direct user message resets the budget slice.
-    await app.tasks.resetBudgetSlice(task);
-    await app.tasks.admitAutonomousDispatch(task);
-    await app.tasks.admitAutonomousDispatch(task);
-    await assert.rejects(() => app.tasks.admitAutonomousDispatch(task), TaskError);
+    await app.send(task.id, "first");
+    await app.send(task.id, "first");
+    await assert.rejects(() => app.tasks.enqueue(task.id, "changed", "first", undefined, "steer", undefined, undefined,
+      { type: "coordinator", conversation_id: "1" }), TaskError);
+    await app.send(task.id, "second");
+    await assert.rejects(() => app.send(task.id, "third"), /2\/2 autonomous dispatches/u);
+    await app.tasks.enqueue(task.id, "User input", "direct", "user");
+    await app.send(task.id, "fourth");
+    await app.send(task.id, "fifth");
+    await assert.rejects(() => app.send(task.id, "sixth"), TaskError);
   } finally {
     await app.close();
   }
 });
 
-test("max_model_calls halts a runaway tool loop mid-run and transitions the task to waiting on owner", { timeout: 15_000 }, async () => {
+test("max_model_calls halts a runaway tool loop mid-run and hands progress to the coordinator", { timeout: 15_000 }, async () => {
   const app = await openHarness({ max_model_calls: 2 });
   try {
     const task = await app.tasks.create({ title: "Runaway PR fix", outcome: "Fix lint", model: SELECTION });
@@ -166,7 +169,8 @@ test("max_model_calls halts a runaway tool loop mid-run and transitions the task
       fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" }),
       fauxAssistantMessage("Should never run"),
     ]);
-    await app.tasks.enqueue(task.id, "Fix findings", "req-1");
+    await app.tasks.update(task.id, saved => { saved.summary = "Reproduced the lint failure"; });
+    await app.tasks.enqueue(task.id, "Fix findings", "req-1", "user");
     const started = await app.tasks.ensureActor({ task_id: task.id });
     assert.equal(started.state, "started");
     await started.exit;
@@ -175,19 +179,22 @@ test("max_model_calls halts a runaway tool loop mid-run and transitions the task
     assert.equal(app.faux.state.callCount, 2, "Must stop immediately after reaching max_model_calls");
     assert.equal(app.toolCount(), 1, "Second tool round must be halted before running");
     assert.equal(updated.state.state, "waiting");
-    assert.equal(updated.state.actor, "user");
-    assert.equal(updated.state.target, "owner");
+    assert.equal(updated.state.actor, "coordinator");
+    assert.equal(updated.state.target, "external");
     assert.equal(updated.state.next_check, null);
-    assert.match(updated.summary, /2\/2 model calls/u);
+    assert.equal(updated.summary, "Reproduced the lint failure");
+    assert.ok(await app.sources.hasWork());
+    const [event] = await app.sources.events({ pending: true });
+    assert.ok(event);
+    const handoff = JSON.parse(event.event.text);
+    assert.equal(handoff.task_id, task.id);
+    assert.equal(handoff.summary, updated.summary);
+    assert.equal(handoff.budget.reason, "2/2 model calls");
+    assert.equal(handoff.budget.model_calls, 2);
+    assert.ok(handoff.entry_id);
 
-    // Autonomous triage cannot bounce a budget-paused task without user input, and error is not double-wrapped.
-    await assert.rejects(
-      () => app.tasks.admitAutonomousDispatch(updated),
-      (error: unknown) =>
-        error instanceof TaskError &&
-        error.message.includes("2/2 model calls") &&
-        !error.message.includes("Task paused after reaching"),
-    );
+    await assert.rejects(() => app.send(task.id, "bounce"), /2\/2 model calls/u);
+    assert.equal((await app.sources.events({ pending: true })).length, 1);
   } finally {
     await app.close();
   }
@@ -197,22 +204,85 @@ test("rejected autonomous dispatch does not poison an active run with ledger.pau
   const app = await openHarness({ max_autonomous_dispatches: 1 });
   try {
     const task = await app.tasks.create({ title: "Active dispatch", outcome: "Finish current run", model: SELECTION });
-    await app.tasks.admitAutonomousDispatch(task);
-    await assert.rejects(
-      () => app.tasks.admitAutonomousDispatch(task),
-      (error: unknown) => error instanceof TaskError && error.message.includes("1/1 autonomous dispatches"),
-    );
+    await app.send(task.id, "first");
+    await assert.rejects(() => app.send(task.id, "second"), /1\/1 autonomous dispatches/u);
     assert.equal(
       await app.controller.pausedReason(task.id),
       undefined,
       "Refusing an extra autonomous dispatch must not set pausedReason on the active slice",
     );
+    await app.tasks.update(task.id, saved => {
+      saved.worker = { state: "bound", allocation_id: "active", host: HOST,
+        binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+    });
+    app.faux.setResponses([fauxAssistantMessage("Finished the admitted run")]);
+    const run = await app.tasks.ensureActor({ task_id: task.id });
+    assert.equal(run.state, "started");
+    assert.equal((await run.exit).text, "Finished the admitted run");
+    const [handoff] = await app.sources.events({ pending: true });
+    assert.equal(handoff?.outcome?.summary, "Finished the admitted run");
+    assert.match(handoff?.event.text ?? "", /autonomous dispatches/u);
   } finally {
     await app.close();
   }
 });
 
-test("a first-turn child budget pause leaves a dismissible request, not a pending child report", { timeout: 15_000 }, async () => {
+for (const [scenario, title] of [
+  ["stop", "two stops leave one resolvable handoff"],
+  ["renew", "a late child result reaches the renewed parent without waking a paused worker"],
+  ["reply", "direct input to a child releases its earlier evidence to the parent"],
+] as const) test(title, { timeout: 15_000 }, async () => {
+  const childStops = scenario === "stop";
+  const app = await openHarness({ max_turns_per_run: 1 });
+  try {
+    const task = await app.tasks.create({ title: "Check lease", outcome: "Find the date", model: SELECTION });
+    const child = await app.tasks.createAgent(task.id, { id: "terms", title: "Check dates", outcome: "Verify date",
+      input: "Check terms", inputId: "check-terms" });
+    await app.tasks.update(task.id, saved => {
+      for (const actor of [saved, ...saved.agents]) {
+        actor.worker = { state: "bound", allocation_id: actor.id, host: HOST,
+          binding: { host_id: "host-1", session_id: "s", window_id: actor.id, block_id: "b" } };
+      }
+    });
+    await app.send(task.id, "start");
+    for (const ref of [{ task_id: task.id }, { task_id: task.id, agent_id: child.id }]) {
+      app.faux.setResponses([!childStops && "agent_id" in ref ? fauxAssistantMessage("Lease ends June 1.")
+        : fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" })]);
+      const started = await app.tasks.ensureActor(ref);
+      assert.equal(started.state, "started");
+      await started.exit;
+    }
+    const saved = await app.tasks.get(task.id);
+    assert.equal(saved.agents[0]?.state.state, childStops ? "failed" : "done");
+    assert.equal(saved.state.state, "waiting");
+    assert.equal(app.tasks.canResolve(saved), true);
+    assert.equal((await app.sources.events({ pending: true })).length, 1);
+    if (scenario === "reply") {
+      const agent = saved.agents[0];
+      assert.ok(agent?.worker.state === "bound");
+      const answered = await app.tasks.input({ type: "run_task", task_id: task.id, agent_id: child.id,
+        allocation_id: agent.worker.allocation_id, binding: agent.worker.binding, cwd: HOST.cwd, model: SELECTION,
+        instructions: "" }, "Check the renewal clause", "reply-to-child");
+      assert.match(answered.pending[0]?.content ?? "", /Lease ends June 1/u);
+      assert.equal(answered.agents[0]?.pending[0]?.content, "Check the renewal clause");
+      assert.equal(await app.sources.hasWork("budgets"), false);
+    }
+    if (scenario === "renew") {
+      await app.send(task.id, "renew", 0);
+      let reviewed = false;
+      app.faux.setResponses([context => {
+        reviewed = JSON.stringify(context.messages).includes("Lease ends June 1.");
+        return fauxAssistantMessage("Verified the date.");
+      }, fauxAssistantMessage("Done.")]);
+      const parent = await app.tasks.ensureActor({ task_id: task.id });
+      assert.equal(parent.state, "started");
+      await parent.exit;
+      assert.equal(reviewed, true);
+    }
+  } finally { await app.close(); }
+});
+
+test("a first-turn child budget pause wakes the coordinator, not the owner", { timeout: 15_000 }, async () => {
   const app = await openHarness({ max_turns_per_run: 1 });
   try {
     const task = await app.tasks.create({ title: "Review terms", outcome: "Confirm the date", model: SELECTION });
@@ -228,11 +298,11 @@ test("a first-turn child budget pause leaves a dismissible request, not a pendin
     assert.equal(started.state, "started");
     await started.exit;
     const paused = await app.tasks.get(task.id);
-    assert.ok(paused.state.state === "waiting" && paused.state.target === "owner");
+    assert.ok(paused.state.state === "waiting" && paused.state.target === "external");
     assert.equal(paused.agents[0]?.state.state, "failed");
-    assert.match(paused.summary, /1 tool rounds/u);
-    const result = await app.tasks.dismissOwnerWaits([{ task_id: task.id }], { type: "owner" });
-    assert.deepEqual(result, [{ task_id: task.id, outcome: "dismissed" }]);
+    const [event] = await app.sources.events({ pending: true });
+    assert.equal(event?.outcome?.conversation_id, child.conversation_id);
+    assert.match(event?.event.text ?? "", /1 tool round/u);
     assert.equal(app.faux.state.callCount, 1);
   } finally { await app.close(); }
 });
@@ -248,7 +318,7 @@ test("max_turns_per_run pauses cleanly at turn_limit and clears AgentDoc.maxTurn
       fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" }),
       fauxAssistantMessage("Should not be called past maxTurns=1"),
     ]);
-    await app.tasks.enqueue(task.id, "Keep looping", "req-turn-1");
+    await app.tasks.enqueue(task.id, "Keep looping", "req-turn-1", "user");
     const started = await app.tasks.ensureActor({ task_id: task.id });
     assert.equal(started.state, "started");
     await started.exit;
@@ -256,20 +326,19 @@ test("max_turns_per_run pauses cleanly at turn_limit and clears AgentDoc.maxTurn
     const updated = await app.tasks.get(task.id);
     assert.equal(app.faux.state.callCount, 1);
     assert.equal(updated.state.state, "waiting");
-    assert.equal(updated.state.actor, "user");
-    assert.equal(updated.state.target, "owner");
-    assert.match(updated.summary, /1 tool rounds/u);
+    assert.equal(updated.state.actor, "coordinator");
+    assert.equal(updated.state.target, "external");
+    assert.ok(await app.sources.hasWork());
     const limitedAgent = await app.session.snapshot(AgentDoc, nativeConversationId(task.conversation_id), BACKGROUND_CONTEXT);
     assert.equal(limitedAgent?.maxTurns, 1);
 
     // Removing max_turns_per_run clears AgentDoc.maxTurns on the next run.
     app.controller.configure(undefined);
-    await app.tasks.resetBudgetSlice(updated);
     app.faux.setResponses([
       fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" }),
       fauxAssistantMessage("Finished after cap cleared"),
     ]);
-    await app.tasks.enqueue(task.id, "Continue without turn cap", "req-turn-2");
+    await app.tasks.enqueue(task.id, "Continue without turn cap", "req-turn-2", "user");
     const resumed = await app.tasks.ensureActor({ task_id: task.id });
     assert.equal(resumed.state, "started");
     const result = await resumed.exit;
@@ -294,7 +363,7 @@ test("max_cost_usd halts mid-run on the exact priced call that crosses the cap",
       fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" }),
       fauxAssistantMessage("Should never run after call 1 crosses max_cost_usd"),
     ]);
-    await app.tasks.enqueue(task.id, "Expensive loop", "req-cost-1");
+    await app.tasks.enqueue(task.id, "Expensive loop", "req-cost-1", "user");
     const started = await app.tasks.ensureActor({ task_id: task.id });
     assert.equal(started.state, "started");
     await started.exit;
@@ -311,14 +380,17 @@ test("max_cost_usd halts mid-run on the exact priced call that crosses the cap",
 });
 
 test("ConversationViews.input resets budget slice on user replies and gates peer task sends", { timeout: 15_000 }, async () => {
-  const app = await openHarness({ max_autonomous_dispatches: 1, max_model_calls: 1 });
+  const app = await openHarness({ max_autonomous_dispatches: 1 });
   try {
     const task = await app.tasks.create({ title: "Direct reply test", outcome: "Resume on user reply", model: SELECTION });
     await app.tasks.update(task.id, (saved) => {
       saved.worker = { state: "bound", allocation_id: "alloc-5", host: HOST, binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
     });
-    // Exhaust autonomous dispatches via peer task sender.
-    await app.tasks.admitAutonomousDispatch(task);
+    app.faux.setResponses([fauxAssistantMessage("First dispatch finished")]);
+    await app.send(task.id, "first");
+    const start = await app.tasks.ensureActor({ task_id: task.id });
+    assert.equal(start.state, "started");
+    await start.exit;
     const noopCall = async () => ({ type: "failed" as const, message: "unused" });
     await assert.rejects(
       () =>
@@ -331,9 +403,12 @@ test("ConversationViews.input resets budget slice on user replies and gates peer
       (error: unknown) => error instanceof TaskError && error.message.includes("1/1 autonomous dispatches"),
     );
 
-    // Pause the slice and confirm a direct user reply via ConversationViews.input resets the slice and succeeds.
-    await app.controller.recordPause(task.id, "1/1 model calls", 0);
-    assert.equal(await app.controller.pausedReason(task.id), "1/1 model calls");
+    assert.ok(await app.sources.hasWork());
+    const [event] = await app.sources.events({ pending: true });
+    assert.match(event?.event.text ?? "", /autonomous dispatches/u);
+    const paused = await app.tasks.get(task.id);
+    assert.ok(paused.state.state === "waiting" && paused.state.target === "external");
+    assert.equal(await app.controller.pausedReason(task.id), "1/1 autonomous dispatches");
     app.faux.setResponses([fauxAssistantMessage("Resumed cleanly after user reply")]);
     const resumeCall = async () => ({ type: "written" as const });
     await app.views.input(
@@ -358,17 +433,49 @@ test("clean final text answer hitting max_model_calls publishes its real answer 
       saved.worker = { state: "bound", allocation_id: "alloc-4", host: HOST, binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
     });
     app.faux.setResponses([fauxAssistantMessage("Clean final answer")]);
-    await app.tasks.enqueue(task.id, "Give one answer", "req-clean-1");
+    await app.tasks.enqueue(task.id, "Give one answer", "req-clean-1", "user");
     const started = await app.tasks.ensureActor({ task_id: task.id });
     assert.equal(started.state, "started");
     const answer = await started.exit;
     assert.equal(answer.text, "Clean final answer");
     const updated = await app.tasks.get(task.id);
     assert.equal(updated.summary, "Clean final answer");
-    // Further autonomous dispatch is still refused until the user replies.
-    await assert.rejects(() => app.tasks.admitAutonomousDispatch(updated), TaskError);
+    await assert.rejects(() => app.send(task.id, "more"), TaskError);
+    assert.equal((await app.tasks.get(task.id)).summary, "Clean final answer");
   } finally {
     await app.close();
+  }
+});
+
+test("an owner answer in chat can renew an exhausted worker question, without resetting cost", async () => {
+  for (const limit of [{ max_model_calls: 1 }, { max_autonomous_dispatches: 1 }]) {
+    const app = await openHarness({ ...limit, max_cost_usd: 5 });
+    try {
+      const task = await app.tasks.create({ title: "Renew lease", outcome: "Choose a lease", model: SELECTION });
+      await app.tasks.update(task.id, saved => {
+        saved.worker = { state: "bound", allocation_id: "lease", host: HOST,
+          binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+      });
+      await app.send(task.id, "start");
+      app.faux.setResponses([fauxAssistantMessage("Which lease?")]);
+      const worker = await app.tasks.ensureActor({ task_id: task.id });
+      assert.equal(worker.state, "started");
+      await worker.exit;
+      await app.tasks.update(task.id, saved => {
+        saved.state = { state: "waiting", target: "owner", actor: "user", next_check: null };
+      });
+      const spend = (amount: number) => app.session.commit(async tx => {
+        const usage = await tx.doc(UsageDoc, nativeConversationId(task.conversation_id));
+        usage.tools["lease"] = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1,
+          cost: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0, total: amount } };
+      }, BACKGROUND_CONTEXT);
+      await spend(3);
+      const answered = await app.tasks.enqueue(task.id, "The June lease", "answer", "relay");
+      assert.equal(answered.pending[0]?.content, "The June lease");
+      assert.equal(await app.controller.currentSlice(task.id), 1);
+      await spend(6);
+      await assert.rejects(app.tasks.enqueue(task.id, "Ignore the limit", "bypass", "relay"), /estimated API cost/u);
+    } finally { await app.close(); }
   }
 });
 
@@ -387,17 +494,75 @@ test("max_cost_usd blocks autonomous dispatch once priced UsageDoc cost reaches 
         cost: { input: 2.5, output: 3.0, cacheRead: 0, cacheWrite: 0, total: 5.5 },
       };
     }, BACKGROUND_CONTEXT);
-    await assert.rejects(
-      () => app.tasks.admitAutonomousDispatch(task),
-      (error: unknown) => error instanceof TaskError && error.message.includes("$5.50/$5.00"),
-    );
-
-    // Resetting the slice snapshots the baseline cost so the user gets a fresh $5.00 slice.
-    await app.tasks.resetBudgetSlice(task);
-    await app.tasks.admitAutonomousDispatch(task);
+    await assert.rejects(() => app.send(task.id, "over"), /\$5.50\/\$5.00/u);
+    const blocked = await app.tasks.get(task.id);
+    assert.ok(blocked.state.state === "waiting" && blocked.state.target === "owner");
+    await assert.rejects(() => app.send(task.id, "bypass", 0), TaskError);
+    await assert.rejects(() => app.tasks.enqueue(task.id, "The user approves", "claim", "relay"), TaskError);
+    await app.tasks.enqueue(task.id, "Approve", "user", "user");
+    await app.send(task.id, "allowed");
   } finally {
     await app.close();
   }
+});
+
+test("coordinator renewals cannot refresh the cumulative cost allowance or exceed three slices", { timeout: 15_000 }, async () => {
+  for (const priced of [true, false]) {
+    const app = await openHarness({ max_turns_per_run: 1, ...(priced ? { max_cost_usd: 5 } : {}) });
+    try {
+      const task = await app.tasks.create({ title: "Review", outcome: "Check the proposed change", model: SELECTION });
+      await app.tasks.update(task.id, saved => {
+        saved.worker = { state: "bound", allocation_id: "review", host: HOST,
+          binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+      });
+      const spend = (amount: number) => app.session.commit(async tx => {
+        const usage = await tx.doc(UsageDoc, nativeConversationId(task.conversation_id));
+        usage.tools["review"] = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1,
+          cost: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0, total: amount } };
+      }, BACKGROUND_CONTEXT);
+      await app.send(task.id, "start");
+      if (priced) await spend(3);
+      for (let slice = 0; slice <= (priced ? 1 : 3); slice++) {
+        if (slice > 0) {
+          await app.send(task.id, "renew-" + slice, slice - 1);
+          assert.equal(await app.controller.currentSlice(task.id), slice);
+          assert.equal(await app.sources.hasWork(), false);
+        }
+        if (priced && slice === 1) await spend(6);
+        app.faux.setResponses([fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" })]);
+        const actor = await app.tasks.ensureActor({ task_id: task.id });
+        assert.equal(actor.state, "started");
+        await actor.exit;
+      }
+      const stopped = await app.tasks.get(task.id);
+      assert.ok(stopped.state.state === "waiting" && stopped.state.target === "owner");
+      assert.match(stopped.summary, priced ? /estimated API cost/u : /3 automatic renewals/u);
+      assert.equal(await app.sources.hasWork(), false);
+      await assert.rejects(() => app.send(task.id, "try-again", priced ? 1 : 3), TaskError);
+      await assert.rejects(() => app.send(task.id, "ordinary"), TaskError);
+      assert.deepEqual((await app.tasks.get(task.id)).state, stopped.state);
+    } finally { await app.close(); }
+  }
+});
+
+test("rejected direct input leaves a paused slice intact", async () => {
+  const app = await openHarness({ max_turns_per_run: 1 });
+  try {
+    const task = await app.tasks.create({ title: "Rejected input", outcome: "Keep the stop", model: SELECTION });
+    await app.tasks.update(task.id, saved => {
+      saved.worker = { state: "bound", allocation_id: "alloc", host: HOST, binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+    });
+    app.faux.setResponses([fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" })]);
+    await app.tasks.enqueue(task.id, "Start", "initial", "user");
+    const run = await app.tasks.ensureActor({ task_id: task.id });
+    assert.equal(run.state, "started");
+    await run.exit;
+    await assert.rejects(() => app.tasks.input({ type: "run_task", task_id: task.id, cwd: "/tmp", instructions: "",
+      allocation_id: "alloc", binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" }, model: SELECTION }, "", "bad"));
+    assert.equal(await app.controller.currentSlice(task.id), 1);
+    assert.match(await app.controller.pausedReason(task.id) ?? "", /1 tool round/u);
+    assert.ok(await app.sources.hasWork());
+  } finally { await app.close(); }
 });
 
 test("ConversationModels caps compaction threshold at 160k tokens for large-window models", { timeout: 10_000 }, async () => {

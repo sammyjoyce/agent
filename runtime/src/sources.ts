@@ -19,18 +19,19 @@ import type { TaskOutcome } from "./generated/TaskOutcome.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
 import { NoticeContextPlacement } from "./notice_context.js";
-import { nativeConversationId, publishConversationNotice, sourceReference, TaskError, TaskStore, type NoticePublication } from "./tasks.js";
+import { nativeConversationId, publishConversationNotice, sourceReference, TaskError, TaskStore, type BudgetHandoff, type NoticePublication } from "./tasks.js";
+import { BUDGET_INSTRUCTIONS } from "./main_response.js";
 import type { SidechatStore } from "./sidechats.js";
 import { Executions } from "./tools.js";
 import { PartitionedRecords } from "./partitioned-records.js";
 import { watchDerived } from "./watch-derived.js";
 
 type Decision = { type: "task"; task_id: string } | { type: "dismissed"; reason: string };
-type StoredEvent = { key: string; event: SourceEvent; decision: Decision | CodingSourceReceipt | null; outcome?: TaskOutcome; occurred_at?: number };
+type StoredEvent = { key: string; event: SourceEvent; decision: Decision | CodingSourceReceipt | null; outcome?: TaskOutcome; budget_slice?: number; occurred_at?: number };
 type PendingFinding = { recordKey: string; finding: SourceFinding };
 type SourcePage = { new_events: number; coverage: SourceCoverage; work: PendingFinding[] };
 type DueTask = { id: string; next_check: string };
-type TriageWork = { id: string; events: string[]; due: DueTask[]; attempt: number; content: string | null; model?: ModelSelection };
+type TriageWork = { budgetsOnly?: true; id: string; events: string[]; due: DueTask[]; attempt: number; content: string | null; model?: ModelSelection };
 type Journal = { sources: SourceState[]; events: StoredEvent[]; conversation_id: string | null; active: TriageWork | null;
   last_claimed_source?: SourceKey; next_event?: Record<string, "oldest" | "newest"> };
 const PARENT_DELIVERY_REASON = "Delivered to the parent task";
@@ -43,10 +44,10 @@ const Sources = defineDoc<Journal>({
   // Keep native deltas; reopening replays their retained tail.
   checkpointWhen: () => false,
 });
-type Control = Omit<Journal, "events"> & { initialized: boolean };
+type Control = Omit<Journal, "events"> & { initialized: boolean; suspended?: { work: TriageWork; conversation: string } };
 const Control = defineDoc<Control>({ kind: "agent.source.control", scope: "session", version: 1,
   initial: () => ({ initialized: false, sources: [outcomeState()], conversation_id: null, active: null }), checkpointWhen: () => true });
-type PendingEvent = { key: string; occurred_at?: number; task_id?: string };
+type PendingEvent = { key: string; occurred_at?: number; task_id?: string; budget_slice?: number };
 const Pending = defineDocFamily<{ items: PendingEvent[]; coding?: string[] }, null>({ kind: "agent.source.pending", scope: "session", family: true, version: 1,
   initial: () => ({ items: [] }), checkpointWhen: () => false });
 const Related = defineDocFamily<{ keys: string[]; pendingParentResult?: boolean }, null>({ kind: "agent.source.related", scope: "session", family: true, version: 1,
@@ -90,6 +91,7 @@ async function requireRunnableSourceRun(session: Harness, conversation: Conversa
 /** Admission and checkpoints share Pi's atomic commit boundary. */
 export class SourceJournal {
   private triaging = false;
+  wakeBudgetReview?: (tx: Tx) => Promise<void>;
   private readonly records = new PartitionedRecords<StoredEvent>("agent.source.event", false);
   private preparing: Promise<void> | undefined;
   private sidechats: SidechatStore | undefined;
@@ -139,7 +141,8 @@ export class SourceJournal {
     else if (index < 0) {
       const occurred_at = record.occurred_at ?? record.event.occurred_at;
       pending.items.push({ key: record.key, ...(occurred_at === undefined ? {} : { occurred_at }),
-        ...(record.outcome === undefined ? {} : { task_id: record.outcome.task_id }) });
+        ...(record.outcome === undefined ? {} : { task_id: record.outcome.task_id }),
+        ...(record.budget_slice === undefined ? {} : { budget_slice: record.budget_slice }) });
     }
   }
   private async relatedIn(tx: Tx, key: string): Promise<StoredEvent[]> {
@@ -155,29 +158,40 @@ export class SourceJournal {
     record.decision = decision; await this.indexIn(tx, record);
   }
   /** Called inside the task mutation's transaction, never from a polling CLI. */
-  async recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void> {
+  async recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string, budget?: BudgetHandoff): Promise<void> {
     if (await this.tasks.isCodingOnlyIn(tx, outcome.task_id)) return;
     const journal = await tx.doc(Control);
     journal.initialized = true;
+    const payload = budget === undefined ? outcome : { ...outcome, budget };
     const event: SourceEvent = { id: outcome.task_id + ":" + outcome.conversation_id,
-      version: createHash("sha256").update(JSON.stringify([outcome, attemptId ?? null])).digest("hex"),
-      source: { ...OUTCOMES, thread_id: outcome.task_id }, title: "Task " + outcome.state.state,
-      text: JSON.stringify(outcome) };
+      version: createHash("sha256").update(JSON.stringify([payload, attemptId ?? null])).digest("hex"),
+      source: { ...OUTCOMES, thread_id: outcome.task_id }, title: budget === undefined ? "Task " + outcome.state.state : "Task budget decision",
+      text: JSON.stringify(payload) };
     const key = eventKey(event);
     if (await this.records.valueIn(tx, key) !== undefined) return;
     for (const record of await this.relatedIn(tx, outcomeKey(outcome.task_id, outcome.conversation_id))) {
-      if (record.decision === null && record.outcome !== undefined && record.outcome.task_id === outcome.task_id &&
+      if (record.decision === null && record.budget_slice === undefined && record.outcome !== undefined && record.outcome.task_id === outcome.task_id &&
           record.outcome.conversation_id === outcome.conversation_id) {
         await this.decideIn(tx, record, { type: "dismissed", reason: "Superseded by a newer outcome from the same task conversation" });
       }
     }
     const decision: Decision | null = settled ? { type: "dismissed", reason: "Already handled by the coordinator" }
       : this.tasks.isConfined(outcome) ? { type: "dismissed", reason: "A confined task's results are reviewed outside the coordinator and never enter triage" } : null;
-    const record = await this.records.insertIn(tx, key, { key, event, outcome, decision });
+    const record = await this.records.insertIn(tx, key, { key, event, outcome, decision,
+      ...(budget === undefined || settled ? {} : { budget_slice: budget.slice }) });
+    if (budget !== undefined && decision === null) await this.wakeBudgetReview?.(tx);
     await this.indexIn(tx, record.value, record.inserted);
     const previous = journal.sources.find((state) => sameSource(state.source, OUTCOMES));
     const state = { ...outcomeState(), checked_at: Date.now() };
     if (previous === undefined) journal.sources.push(state); else Object.assign(previous, state);
+  }
+  async settleBudgetIn(tx: Tx, taskId: string): Promise<void> {
+    const pending = await tx.doc(Pending, streamKey(OUTCOMES), null);
+    for (const item of [...pending.items]) {
+      if (item.task_id !== taskId || item.budget_slice === undefined) continue;
+      const record = await this.records.valueIn(tx, item.key);
+      if (record !== undefined) await this.decideIn(tx, record, { type: "dismissed", reason: "Budget decision handled" });
+    }
   }
   /** Check the exact successful recovery without changing the unanswered native input. */
   async reconcilesIn(tx: Tx, taskId: string, conversationId: ConversationId, requestId: string): Promise<boolean> {
@@ -245,7 +259,7 @@ export class SourceJournal {
         const record = await this.records.valueIn(tx, item.key);
         if (record === undefined) throw new TaskError("Pending source event is unavailable");
         const outcome = record.outcome;
-        if (record.decision !== null || outcome === undefined || outcome.entry_id === null ||
+        if (record.budget_slice !== undefined || record.decision !== null || outcome === undefined || outcome.entry_id === null ||
             (outcome.state.state !== "resolved" && outcome.state.state !== "waiting")) continue;
         if (await tx.submissionByRequest(root.id, "notice:" + outcome.entry_id) !== undefined) {
           await this.decideIn(tx, record, { type: "dismissed", reason: "Publication recovered from the main conversation" });
@@ -497,7 +511,7 @@ export class SourceJournal {
           if (record.decision.key !== key || record.decision.binding !== binding) throw new CodingError("Conflicting source finding");
           if (record.decision.status !== "pending" || work.has(record.key)) continue;
         } else {
-          if (record.decision !== null || journal.active?.events.includes(record.key)) {
+          if (record.decision !== null || journal.active?.events.includes(record.key) || journal.suspended?.work.events.includes(record.key)) {
             throw new CodingError("Source finding already belongs to native triage");
           }
           record.decision = { type: "coding", key, binding, status: "pending" };
@@ -543,6 +557,9 @@ export class SourceJournal {
       for (const key of keys) {
         const record = await this.records.valueIn(tx, key);
         if (record === undefined || record.decision?.type === "coding") throw new TaskError("Unknown source event");
+        if (record.budget_slice !== undefined && record.decision === null) {
+          throw new TaskError("Decide this budget handoff with delegate_task or record_task and its budget_slice. Linking or dismissing is not a decision.");
+        }
         records.push(record);
       }
       if (decision.type === "task" && await this.tasks.findIn(tx, decision.task_id) === undefined) throw new TaskError("Unknown task");
@@ -579,15 +596,19 @@ export class SourceJournal {
       return { unverified_source_links: links.filter(({ task_id, source }) => !retained.has(JSON.stringify([task_id, sourceReference(source)]))) };
     }, BACKGROUND_CONTEXT);
   }
-  async hasWork(): Promise<boolean> {
+  private eligible(item: PendingEvent, scope: "all" | "budgets"): boolean {
+    return item.budget_slice !== undefined || (scope === "all" && (item.task_id === undefined || !this.tasks.isRunning(item.task_id)));
+  }
+  async hasWork(scope: "all" | "budgets" = "all"): Promise<boolean> {
     await this.settlePublished();
     const journal = await this.session.snapshot(Control, BACKGROUND_CONTEXT);
-    if (journal?.active !== null && journal?.active !== undefined) return true;
+    if (journal?.active && (scope === "all" || journal.active.budgetsOnly)) return true;
     for (const { source } of journal?.sources ?? []) {
+      if (scope === "budgets" && !sameSource(source, OUTCOMES)) continue;
       const pending = await this.session.snapshot(Pending, streamKey(source), BACKGROUND_CONTEXT);
-      if (pending?.items.some(item => item.task_id === undefined || !this.tasks.isRunning(item.task_id))) return true;
+      if (pending?.items.some(item => this.eligible(item, scope))) return true;
     }
-    return (await this.due()).length > 0;
+    return scope === "all" && (await this.due()).length > 0;
   }
   private async due(): Promise<DueTask[]> {
     return (await this.tasks.list("native")).flatMap((task) => task.state.state === "waiting" && task.state.next_check !== null &&
@@ -595,18 +616,19 @@ export class SourceJournal {
       Number.isFinite(Date.parse(task.state.next_check)) && Date.parse(task.state.next_check) <= Date.now()
       ? [{ id: task.id, next_check: task.state.next_check }] : []);
   }
-  private async claim(selection: ModelSelection): Promise<{ work: TriageWork; conversation: string } | null> {
+  private async claim(selection: ModelSelection, scope: "all" | "budgets"): Promise<{ work: TriageWork; conversation: string } | null> {
     await this.settlePublished();
-    const due = await this.due();
+    const due = scope === "all" ? await this.due() : [];
     await this.session.commit(async (tx) => {
       const journal = await tx.doc(Control);
-      if (journal.active !== null) return;
+      if (journal.active !== null && (scope === "all" || journal.active.budgetsOnly)) return;
       journal.initialized = true;
       const streams = new Map<string, { source: SourceKey; keys: { key: string; occurred_at: number | undefined }[];
         oldest: number; newest: number }>();
       for (const { source } of journal.sources) {
+        if (scope === "budgets" && !sameSource(source, OUTCOMES)) continue;
         const pending = await tx.doc(Pending, streamKey(source), null);
-        const keys = pending.items.filter(item => item.task_id === undefined || !this.tasks.isRunning(item.task_id))
+        const keys = pending.items.filter(item => this.eligible(item, scope))
           .map(item => ({ key: item.key, occurred_at: item.occurred_at }));
         if (keys.length > 0) streams.set(streamKey(source), { source, keys, oldest: 0, newest: keys.length - 1 });
       }
@@ -662,18 +684,22 @@ export class SourceJournal {
       if (boundarySource !== undefined) journal.last_claimed_source = boundarySource;
       if (events.length === 0 && due.length === 0) return;
       journal.next_event = next;
-      // Completed routing history is retained in Pi, not carried into the next
-      // batch. An active claim returns above and keeps its exact conversation.
+      if (journal.active !== null && journal.conversation_id !== null) {
+        journal.suspended = { work: journal.active, conversation: journal.conversation_id };
+      }
       const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
       journal.conversation_id = conversation.id.toString();
-      journal.active = { id: randomUUID(), events, due: due.slice(0, 20), attempt: 0, content: null };
+      journal.active = { id: randomUUID(), events, due: due.slice(0, 20), attempt: 0, content: null,
+        ...(scope === "budgets" ? { budgetsOnly: true } : {}) };
     }, BACKGROUND_CONTEXT);
     const journal = await this.session.snapshot(Control, BACKGROUND_CONTEXT);
     if (journal?.active === null || journal?.active === undefined || journal.conversation_id === null) return null;
+    if (scope === "budgets" && !journal.active.budgetsOnly) return null;
     return { work: journal.active, conversation: journal.conversation_id };
   }
   async triage(command: Extract<RuntimeCommand, { type: "triage_sources" }>,
-    bind: (conversation: Conversation, model: ModelSelection) => () => void, extensions: readonly Extension[], signal?: AbortSignal): Promise<void> {
+    bind: (conversation: Conversation, model: ModelSelection) => () => void, extensions: readonly Extension[], signal?: AbortSignal,
+    scope: "all" | "budgets" = "all"): Promise<void> {
     const requireActive = () => { if (signal?.aborted) throw new TaskError("Source judgment stopped; its admitted work is retained"); };
     requireActive();
     if (this.triaging) return;
@@ -684,7 +710,7 @@ export class SourceJournal {
     const abort = () => { if (admitted && owned !== undefined) { stopping ??= owned.abort(BACKGROUND_CONTEXT); void stopping.catch(() => {}); } };
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const claimed = await this.claim(command.model);
+      const claimed = await this.claim(command.model, scope === "budgets" || await this.hasWork("budgets") ? "budgets" : "all");
       if (claimed === null) return;
       admittedWork = claimed.work;
       const conversation = await this.tasks.conversation(claimed.conversation);
@@ -704,10 +730,10 @@ export class SourceJournal {
       release = bind(conversation, selected);
       if (signal?.aborted) { abort(); requireActive(); }
       await this.tasks.inference.configure(conversation, selected, { cwd: command.cwd,
-        instructions: (await this.tasks.instructions(command.instructions)) + "\n\nAct on new signals using current workspace guidance and the owning workflow's authorization. " +
+        instructions: (await this.tasks.instructions(command.instructions)) + "\n\n" + BUDGET_INSTRUCTIONS + "\n\nAct on new signals using current workspace guidance and the owning workflow's authorization. " +
           "Before dismissing a signal, check relevant configured standing workflows with list_jobs/read_job when needed; absence of a direct user request does not make authorized work inapplicable. " +
           "Reuse or steer the owning worker now when evidence enables a next step; linking evidence or saving notes is not execution. Do not defer useful work to the next scheduled pass. " +
-          "Dispatch without waiting for workers; their durable outcomes return as source events. Link or dismiss every event and keep unfinished work in its owning task, not aggregate bookkeeping tasks. " +
+          "Dispatch without waiting for workers; their durable outcomes return as source events. Link or dismiss every non-budget event and keep unfinished work in its owning task, not aggregate bookkeeping tasks. " +
           "Review the batch together and group related decisions. Use exact-thread source lookups and read_task with include_history:false for routing/status; read original entries when an action depends on their evidence. " +
           "Current instructions and preferences govern existing tasks too; stale task notes do not revoke authorization or establish relevance. " +
           "Delegate only the new facts and next step; preserve workflow authorization instead of inventing restrictions. " +
@@ -754,7 +780,12 @@ export class SourceJournal {
       if (remaining.length > 0 || dueUnchanged) throw new TaskError("Source judgment left work unaccounted for; pending events and follow-ups are retained");
       await this.session.commit(async (tx) => {
         const journal = await tx.doc(Control);
-        if (journal.active?.id === claimed.work.id) journal.active = null;
+        if (journal.active?.id !== claimed.work.id) return;
+        journal.active = journal.suspended?.work ?? null;
+        if (journal.suspended !== undefined) {
+          journal.conversation_id = journal.suspended.conversation;
+          delete journal.suspended;
+        }
       }, BACKGROUND_CONTEXT);
     } catch (error) {
       if (admittedWork !== undefined) {

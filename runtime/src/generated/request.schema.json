@@ -7249,11 +7249,11 @@
       ]
     },
     "TaskBudget": {
-      "description": "`[task_budget]`: bounds autonomous task work so a single PR or review loop\npauses for owner review instead of burning unbounded quota. A direct user\nmessage to the task begins a fresh budget slice.",
+      "description": "`[task_budget]`: the coordinator can renew a worker slice up to three times.\nOnly direct user input starts a fresh cost allowance for an interactive task.",
       "type": "object",
       "properties": {
         "max_autonomous_dispatches": {
-          "description": "Maximum autonomous coordinator or peer-task dispatches admitted to a task\nsince its last direct user message.",
+          "description": "Maximum coordinator or peer dispatches per task slice, including renewal.",
           "type": [
             "integer",
             "null"
@@ -7270,7 +7270,7 @@
           "format": "double"
         },
         "max_model_calls": {
-          "description": "Maximum cumulative model calls across a task and its child agents since\nits last direct user message.",
+          "description": "Maximum model calls across a task and its child agents per slice.",
           "type": [
             "integer",
             "null"
