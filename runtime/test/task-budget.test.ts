@@ -227,8 +227,12 @@ test("rejected autonomous dispatch does not poison an active run with ledger.pau
   }
 });
 
-for (const childStops of [true, false]) test(childStops ? "two stops leave one resolvable handoff"
-  : "a late child result reaches the renewed parent without waking a paused worker", { timeout: 15_000 }, async () => {
+for (const [scenario, title] of [
+  ["stop", "two stops leave one resolvable handoff"],
+  ["renew", "a late child result reaches the renewed parent without waking a paused worker"],
+  ["reply", "direct input to a child releases its earlier evidence to the parent"],
+] as const) test(title, { timeout: 15_000 }, async () => {
+  const childStops = scenario === "stop";
   const app = await openHarness({ max_turns_per_run: 1 });
   try {
     const task = await app.tasks.create({ title: "Check lease", outcome: "Find the date", model: SELECTION });
@@ -253,7 +257,17 @@ for (const childStops of [true, false]) test(childStops ? "two stops leave one r
     assert.equal(saved.state.state, "waiting");
     assert.equal(app.tasks.canResolve(saved), true);
     assert.equal((await app.sources.events({ pending: true })).length, 1);
-    if (!childStops) {
+    if (scenario === "reply") {
+      const agent = saved.agents[0];
+      assert.ok(agent?.worker.state === "bound");
+      const answered = await app.tasks.input({ type: "run_task", task_id: task.id, agent_id: child.id,
+        allocation_id: agent.worker.allocation_id, binding: agent.worker.binding, cwd: HOST.cwd, model: SELECTION,
+        instructions: "" }, "Check the renewal clause", "reply-to-child");
+      assert.match(answered.pending[0]?.content ?? "", /Lease ends June 1/u);
+      assert.equal(answered.agents[0]?.pending[0]?.content, "Check the renewal clause");
+      assert.equal(await app.sources.hasWork("budgets"), false);
+    }
+    if (scenario === "renew") {
       await app.send(task.id, "renew", 0);
       let reviewed = false;
       app.faux.setResponses([context => {

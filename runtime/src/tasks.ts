@@ -1681,9 +1681,7 @@ export class TaskStore {
         return denied;
       }
       if (admission === "user" || typeof admission === "object") await this.outcomes?.settleBudgetIn(tx, task.id);
-      if (agentId === undefined) {
-        for (const result of await this.budget.takeResultsIn(tx, task.id)) await this.pushIn(tx, task, task, result, cwd);
-      }
+      for (const result of await this.budget.takeResultsIn(tx, task.id)) await this.pushIn(tx, task, task, result);
     }
     await this.pushIn(tx, task, actor, input, cwd);
     return undefined;
