@@ -23,8 +23,9 @@ async function transcript(conversation: Conversation) {
 
 for (const [boundary, route] of [
   ["before-send", "main"], ["after-display", "main"], ["before-ack", "main"],
-  ["before-send", "shared"], ["before-send", "private"],
-] as const) test(`SIGKILL ${boundary} recovers one owner budget notice per ${route} destination`, { timeout: 60_000 }, async t => {
+  ["before-send", "shared"], ["before-send", "private"], ["before-send", "reclassified"],
+] as const) test(route === "reclassified" ? "a pending budget notice stays held when an issue becomes a PR" :
+  `SIGKILL ${boundary} recovers one owner budget notice per ${route} destination`, { timeout: 60_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "budget-notice-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const script = fileURLToPath(new URL("./fixtures/budget-notice-crash.js", import.meta.url));
@@ -50,13 +51,20 @@ for (const [boundary, route] of [
       if (restart === 0) {
         assert.deepEqual(await transcript(main), boundary === "before-send" ? empty :
           { notices: [task.summary], contexts: boundary === "after-display" ? 0 : 1 });
+        if (route === "reclassified") {
+          const github = { provider: "github", account: "example" };
+          await sources.admitPoll({ source: github, coverage: { status: "complete" }, checkpoint: { value: "pr" }, events: [
+            { source: { ...github, thread_id: "19" }, id: "19", version: "2", title: "Quote", text: "Check the quote",
+              github: { kind: "pull_request", repository_id: "R_widget", repository: "example/widget", number: 19 } },
+          ] }, { value: "issue" }, undefined);
+        }
         if (side !== undefined) {
           assert.deepEqual(await transcript(side), route === "private" ? empty : visible);
           if (route === "private") await sidechats.update({ conversation_id: side.id.toString(), isolated: false });
         }
       }
       await tasks.resumeActors();
-      assert.deepEqual(await transcript(main), route === "private" ? empty : visible);
+      assert.deepEqual(await transcript(main), route === "private" || route === "reclassified" ? empty : visible);
       if (side !== undefined) {
         assert.deepEqual(await transcript(side), visible);
         const conversation_id = side.id.toString();

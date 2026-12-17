@@ -16,13 +16,21 @@ const { session, tasks, executions, registry, tools, faux } = await open(directo
 const root = await session.root(BACKGROUND_CONTEXT);
 const sidechats = new SidechatStore(session);
 tasks.useSidechats(sidechats);
-new SourceJournal(session, tasks, executions);
+const sources = new SourceJournal(session, tasks, executions);
 const budget = new TaskBudgetController(session, tasks, { max_cost_usd: 1 });
 tasks.useTaskBudget(budget);
 const extension = budget.extension();
 registry.install(extension);
-const side = route === "main" ? undefined : await sidechats.create({ title: "Purchases", isolated: route === "private" });
+const github = { provider: "github", account: "example" };
+const source = { ...github, thread_id: "19" };
+if (route === "reclassified") {
+  await sources.admitPoll({ source: github, coverage: { status: "complete" }, checkpoint: { value: "issue" }, events: [
+    { source, id: "19", version: "1", title: "Quote", text: "Check the quote", github: { kind: "other", subject_type: "Issue" } },
+  ] }, null, undefined);
+}
+const side = route === "main" || route === "reclassified" ? undefined : await sidechats.create({ title: "Purchases", isolated: route === "private" });
 const task = await tasks.create({ title: "Delivery", outcome: "Check the quote", model: fixtureModel,
+  ...(route === "reclassified" ? { sources: [source] } : {}),
   ...(side === undefined ? {} : { delivery_conversation_id: side.conversation_id }) });
 await tasks.enqueue(task.id, "Check the latest quote", "first", "user");
 const { worker } = await tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
