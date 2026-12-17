@@ -1645,12 +1645,10 @@ export class TaskStore {
         const refusal = await this.session.commit(async tx => {
           let denied: BudgetStop | undefined;
           await this.updateIn(tx, id, async task => {
-            if (delivered !== undefined) {
-              this.assertSource(delivered.conversation_id);
-              if (await this.budget?.routedIn(tx, id)) return;
-            }
+            if (delivered !== undefined) this.assertSource(delivered.conversation_id);
             const actor = this.actor(task, agentId);
             if (await tx.submissionByRequest(nativeConversationId(actor.conversation_id), input.id) !== undefined) return;
+            if (delivered !== undefined && await this.budget?.holdResultIn(tx, id, input)) return;
             denied = await this.queueIn(tx, task, agentId, input, admission, cwd);
           });
           if (delivered !== undefined) await this.outcomes?.deliveredIn(tx, delivered);
@@ -1683,6 +1681,9 @@ export class TaskStore {
         return denied;
       }
       if (admission === "user" || typeof admission === "object") await this.outcomes?.settleBudgetIn(tx, task.id);
+      if (agentId === undefined) {
+        for (const result of await this.budget.takeResultsIn(tx, task.id)) await this.pushIn(tx, task, task, result, cwd);
+      }
     }
     await this.pushIn(tx, task, actor, input, cwd);
     return undefined;

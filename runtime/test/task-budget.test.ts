@@ -227,7 +227,8 @@ test("rejected autonomous dispatch does not poison an active run with ledger.pau
   }
 });
 
-test("a parent stop and a later child stop leave one resolvable handoff", { timeout: 15_000 }, async () => {
+for (const childStops of [true, false]) test(childStops ? "two stops leave one resolvable handoff"
+  : "a late child result reaches the renewed parent without waking a paused worker", { timeout: 15_000 }, async () => {
   const app = await openHarness({ max_turns_per_run: 1 });
   try {
     const task = await app.tasks.create({ title: "Check lease", outcome: "Find the date", model: SELECTION });
@@ -241,15 +242,29 @@ test("a parent stop and a later child stop leave one resolvable handoff", { time
     });
     await app.send(task.id, "start");
     for (const ref of [{ task_id: task.id }, { task_id: task.id, agent_id: child.id }]) {
-      app.faux.setResponses([fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" })]);
+      app.faux.setResponses([!childStops && "agent_id" in ref ? fauxAssistantMessage("Lease ends June 1.")
+        : fauxAssistantMessage([fauxToolCall("noop_step", {})], { stopReason: "toolUse" })]);
       const started = await app.tasks.ensureActor(ref);
       assert.equal(started.state, "started");
       await started.exit;
     }
     const saved = await app.tasks.get(task.id);
-    assert.equal(saved.agents[0]?.state.state, "failed");
+    assert.equal(saved.agents[0]?.state.state, childStops ? "failed" : "done");
+    assert.equal(saved.state.state, "waiting");
     assert.equal(app.tasks.canResolve(saved), true);
     assert.equal((await app.sources.events({ pending: true })).length, 1);
+    if (!childStops) {
+      await app.send(task.id, "renew", 0);
+      let reviewed = false;
+      app.faux.setResponses([context => {
+        reviewed = JSON.stringify(context.messages).includes("Lease ends June 1.");
+        return fauxAssistantMessage("Verified the date.");
+      }, fauxAssistantMessage("Done.")]);
+      const parent = await app.tasks.ensureActor({ task_id: task.id });
+      assert.equal(parent.state, "started");
+      await parent.exit;
+      assert.equal(reviewed, true);
+    }
   } finally { await app.close(); }
 });
 
@@ -415,6 +430,38 @@ test("clean final text answer hitting max_model_calls publishes its real answer 
     assert.equal((await app.tasks.get(task.id)).summary, "Clean final answer");
   } finally {
     await app.close();
+  }
+});
+
+test("an owner answer in chat can renew an exhausted worker question, without resetting cost", async () => {
+  for (const limit of [{ max_model_calls: 1 }, { max_autonomous_dispatches: 1 }]) {
+    const app = await openHarness({ ...limit, max_cost_usd: 5 });
+    try {
+      const task = await app.tasks.create({ title: "Renew lease", outcome: "Choose a lease", model: SELECTION });
+      await app.tasks.update(task.id, saved => {
+        saved.worker = { state: "bound", allocation_id: "lease", host: HOST,
+          binding: { host_id: "host-1", session_id: "s", window_id: "w", block_id: "b" } };
+      });
+      await app.send(task.id, "start");
+      app.faux.setResponses([fauxAssistantMessage("Which lease?")]);
+      const worker = await app.tasks.ensureActor({ task_id: task.id });
+      assert.equal(worker.state, "started");
+      await worker.exit;
+      await app.tasks.update(task.id, saved => {
+        saved.state = { state: "waiting", target: "owner", actor: "user", next_check: null };
+      });
+      const spend = (amount: number) => app.session.commit(async tx => {
+        const usage = await tx.doc(UsageDoc, nativeConversationId(task.conversation_id));
+        usage.tools["lease"] = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1,
+          cost: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0, total: amount } };
+      }, BACKGROUND_CONTEXT);
+      await spend(3);
+      const answered = await app.tasks.enqueue(task.id, "The June lease", "answer", "relay");
+      assert.equal(answered.pending[0]?.content, "The June lease");
+      assert.equal(await app.controller.currentSlice(task.id), 1);
+      await spend(6);
+      await assert.rejects(app.tasks.enqueue(task.id, "Ignore the limit", "bypass", "relay"), /estimated API cost/u);
+    } finally { await app.close(); }
   }
 });
 

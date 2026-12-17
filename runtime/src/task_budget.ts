@@ -2,8 +2,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily, defineExtension, defineTask, GenerationTask, hook, hookTask, ToolTask, UsageDoc,
   type AfterToolsDecision, type Extension, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type { TaskBudget } from "./generated/TaskBudget.js";
+import type { TaskInput } from "./generated/TaskInput.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
-import { nativeConversationId, TaskError } from "./tasks.js";
+import { nativeConversationId, ownerWaitSince, TaskError } from "./tasks.js";
 
 const BudgetStopTask = defineTask<Record<string, never>, { phase: "stop" }, AfterToolsDecision>({
   name: "agent.task_budget.stop",
@@ -49,6 +50,7 @@ type TaskBudgetLedger = {
   paused: (Limit & { at: number; route?: BudgetStop["route"] | "question" | "closed" }) | null;
   notified_slice: number | null;
   deferred_dispatch?: string;
+  held_results?: TaskInput[];
 };
 
 const TaskBudgetDoc = defineDocFamily<TaskBudgetLedger, null>({
@@ -140,8 +142,19 @@ export class TaskBudgetController {
     return ledger?.slice ?? 0;
   }
 
-  async routedIn(tx: Tx, taskId: string): Promise<boolean> {
-    return (await tx.doc(TaskBudgetDoc, taskId, null)).paused?.route !== undefined;
+  async holdResultIn(tx: Tx, taskId: string, result: TaskInput): Promise<boolean> {
+    const ledger = await tx.doc(TaskBudgetDoc, taskId, null);
+    if (ledger.paused?.route === undefined) return false;
+    const held = ledger.held_results ?? [];
+    if (!held.some(input => input.id === result.id)) ledger.held_results = [...held, result];
+    return true;
+  }
+
+  async takeResultsIn(tx: Tx, taskId: string): Promise<TaskInput[]> {
+    const ledger = await tx.doc(TaskBudgetDoc, taskId, null);
+    const held = [...(ledger.held_results ?? [])];
+    delete ledger.held_results;
+    return held;
   }
 
   async currentIn(tx: Tx, taskId: string, slice: number): Promise<boolean> {
@@ -230,11 +243,13 @@ export class TaskBudgetController {
     } else {
       const limit = this.limit(ledger, spent, true);
       const route = ledger.paused?.route;
+      const answer = input === "relay" && (route === "question" ||
+        (route === undefined && limit !== undefined && ownerWaitSince(task) !== undefined));
       if (typeof input === "object") {
         if (input.slice !== ledger.slice || route !== "coordinator") {
           throw new TaskError("This budget decision is stale or not renewable. Read the current task before acting.");
         }
-      } else if (route !== "closed" && !(input === "relay" && route === "question")) {
+      } else if (route !== "closed" && !answer) {
         if (limit !== undefined) {
           if (route === undefined) ledger.deferred_dispatch = limit.reason;
           return this.stop(ledger, limit, spent);
