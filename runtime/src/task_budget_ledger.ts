@@ -11,7 +11,6 @@ export type TaskBudgetLedger = {
   cost_usd_baseline: number;
   renewals?: number;
   paused: (BudgetLimit & { at: number; route?: BudgetRoute | "question" | "closed" | "pending" }) | null;
-  notified_slice: number | null;
   deferred_dispatch?: string;
   held_results?: TaskInput[];
 };
@@ -27,7 +26,6 @@ export const TaskBudgetDoc = defineDocFamily<TaskBudgetLedger, null>({
     model_calls: 0,
     cost_usd_baseline: 0,
     paused: null,
-    notified_slice: null,
   }),
   checkpointWhen: () => true,
 });
