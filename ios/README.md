@@ -13,7 +13,7 @@ that identity and the existing signing configuration for updates to the same app
 1. Build the matching coordinator and run `make bindings` from the repository
    root. The native protocol is additive but requires this coordinator version.
    Existing coordinator setup is described in [setup](../docs/setup.md).
-2. Open `Agent.xcodeproj` in full Xcode with an iOS 18-or-newer SDK. The `Agent`
+2. Open `Agent.xcodeproj` in full Xcode with an iOS 27.3 or newer SDK. The `Agent`
    scheme uses this directory's local Swift package, which has no dependencies,
    and the app target also links [ScrawlKit](https://github.com/kitlangton/scrawl)
    and `Speech/`, which pins FluidAudio for dictation and links only into the

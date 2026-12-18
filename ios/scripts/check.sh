@@ -104,6 +104,10 @@ SWIFT
   with_sdk macosx swift test --configuration release --package-path "$native_dir" \
     --scratch-path "$run_dir/macos" --filter "$performance_test" \
     --attachments-path "$run_dir/macos-rendered"
+  desktop="$repo_root/macos/BeepBoop"
+  xcrun swift-format lint --strict --recursive "$desktop/Package.swift" "$desktop/Sources" "$desktop/Tests"
+  with_sdk macosx swift test --package-path "$desktop" --scratch-path "$run_dir/desktop"
+  with_sdk macosx swift build --package-path "$desktop" --scratch-path "$run_dir/desktop" -c release
   (cd "$native_dir/Speech" && with_sdk iphoneos xcodebuild -quiet -scheme Speech -destination 'generic/platform=iOS' \
     -derivedDataPath "$run_dir/speech" -onlyUsePackageVersionsFromResolvedFile \
     CODE_SIGNING_ALLOWED=NO build)
@@ -212,7 +216,7 @@ runtimes = sorted(
     (runtime for runtime in json.loads((run / "runtimes.json").read_text())["runtimes"]
      if runtime.get("isAvailable")
      and runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")
-     and version(runtime["version"]) >= (18, 0, 0)),
+     and version(runtime["version"]) >= (27, 3, 0)),
     key=lambda runtime: version(runtime["version"]), reverse=True,
 )
 requested_runtime = os.environ.get("IOS_SIMULATOR_RUNTIME")
@@ -235,7 +239,7 @@ for runtime in runtimes:
         print(f'Using {device["name"]} with {runtime["name"]}')
         break
 else:
-    sys.exit("No available installed iOS Simulator runtime with a compatible iPhone. Install one in Xcode before running native checks.")
+    sys.exit("No available installed iOS 27.3 or newer Simulator runtime with a compatible iPhone. Install one in Xcode before running native checks.")
 
 # Opening the package as a workspace root exposes its real test scheme.
 # The app project's dependency scheme has no package tests.
