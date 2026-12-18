@@ -18,9 +18,9 @@ Configure one release workflow:
 | Scheme | `Agent` |
 | Start condition | Branch Changes, exact branch `main`, production paths below |
 | Superseded builds | Auto-cancel enabled |
-| Environment | Xcode 26.6 (17F113), macOS 26.5.1 (25F80) |
+| Environment | Xcode 27.3, macOS 27.3 |
 | Test action | iOS, `Agent`, Use Scheme Settings, **Required To Pass** |
-| Test destination | iPhone 17 Pro, iOS 26.5 |
+| Test destination | iPhone 17 Pro, iOS 27.3 |
 | Archive action | iOS, `Agent`, **TestFlight (Internal Testing Only)** |
 | Post-action | Successful build, TestFlight Internal Testing, intended private group |
 

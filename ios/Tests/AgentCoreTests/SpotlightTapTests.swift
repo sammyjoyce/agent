@@ -43,9 +43,9 @@ struct SpotlightTapTests {
     func item(for key: SpotlightEntry.Key) async throws -> CSSearchableItem {
       let entry = try #require(await spotlight.entries[key], "Spotlight holds no \(key)")
       if let coordinator = entry.coordinatorEntity {
-        return CSSearchableItem(appEntity: coordinator)
+        return await CSSearchableItem(appEntity: coordinator)
       }
-      return CSSearchableItem(appEntity: try #require(entry.jobEntity))
+      return await CSSearchableItem(appEntity: try #require(entry.jobEntity))
     }
   }
 
@@ -149,9 +149,9 @@ struct SpotlightTapTests {
   @Test(.timeLimit(.minutes(1)))
   func aTapOnACoordinatorThatIsNoLongerSavedOpensNothingAndSaysWhy() async throws {
     try await withAnIndexedLaunch { launch in
-      let stale = CSSearchableItem(
+      let stale = await CSSearchableItem(
         appEntity: CoordinatorEntity(id: "\(ProfileID())", name: "Removed"))
-      let jobOfIt = CSSearchableItem(
+      let jobOfIt = await CSSearchableItem(
         appEntity: JobEntity(
           indexing: ScopedEntityID(profile: ProfileID(), item: "weekly:report"),
           title: "Weekly report", coordinator: "Removed", state: .completed))

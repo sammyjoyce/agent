@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "Speech",
-  platforms: [.iOS(.v18), .macOS(.v15)],
+  platforms: [.iOS("27.3"), .macOS("27.3")],
   products: [.library(name: "ParakeetSpeech", targets: ["ParakeetSpeech"])],
   dependencies: [
     // `traits: []` drops the prebuilt NeMo text-processing binary, TTS and the diarizers, and needs

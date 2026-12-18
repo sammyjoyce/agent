@@ -20,6 +20,15 @@ import XCTest
   }
 }
 
+@MainActor private func prepareHardwareKeyboard(_ composer: XCUIElement) {
+  // A fresh Simulator can consume the first shortcut while showing “Keyboard Detected”.
+  composer.typeKey(.rightArrow, modifierFlags: .command)
+  let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+  if alert.waitForExistence(timeout: 2) {
+    XCTAssertTrue(alert.waitForNonExistence(timeout: 10))
+  }
+}
+
 @MainActor
 final class ComposerInteractionTests: XCTestCase {
   private func launchWithWorkAndPersonal(
@@ -128,8 +137,11 @@ final class ComposerInteractionTests: XCTestCase {
       XCTAssertLessThanOrEqual(composer.frame.minX, menu.frame.minX + 1)
       XCTAssertGreaterThanOrEqual(composer.frame.maxX, send.frame.maxX - 1)
       XCTAssertLessThanOrEqual(composer.frame.maxY, menu.frame.minY + 1)
-      XCTAssertGreaterThanOrEqual(menu.frame.height, 44)
-      XCTAssertGreaterThanOrEqual(send.frame.height, 44)
+      for control in controls {
+        let frame = control.frame
+        // Subtracting screen coordinates can lose one ULP (e.g. 43.99999999999994).
+        XCTAssertGreaterThanOrEqual(frame.height + frame.maxY.ulp, 44)
+      }
       let image = XCTAttachment(screenshot: app.screenshot())
       image.name = name
       image.lifetime = .keepAlways
@@ -165,14 +177,9 @@ final class ComposerInteractionTests: XCTestCase {
     if !largestText { XCTAssertTrue(app.buttons["To Work"].exists) }
     XCTAssertEqual(recipientLine.label, "To Work")
     // Native clipboard paste replaces a selection while retaining the recipient and focus.
-    composer.typeKey("a", modifierFlags: .command)
-    // The first hardware shortcut in a fresh Simulator can raise a passing "Keyboard Detected"
-    // alert. Let it go before the next key, or the next key's interruption check fails on it.
-    let keyboardAlert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
-    if keyboardAlert.waitForExistence(timeout: 2) {
-      XCTAssertTrue(keyboardAlert.waitForNonExistence(timeout: 10))
-    }
     UIPasteboard.general.string = "Pasted invented note\nSecond line"
+    prepareHardwareKeyboard(composer)
+    composer.typeKey("a", modifierFlags: .command)
     composer.typeKey("v", modifierFlags: .command)
     try await eventually { composer.value as? String == "Pasted invented note\nSecond line" }
     try await assertFullWidth("pasted-newline-full-width")
@@ -1998,6 +2005,7 @@ final class HistoryInteractionTests: XCTestCase {
     let note = "Keep this note with the selected image."
     composer.tap()
     composer.typeText(note)
+    prepareHardwareKeyboard(composer)
     let renderer = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 24))
     UIPasteboard.general.image = renderer.image { context in
       UIColor.systemTeal.setFill()
@@ -2025,12 +2033,6 @@ final class HistoryInteractionTests: XCTestCase {
     try await eventually(description: "a second attachment from ⌘V") { removes.count == 2 }
     assertNoPastePermissionPrompt(app)
     XCTAssertEqual(composer.value as? String, note)
-    // The first hardware shortcut in a fresh Simulator can raise a passing "Keyboard Detected"
-    // alert, which would take the taps below.
-    let keyboardAlert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
-    if keyboardAlert.waitForExistence(timeout: 2) {
-      XCTAssertTrue(keyboardAlert.waitForNonExistence(timeout: 10))
-    }
     remove.tap()
     try await eventually(description: "one attachment removed") { removes.count == 1 }
     remove.tap()

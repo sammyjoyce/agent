@@ -29,6 +29,30 @@ public struct WorkResponseReference: Codable, Sendable, Equatable {
     self.detail = detail
   }
 
+  public func message(with response: String) -> String {
+    let fields: [(String, String?)] = [
+      ("Coordinator", coordinator),
+      ("Work item ID", itemID),
+      ("Conversation ID", conversationID),
+      ("Task ID", taskID),
+      ("Child agent ID", agentID),
+      ("Job", isJob ? "yes" : nil),
+      ("Side chat", sidechatSlug),
+      ("Title", title),
+      ("Detail", detail),
+    ]
+    let context = fields.compactMap { label, value in
+      value.map { "\(label): \(String(reflecting: $0))" }
+    }.joined(separator: "\n")
+    return """
+      Quoted work item context for reference:
+      \(context)
+
+      My response:
+      \(response)
+      """
+  }
+
   public func identifiesSameItem(as other: Self) -> Bool {
     lane == other.lane && itemID == other.itemID && conversationID == other.conversationID
       && taskID == other.taskID && agentID == other.agentID && sidechatSlug == other.sidechatSlug

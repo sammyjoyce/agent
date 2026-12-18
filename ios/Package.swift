@@ -54,7 +54,7 @@ let sdkSwiftSettings: [SwiftSetting] =
 
 let package = Package(
   name: "Agent",
-  platforms: [.iOS(.v18), .macOS(.v15)],
+  platforms: [.iOS("27.3"), .macOS("27.3")],
   products: [
     .library(name: "AgentCore", targets: ["AgentCore"]),
     .library(name: "AgentUI", targets: ["AgentUI"]),

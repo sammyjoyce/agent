@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
   name: "BeepBoopMenuBar",
   platforms: [
-    .macOS(.v15)
+    .macOS("27.3")
   ],
   products: [
     .library(name: "BeepBoopStatusCore", targets: ["BeepBoopStatusCore"]),
